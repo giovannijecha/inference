@@ -165,14 +165,18 @@ DEVICE Q8ScalePlane q8_scales(const u8 *weights, u32 columns, u32 rows) {
     return Q8ScalePlane{data, dictionary};
 }
 
-DEVICE float q8_scale_at(Q8ScalePlane plane, u32 tile, u32 row) {
+DEVICE u16 q8_scale_bits_at(Q8ScalePlane plane, u32 tile, u32 row) {
     if (plane.dictionary != nullptr) {
         const u8 *encoded = plane.data + tile * 20;
         const u32 high = *reinterpret_cast<const u32 *>(encoded + 16);
         const u32 code = encoded[row] | (((high >> (row * 2)) & 3) << 8);
-        return half_value(plane.dictionary[code]);
+        return plane.dictionary[code];
     }
-    return half_value(reinterpret_cast<const u16 *>(plane.data)[tile * 16 + row]);
+    return reinterpret_cast<const u16 *>(plane.data)[tile * 16 + row];
+}
+
+DEVICE float q8_scale_at(Q8ScalePlane plane, u32 tile, u32 row) {
+    return half_value(q8_scale_bits_at(plane, tile, row));
 }
 
 // One 512-byte fragment contains all 16 rows of a 32-column Q8 block.

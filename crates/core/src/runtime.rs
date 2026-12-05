@@ -34,7 +34,7 @@ enum Network {
     Qwen3(qwen3::Network),
     Lfm3(lfm3::Network<Cpu>),
     #[cfg(feature = "cuda")]
-    CudaLfm3(lfm3::Network<Cuda>),
+    CudaLfm3(Box<lfm3::Network<Cuda>>),
 }
 
 /// A loaded single-file checkpoint. Sessions share its immutable weights.
@@ -94,9 +94,9 @@ impl Model {
                 Network::Lfm3(lfm3::Network::load(gguf, vocab, Cpu(kernel))?)
             }
             #[cfg(feature = "cuda")]
-            (Architecture::Lfm3, Device::Cuda { ordinal, compute }) => Network::CudaLfm3(
+            (Architecture::Lfm3, Device::Cuda { ordinal, compute }) => Network::CudaLfm3(Box::new(
                 lfm3::Network::load(gguf, vocab, Cuda::open(ordinal, compute)?)?,
-            ),
+            )),
             _ => return Err(Error::unsupported("selected model/device combination")),
         };
         Ok(Self { network, tokenizer })

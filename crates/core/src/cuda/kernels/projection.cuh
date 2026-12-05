@@ -34,6 +34,13 @@ KERNEL void pack_q8(const u8 *encoded, u8 *packed, u32 columns, u32 rows) {
     }
 }
 
+KERNEL void unpack_q8_scales(const u8 *weights, u16 *out, u32 columns, u32 rows) {
+    const u32 padded = (rows + 15) / 16 * 16;
+    const u32 count = padded * (columns / 32);
+    const u32 i = block_x() * block_size() + thread_x();
+    if (i < count) out[i] = q8_scale_bits_at(q8_scales(weights, columns, rows), i / 16, i % 16);
+}
+
 KERNEL void embed(const u8 *weights, const u32 *ids, float *out,
                   u32 columns, u32 rows, u32 count, u32 kind) {
     const u32 index = block_x() * block_size() + thread_x();

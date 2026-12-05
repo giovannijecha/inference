@@ -154,7 +154,7 @@ DEVICE void quantized_full_activation(const u8 *digits, const float *scales,
                                            activation.flag[1] != 0);
 }
 
-DEVICE void quantized_full_accumulate(const u8 *weights, const Q8ScalePlane weight_scales,
+DEVICE void quantized_full_accumulate(const u8 *weights, const u16 *weight_scales,
                                       const float *input,
                                       const QuantizedFullActivation &activation,
                                       u32 columns, u32 row_group, u32 token_base,
@@ -179,14 +179,14 @@ DEVICE void quantized_full_accumulate(const u8 *weights, const Q8ScalePlane weig
             dot = quantized_exact_block(weight_block, input, columns,
                                         token, block, within_row);
         }
-        sum[i] += q8_scale_at(weight_scales, tile, within_row) * dot;
+        sum[i] += half_value(weight_scales[tile * 16 + within_row]) * dot;
     }
 }
 
 // Select only for rows%16==0 and count%(threads/4)==0. Launch 128 or 256
 // threads, grid (rows/16, count/(threads/4), 1).
 KERNEL void batch_q8_quantized_full(
-    const u8 *weights, const float *input, const u8 *digits,
+    const u8 *weights, const u16 *weight_scales, const float *input, const u8 *digits,
     const float *activation_scales, const u32 *flags, float *out,
     u32 columns, u32 rows, u32 count) {
     const u32 lane = thread_x() % 32;
@@ -195,7 +195,6 @@ KERNEL void batch_q8_quantized_full(
     const u32 row_group = block_x();
     const u32 token_base = block_y() * (block_size() / 4) + thread_x() / 32 * 8;
     const u32 blocks = columns / 32;
-    const Q8ScalePlane weight_scales = q8_scales(weights, columns, rows);
     float sum[4] = {};
     for (u32 block = 0; block < blocks; ++block) {
         QuantizedFullActivation activation;
@@ -214,7 +213,7 @@ KERNEL void batch_q8_quantized_full(
 
 // Same full shapes; gate/up share each activation fragment and metadata.
 KERNEL void batch_q8_quantized_swiglu_full(
-    const u8 *gate, const u8 *up, const float *input,
+    const u8 *gate, const u8 *up, const u16 *gate_scales, const u16 *up_scales, const float *input,
     const u8 *digits, const float *activation_scales,
     const u32 *flags, float *out, u32 columns, u32 rows, u32 count) {
     const u32 lane = thread_x() % 32;
@@ -223,8 +222,6 @@ KERNEL void batch_q8_quantized_swiglu_full(
     const u32 row_group = block_x();
     const u32 token_base = block_y() * (block_size() / 4) + thread_x() / 32 * 8;
     const u32 blocks = columns / 32;
-    const Q8ScalePlane gate_scales = q8_scales(gate, columns, rows);
-    const Q8ScalePlane up_scales = q8_scales(up, columns, rows);
     float g[4] = {}, u[4] = {};
     for (u32 block = 0; block < blocks; ++block) {
         QuantizedFullActivation activation;

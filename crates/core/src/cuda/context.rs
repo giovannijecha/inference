@@ -41,6 +41,7 @@ macro_rules! kernels {
 
 kernels! {
     PackQ8: c"pack_q8",
+    UnpackQ8Scales: c"unpack_q8_scales",
     Embed: c"embed",
     ProjectQ8: c"project_q8",
     ProjectQ8Group4: c"project_q8_group4",

@@ -109,9 +109,10 @@ impl Ops for Cuda {
         require(row_bytes.checked_mul(rows) == Some(bytes.len()))?;
         let raw = Buffer::new(&self.context, bytes.len(), false)?;
         raw.upload_bytes(&bytes)?;
-        let data = if kind == WeightType::Q8_0 {
+        let (data, compressed_scales) = if kind == WeightType::Q8_0 {
             let padded = rows.next_multiple_of(16);
             let plane = super::scale_plane::encode_scales(&bytes, columns, rows)?;
+            let compressed = u32::from_le_bytes(plane[..4].try_into().expect("scale header")) == 1;
             let coefficient_bytes = padded
                 .checked_mul(columns)
                 .ok_or_else(|| Error::invalid("CUDA packed matrix size"))?;
@@ -126,15 +127,16 @@ impl Ops for Cuda {
             let grid = [dim(tiles).div_ceil(8).min(65_535), 1, 1];
             launch!(self, PackQ8, grid, 256; raw.pointer(), packed.pointer(), dim(columns), dim(rows))?;
             self.context.synchronize()?;
-            packed
+            (packed, compressed)
         } else {
-            raw
+            (raw, false)
         };
         Ok(Matrix {
             data,
             kind,
             columns,
             rows,
+            compressed_scales,
         })
     }
 
