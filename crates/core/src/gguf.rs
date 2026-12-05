@@ -1,4 +1,4 @@
-//! Bounded reader for the GGUF v3 subset used by the CPU implementation.
+//! Bounded reader for the supported GGUF v3 subset.
 
 #[cfg(test)]
 mod tests;
@@ -10,11 +10,7 @@ use std::{
     path::Path,
 };
 
-use crate::{
-    Error, Result,
-    cpu::{self, CpuKernel, Matrix},
-    ops::WeightType,
-};
+use crate::{Error, Result, cpu, ops::WeightType};
 
 const MAX_FILE_BYTES: u64 = 2 << 30;
 const MAX_HEADER_BYTES: u64 = 16 << 20;
@@ -51,7 +47,6 @@ struct Catalog {
 pub(crate) struct Gguf {
     file: File,
     catalog: Catalog,
-    kernel: CpuKernel,
 }
 
 impl Gguf {
@@ -66,12 +61,7 @@ impl Gguf {
         Ok(Self {
             file: reader.into_inner(),
             catalog,
-            kernel: CpuKernel::Scalar,
         })
-    }
-
-    pub(crate) fn set_kernel(&mut self, kernel: CpuKernel) {
-        self.kernel = kernel;
     }
 
     pub(crate) fn keys(&self) -> impl Iterator<Item = &str> {
@@ -147,15 +137,6 @@ impl Gguf {
             )));
         }
         Ok(value)
-    }
-
-    pub(crate) fn has_tensor(&self, name: &str) -> bool {
-        self.catalog.tensors.contains_key(name)
-    }
-
-    pub(crate) fn matrix(&mut self, name: &str, columns: usize, rows: usize) -> Result<Matrix> {
-        let (kind, bytes) = self.matrix_data(name, columns, rows)?;
-        Matrix::new(kind, columns, bytes, self.kernel)
     }
 
     pub(crate) fn matrix_data(

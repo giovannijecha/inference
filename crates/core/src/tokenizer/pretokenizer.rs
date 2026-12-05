@@ -1,13 +1,11 @@
-//! Ordered pretokenization of raw UTF-8 for the Qwen2 and Lfm2 profiles.
+//! Ordered pretokenization of raw UTF-8 for the pinned LFM3 tokenizer.
 
-use super::{Profile, unicode};
+use super::unicode;
 
-// Qwen/Qwen3-0.6B tokenizer.json, revision c1899de289a04d12100db370d81485cdf75e47ca:
-// (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
 // LiquidAI/LFM3-1.7B tokenizer.json, revision f382538cba9c99c6706a608e91c567c7b530b751:
-// The same alternatives, with \p{N}{1,3} in place of \p{N}. There is no
-// normalizer, extra byte-level regex, or leading space insertion.
-pub(super) fn piece_len(profile: Profile, text: &str) -> usize {
+// (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+// There is no normalizer, extra byte-level regex, or leading space insertion.
+pub(super) fn piece_len(text: &str) -> usize {
     let Some(first) = text.chars().next() else {
         return 0;
     };
@@ -21,18 +19,13 @@ pub(super) fn piece_len(profile: Profile, text: &str) -> usize {
         return first_len + run_len(rest, is_letter);
     }
     if is_number(first) {
-        return match profile {
-            Profile::Qwen2 => first_len,
-            Profile::Lfm2 => {
-                first_len
-                    + rest
-                        .chars()
-                        .take(2)
-                        .take_while(|&c| is_number(c))
-                        .map(char::len_utf8)
-                        .sum::<usize>()
-            }
-        };
+        return first_len
+            + rest
+                .chars()
+                .take(2)
+                .take_while(|&c| is_number(c))
+                .map(char::len_utf8)
+                .sum::<usize>();
     }
     // A letter run can take one leading scalar other than CR/LF, L, or N.
     if !is_line_break(first) {
@@ -118,16 +111,12 @@ fn in_ranges(c: char, ranges: &[(u32, u32)]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Profile, piece_len};
+    use super::piece_len;
 
-    fn split(text: &str) -> Vec<&str> {
-        split_profile(Profile::Qwen2, text)
-    }
-
-    fn split_profile(profile: Profile, mut text: &str) -> Vec<&str> {
+    fn split(mut text: &str) -> Vec<&str> {
         let mut pieces = Vec::new();
         while !text.is_empty() {
-            let len = piece_len(profile, text);
+            let len = piece_len(text);
             assert_ne!(len, 0);
             let (piece, rest) = text.split_at(len);
             pieces.push(piece);
@@ -150,14 +139,14 @@ mod tests {
         // letter. U+2EBF0 is a CJK letter added in Unicode 15.1.
         assert_eq!(
             split("!π字Ⅳ٢²四\u{0345}α\u{2EBF0}"),
-            ["!π字", "Ⅳ", "٢", "²", "四", "\u{0345}α\u{2EBF0}"]
+            ["!π字", "Ⅳ٢²", "四", "\u{0345}α\u{2EBF0}"]
         );
     }
 
     #[test]
-    fn lfm2_groups_up_to_three_unicode_numbers_from_the_left() {
+    fn groups_up_to_three_unicode_numbers_from_the_left() {
         assert_eq!(
-            split_profile(Profile::Lfm2, "à1234567 Ⅳ٢²⅔四!!\r\n"),
+            split("à1234567 Ⅳ٢²⅔四!!\r\n"),
             ["à", "123", "456", "7", " ", "Ⅳ٢²", "⅔", "四", "!!\r\n"]
         );
     }
@@ -167,7 +156,7 @@ mod tests {
         assert_eq!(split("a!?\r\n  b"), ["a", "!?\r\n", " ", " b"]);
         assert_eq!(split("\t\r\n \r \n  z"), ["\t\r\n \r \n", " ", " z"]);
         assert_eq!(split("\n \n\t"), ["\n \n", "\t"]);
-        assert_eq!(split("  !  99  "), [" ", " !", " ", " ", "9", "9", "  "]);
+        assert_eq!(split("  !  99  "), [" ", " !", " ", " ", "99", "  "]);
         assert_eq!(
             split("\u{A0}\u{85}a\u{2028}!\u{1C}b"),
             ["\u{A0}", "\u{85}a", "\u{2028}", "!\u{1C}", "b"]

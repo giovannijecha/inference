@@ -55,9 +55,8 @@ memory is the process working-set peak, not only tensor payload size.
 All samples produced the same eight generated IDs for both populated
 prefix lengths. The packed implementation also matched all 23 checked
 full-logit snapshots bit for bit against the scalar implementation,
-including checks crossing the LFM3 sliding window. The fixed Qwen3
-checkpoint was retained as a separate regression case. Native Windows and
-Linux executables under WSL passed the workspace correctness checks.
+including checks crossing the LFM3 sliding window. Native Windows and Linux
+executables under WSL passed the workspace correctness checks.
 
 These measurements describe one CPU, one thread, one quantization, and
 short populated contexts. They do not characterize GPU inference, other
@@ -135,3 +134,132 @@ These results describe the pinned checkpoint, tested GPU, compute profile,
 populated workloads, thermal conditioning and repeated-shape execution
 mode only. They do not establish performance on other models, devices,
 longer contexts, cold first-use shapes, or general output quality.
+
+## Stateful runtime verification
+
+The trained-checkpoint verifier exercises the same library contracts as the
+CLI, rather than constructing a separate inference implementation. Use the
+pinned LFM3 checkpoint and the explicit profile being evaluated:
+
+```sh
+cargo run --release --locked --offline -p inference-core --example runtime_verify -- "/path/to/LFM3-1.7B-Q8_0.gguf" chat avx2-packed
+cargo run --release --locked --offline -p inference-core --example runtime_verify --features cuda -- "/path/to/LFM3-1.7B-Q8_0.gguf" chat cuda-q16
+cargo run --release --locked --offline -p inference-core --example runtime_verify --features cuda -- "/path/to/LFM3-1.7B-Q8_0.gguf" long-chat cuda-q16
+cargo run --release --locked --offline -p inference-core --example runtime_verify --features cuda -- "/path/to/LFM3-1.7B-Q8_0.gguf" context avx2-packed cuda-f32 cuda-q16
+```
+
+`chat` checks exact conversation framing, newly evaluated input counts,
+cached versus fresh token replay, streaming versus joined decoding,
+seeded sampling, stopping, preflight rejection, invalidation and reset.
+The supported profiles are `scalar`, `avx2-packed`, `cuda-f32`, and
+`cuda-q16`. Use `context avx2-packed` without the CUDA feature for the
+CPU-only long-context comparison. The scalar oracle is intentionally slow.
+
+`context` actually evaluates 4,096 tokens in mixed prefill and decode
+operations, rather than merely allocating that capacity. The fixed input
+ID fingerprint is `913b5563c68bcf0d` (FNV-1a64 over little-endian IDs).
+Full 128,000-logit snapshots occur at positions 1, 128, 512, 1,023,
+1,024, 1,025, 2,047, 2,048, 2,049, 3,072, 4,095 and 4,096. The packed
+CPU result must match the platform's fresh scalar oracle bit for bit;
+CUDA F32 and Q16 must preserve the exact winner at every snapshot and
+meet their existing absolute error ceilings of `1e-4` and `1e-2`.
+Requests for capacity 4,097 and appends after position 4,096 fail explicitly.
+
+The full populated-context comparison passed on Windows x86-64 and native
+Linux x86-64 under WSL, using the pinned checkpoint and the same RTX 5070 Ti
+Laptop GPU. All twelve winners were exact on all four profiles; packed CPU
+matched each platform's scalar logits bit for bit.
+
+| Platform | CUDA F32 maximum absolute logit error | CUDA Q16 maximum absolute logit error |
+|---|---:|---:|
+| Windows | 0.000043 | 0.002062 |
+| Native Linux under WSL | 0.000068 | 0.002062 |
+
+The 4,096-token LFM3 session has six global and five 256-token sliding
+attention layers. Its F32 KV storage is 176 MiB on CPU (full per-layer
+allocation) and 101 MiB on CUDA (bounded sliding rings); these are storage
+calculations, excluding weights and scratch. The measured model-owned CUDA
+peak during the full mixed-prefill/decode verifier was approximately
+1,869 MiB for F32 and 1,864 MiB for Q16 on both platforms.
+
+`long-chat` uses an actual retained conversation, with a first committed
+turn of 1,347 tokens. The follow-up evaluates 24 new input tokens rather
+than the full 1,371-token replay; the two paths must produce the same
+generated IDs and text. A final turn fills the context including its
+closing frame. A further turn is rejected without changing the transcript,
+and the conversation can be reset without reloading the model.
+This verification passed with packed CPU and both CUDA profiles on Windows
+and native Linux under WSL. The short chat checks also passed on scalar CPU
+on both platforms, including the streamed Unicode and seeded sampling cases.
+
+The verifier reports observed phase timings, not a thermal-conditioned
+throughput campaign. Raw fresh replay and cached conversation have
+different post-last-token work: a conversation also retains its closing
+frame. A shorter prefill is not a guarantee of lower total latency on
+every GPU shape. Sampled generation reads full logits into the host
+sampler; raw greedy benchmark rates are not sampled-stream rates.
+
+## Stateful-runtime performance regression
+
+The stateful runtime was compared with the preceding native engine at
+`2369415` rebuilt from its exact Git source, on the same Windows workstation
+and pinned LFM3 Q8_0 weights. Both builds used Rust 1.95 and Clang 22.
+Two paired campaigns reversed engine order; each measured nine samples
+per shape, for 18 samples per engine and shape. The CPU was pinned to
+logical CPU 0; CUDA used the explicit Q16 profile, context 512, eight
+full-shape warmups and 20-second idle intervals. The CPU also had a
+20-second idle interval before each engine load. No sample was discarded.
+
+The predeclared regression gate required identical input fingerprints and
+generated IDs, unchanged model-owned CUDA allocations, pooled median
+prefill and TTFT no more than 5% slower, and decode rate no more than 5%
+lower. All gates passed; the CUDA IDs also matched the sealed earlier
+benchmark. This was a native before/after comparison, not a new external
+runtime comparison.
+
+| Profile | Populated input | Prefill ms, previous / current | TTFT ms, previous / current | Decode tok/s, previous / current |
+|---|---:|---:|---:|---:|
+| CPU packed | 32 | 789.43 / 782.51 | 794.25 / 787.41 | 12.90 / 12.97 |
+| CPU packed | 128 | 3077.22 / 3052.45 | 3082.16 / 3057.43 | 12.59 / 12.79 |
+| CUDA Q16 | 32 | 8.11 / 8.12 | 8.16 / 8.21 | 269.57 / 261.78 |
+| CUDA Q16 | 128 | 11.42 / 11.43 | 11.50 / 11.49 | 245.30 / 245.32 |
+| CUDA Q16 | 256 | 18.77 / 18.76 | 18.81 / 18.84 | 244.96 / 244.97 |
+| CUDA Q16 | 384 | 25.88 / 25.88 | 25.94 / 26.00 | 244.72 / 244.68 |
+
+The largest pooled latency increase was 0.64%; the largest decode-rate
+decrease was 2.89%, on the short 32-token workload. Peak host resident
+memory was 1,831.4 / 1,829.8 MiB on CPU and 419.6 / 419.7 MiB on CUDA.
+Model-owned CUDA peaks were unchanged at 1,781.8 MiB for the short shapes
+and 1,800.9 MiB for the sliding shapes.
+
+## Longer-context CUDA workload
+
+On the same RTX 5070 Ti Laptop GPU and driver, a separate native Q16 run
+used capacity 4,096, 64 generated IDs, eight full-shape warmups, nine
+samples per shape and 20-second idle intervals:
+
+```sh
+cargo run --release --locked --offline -p inference-core --example cpu_bench --features cuda -- "/path/to/LFM3-1.7B-Q8_0.gguf" --device cuda --cuda-compute q16 --cpu all --context 4096 --prompts 1024,3072,4032 --new-tokens 64 --repeat 9 --cuda-warmups 8 --cuda-idle-ms 20000
+```
+
+| Populated input | Prefill ms | TTFT ms | Decode tok/s |
+|---:|---:|---:|---:|
+| 1,024 | 76.55 [75.61–78.58] | 76.63 [75.70–78.67] | 269.36 [242.25–290.03] |
+| 3,072 | 283.41 [281.93–284.26] | 283.59 [282.15–284.36] | 234.89 [234.35–235.25] |
+| 4,032 | 404.87 [403.33–406.43] | 404.96 [403.42–406.52] | 233.10 [232.68–233.29] |
+
+Values are medians and observed ranges. Every sample retained its shape's
+exact generated IDs. The model-owned peak was 1,895.4 MiB and host peak
+420.0 MiB. The GPU sampler observed a maximum of 82.81 °C over the complete
+regression, long-context and conversation campaigns; system power settings
+were not overridden. These raw greedy measurements do not time chat framing,
+sampling, or committing the final conversation frame.
+
+In three separate Q16 `long-chat` runs with 20 seconds of idle before each
+load, the cached follow-up used 24 newly evaluated tokens versus 1,371
+in a fresh raw replay, with exact matching reply IDs (`Plum`). Median
+prefill was 26.1 / 180.5 ms (cached / fresh), and median request time was
+56.9 / 190.1 ms, including the cached conversation's retained closing
+frame. Each run then filled all 4,096 committed positions and passed
+rejection and reset. This is a fixed long-prefix cache-reuse workload,
+not a universal chatbot quality or latency claim.

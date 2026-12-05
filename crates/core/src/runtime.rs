@@ -1,46 +1,42 @@
-//! Model loading, checked sessions and deterministic greedy continuation.
+//! Local model loading and checked, incremental execution sessions.
 
 use std::path::Path;
 
 #[cfg(feature = "cuda")]
 use crate::cuda::Cuda;
 use crate::{
-    CpuKernel, Device, DeviceMemory, Error, Result, Tokenizer, cpu::Cpu, gguf::Gguf, lfm3, qwen3,
-    tokenizer::Profile,
+    CpuKernel, Device, DeviceMemory, Error, Result, Tokenizer,
+    chat_template::ChatTemplate,
+    cpu::Cpu,
+    gguf::Gguf,
+    lfm3,
+    sampling::{Sampler, argmax},
 };
 
-#[derive(Clone, Copy)]
-enum Architecture {
-    Qwen3,
-    Lfm3,
-}
-
-impl Architecture {
-    fn read(gguf: &Gguf) -> Result<Self> {
-        if gguf.contains_key("general.type") && gguf.text("general.type")? != "model" {
-            return Err(Error::unsupported(
-                "expected a GGUF model, not an adapter or vocabulary",
-            ));
-        }
-        match gguf.text("general.architecture")? {
-            "qwen3" => Ok(Self::Qwen3),
-            "lfm3" => Ok(Self::Lfm3),
-            name => Err(Error::unsupported(format!("architecture {name:?}"))),
-        }
+fn check_architecture(gguf: &Gguf) -> Result<()> {
+    if gguf.contains_key("general.type") && gguf.text("general.type")? != "model" {
+        return Err(Error::unsupported(
+            "expected a GGUF model, not an adapter or vocabulary",
+        ));
+    }
+    match gguf.text("general.architecture")? {
+        "lfm3" => Ok(()),
+        name => Err(Error::unsupported(format!("architecture {name:?}"))),
     }
 }
 
 enum Network {
-    Qwen3(qwen3::Network),
-    Lfm3(lfm3::Network<Cpu>),
+    Cpu(Box<lfm3::Network<Cpu>>),
     #[cfg(feature = "cuda")]
-    CudaLfm3(Box<lfm3::Network<Cuda>>),
+    Cuda(Box<lfm3::Network<Cuda>>),
 }
 
-/// A loaded single-file checkpoint. Sessions share its immutable weights.
+/// Loaded immutable weights, tokenizer and a verified optional chat profile.
+/// Each session owns its sequence state and shares the loaded model.
 pub struct Model {
     network: Network,
     tokenizer: Tokenizer,
+    chat_template: Option<ChatTemplate>,
 }
 
 impl Model {
@@ -54,52 +50,43 @@ impl Model {
         Self::load_on(path, Device::Cpu(kernel))
     }
 
-    /// Loads a supported checkpoint on the selected device, or returns an
-    /// error. Device selection is never an implicit fallback.
+    /// Loads on the selected device. Placement never falls back implicitly.
     pub fn load_on(path: impl AsRef<Path>, device: Device) -> Result<Self> {
         #[cfg(not(feature = "cuda"))]
         if matches!(device, Device::Cuda { .. }) {
             return Err(Error::unsupported("this build has no CUDA feature"));
         }
         let mut gguf = Gguf::open(path.as_ref())?;
-        let architecture = Architecture::read(&gguf)?;
-        match device {
-            Device::Cpu(kernel) => {
-                if !kernel.is_available() {
-                    return Err(Error::unsupported(format!(
-                        "CPU kernel {kernel:?} on this CPU"
-                    )));
-                }
-                if kernel.tile_size().is_some() && !matches!(architecture, Architecture::Lfm3) {
-                    return Err(Error::unsupported(
-                        "tiled CPU prefill is only verified for LFM3",
-                    ));
-                }
-                gguf.set_kernel(kernel);
-            }
-            Device::Cuda { .. } if !matches!(architecture, Architecture::Lfm3) => {
-                return Err(Error::unsupported(
-                    "CUDA execution is only verified for LFM3",
-                ));
-            }
-            Device::Cuda { .. } => (),
+        check_architecture(&gguf)?;
+        if let Device::Cpu(kernel) = device
+            && !kernel.is_available()
+        {
+            return Err(Error::unsupported(format!(
+                "CPU kernel {kernel:?} on this CPU"
+            )));
         }
-        let tokenizer = read_tokenizer(&mut gguf, architecture)?;
+        let tokenizer = read_tokenizer(&mut gguf)?;
+        let chat_template =
+            ChatTemplate::recognize(&tokenizer, gguf.text("tokenizer.chat_template").ok());
         let vocab = tokenizer.vocab_size();
-        let network = match (architecture, device) {
-            (Architecture::Qwen3, Device::Cpu(_)) => {
-                Network::Qwen3(qwen3::Network::load(gguf, vocab)?)
-            }
-            (Architecture::Lfm3, Device::Cpu(kernel)) => {
-                Network::Lfm3(lfm3::Network::load(gguf, vocab, Cpu(kernel))?)
+        let network = match device {
+            Device::Cpu(kernel) => {
+                Network::Cpu(Box::new(lfm3::Network::load(gguf, vocab, Cpu(kernel))?))
             }
             #[cfg(feature = "cuda")]
-            (Architecture::Lfm3, Device::Cuda { ordinal, compute }) => Network::CudaLfm3(Box::new(
-                lfm3::Network::load(gguf, vocab, Cuda::open(ordinal, compute)?)?,
-            )),
-            _ => return Err(Error::unsupported("selected model/device combination")),
+            Device::Cuda { ordinal, compute } => Network::Cuda(Box::new(lfm3::Network::load(
+                gguf,
+                vocab,
+                Cuda::open(ordinal, compute)?,
+            )?)),
+            #[cfg(not(feature = "cuda"))]
+            Device::Cuda { .. } => unreachable!("CUDA availability was checked"),
         };
-        Ok(Self { network, tokenizer })
+        Ok(Self {
+            network,
+            tokenizer,
+            chat_template,
+        })
     }
 
     /// The byte-BPE tokenizer associated with the loaded weights.
@@ -107,21 +94,31 @@ impl Model {
         &self.tokenizer
     }
 
-    /// Largest supported session for this checkpoint, subject to the KV budget.
+    /// Largest verified session for this checkpoint, subject to the KV budget.
     pub fn context_limit(&self) -> usize {
         match &self.network {
-            Network::Qwen3(model) => model.context_limit(),
-            Network::Lfm3(model) => model.context_limit(),
+            Network::Cpu(model) => model.context_limit(),
             #[cfg(feature = "cuda")]
-            Network::CudaLfm3(model) => model.context_limit(),
+            Network::Cuda(model) => model.context_limit(),
         }
+    }
+
+    /// Whether the checkpoint has a recognized text-only chat template.
+    pub fn supports_chat(&self) -> bool {
+        self.chat_template.is_some()
+    }
+
+    pub(crate) fn chat_template(&self) -> Result<&ChatTemplate> {
+        self.chat_template
+            .as_ref()
+            .ok_or_else(|| Error::unsupported("checkpoint has no verified text chat template"))
     }
 
     /// Native accelerator allocation accounting, when using CUDA.
     pub fn device_memory(&self) -> Result<Option<DeviceMemory>> {
         match &self.network {
             #[cfg(feature = "cuda")]
-            Network::CudaLfm3(net) => net.device().memory().map(Some),
+            Network::Cuda(net) => net.device().memory().map(Some),
             _ => Ok(None),
         }
     }
@@ -129,10 +126,9 @@ impl Model {
     /// Starts an empty, independent session with a fixed token capacity.
     pub fn session(&self, context: usize) -> Result<Session<'_>> {
         let forward = match &self.network {
-            Network::Qwen3(net) => Forward::Qwen3(net, Box::new(net.workspace(context)?)),
-            Network::Lfm3(net) => Forward::Lfm3(net, net.workspace(context)?),
+            Network::Cpu(net) => Forward::Cpu(net, net.workspace(context)?),
             #[cfg(feature = "cuda")]
-            Network::CudaLfm3(net) => Forward::CudaLfm3(net, Some(net.workspace(context)?)),
+            Network::Cuda(net) => Forward::Cuda(net, Some(net.workspace(context)?)),
         };
         Ok(Session {
             forward,
@@ -142,91 +138,28 @@ impl Model {
             logits: vec![0.0; self.tokenizer.vocab_size()],
         })
     }
-
-    /// Extends raw UTF-8 text with greedy tokens. The budget counts both prompt
-    /// tokens and the requested continuation. End tokens are not returned.
-    pub fn generate(
-        &self,
-        prompt: &str,
-        max_new_tokens: usize,
-        context: usize,
-    ) -> Result<Generation> {
-        let prompt = self.tokenizer.encode(prompt)?;
-        self.generate_ids(&prompt, max_new_tokens, context, |_| {})
-    }
-
-    /// The same greedy path as `generate`, with pre-tokenized input and phase
-    /// notifications for callers measuring the actual work.
-    pub fn generate_ids(
-        &self,
-        prompt: &[u32],
-        max_new_tokens: usize,
-        context: usize,
-        mut observe: impl FnMut(GenerationEvent),
-    ) -> Result<Generation> {
-        if max_new_tokens == 0 {
-            return Err(Error::invalid("maximum new tokens must be positive"));
-        }
-        if prompt.is_empty() {
-            return Err(Error::invalid("empty tokenized prompt"));
-        }
-        if max_new_tokens > context.saturating_sub(prompt.len()) {
-            return Err(Error::invalid(format!(
-                "{} prompt tokens plus {max_new_tokens} new tokens exceed context {context}",
-                prompt.len()
-            )));
-        }
-        let mut session = self.session(context)?;
-        observe(GenerationEvent::PrefillStarted);
-        let selected = session.append(prompt, true)?;
-        observe(GenerationEvent::PrefillFinished);
-        let mut token = selected.unwrap_or_else(|| argmax(&session.logits));
-        let mut tokens = Vec::with_capacity(max_new_tokens);
-        let stopped_on_eos = loop {
-            if self.tokenizer.is_stop(token) {
-                break true;
-            }
-            tokens.push(token);
-            observe(GenerationEvent::Token(token));
-            if tokens.len() == max_new_tokens {
-                break false;
-            }
-            token = session.step_token(token)?;
-        };
-        let text = self.tokenizer.decode(&tokens)?;
-        Ok(Generation {
-            tokens,
-            text,
-            stopped_on_eos,
-        })
-    }
 }
 
 impl Tokenizer {
-    /// Reads a supported tokenizer and checks GGUF tensor framing without
-    /// loading weight payloads. Raw text does not recognize control tokens.
+    /// Reads a supported tokenizer and checks GGUF framing without loading
+    /// weight payloads. Raw text does not recognize control tokens.
     pub fn from_gguf(path: impl AsRef<Path>) -> Result<Self> {
         let mut gguf = Gguf::open(path.as_ref())?;
-        let architecture = Architecture::read(&gguf)?;
-        read_tokenizer(&mut gguf, architecture)
+        check_architecture(&gguf)?;
+        read_tokenizer(&mut gguf)
     }
 }
 
-fn read_tokenizer(gguf: &mut Gguf, architecture: Architecture) -> Result<Tokenizer> {
-    let (profile, pre) = match architecture {
-        Architecture::Qwen3 => (Profile::Qwen2, "qwen2"),
-        Architecture::Lfm3 => (Profile::Lfm2, "lfm2"),
-    };
-    if gguf.text("tokenizer.ggml.model")? != "gpt2" || gguf.text("tokenizer.ggml.pre")? != pre {
-        return Err(Error::unsupported(format!(
-            "expected GPT-2 byte BPE with pre-tokenizer {pre}"
-        )));
+fn read_tokenizer(gguf: &mut Gguf) -> Result<Tokenizer> {
+    if gguf.text("tokenizer.ggml.model")? != "gpt2" || gguf.text("tokenizer.ggml.pre")? != "lfm2" {
+        return Err(Error::unsupported(
+            "expected GPT-2 byte BPE with pre-tokenizer lfm2",
+        ));
     }
     if gguf.flag("tokenizer.ggml.add_bos_token")? || gguf.flag("tokenizer.ggml.add_eos_token")? {
         return Err(Error::unsupported("automatic BOS or EOS insertion"));
     }
     Tokenizer::new(
-        profile,
         gguf.take_texts("tokenizer.ggml.tokens")?,
         gguf.take_i32s("tokenizer.ggml.token_type")?,
         gguf.take_texts("tokenizer.ggml.merges")?,
@@ -234,30 +167,21 @@ fn read_tokenizer(gguf: &mut Gguf, architecture: Architecture) -> Result<Tokeniz
     )
 }
 
-/// Phase boundaries emitted by the shared greedy inference path.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GenerationEvent {
-    PrefillStarted,
-    PrefillFinished,
-    Token(u32),
-}
-
-/// Greedy continuation, excluding any end token and the original prompt.
-#[derive(Debug)]
-pub struct Generation {
-    pub tokens: Vec<u32>,
-    pub text: String,
-    pub stopped_on_eos: bool,
-}
-
 enum Forward<'a> {
-    Qwen3(&'a qwen3::Network, Box<qwen3::Workspace>),
-    Lfm3(&'a lfm3::Network<Cpu>, Box<lfm3::Workspace<Cpu>>),
+    Cpu(&'a lfm3::Network<Cpu>, Box<lfm3::Workspace<Cpu>>),
     #[cfg(feature = "cuda")]
-    CudaLfm3(&'a lfm3::Network<Cuda>, Option<Box<lfm3::Workspace<Cuda>>>),
+    Cuda(&'a lfm3::Network<Cuda>, Option<Box<lfm3::Workspace<Cuda>>>),
 }
 
-/// An incremental, single-sequence context.
+#[derive(PartialEq, Eq)]
+enum Output {
+    State,
+    Logits,
+    Greedy,
+}
+
+/// Incremental, single-sequence context. Invalid input does not advance it;
+/// a failed evaluation invalidates the potentially partial layer state.
 pub struct Session<'a> {
     forward: Forward<'a>,
     context: usize,
@@ -267,20 +191,67 @@ pub struct Session<'a> {
 }
 
 impl Session<'_> {
+    /// Number of tokens already evaluated into this session's state.
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    /// Fixed maximum number of tokens in this session.
+    pub fn capacity(&self) -> usize {
+        self.context
+    }
+
+    /// Space remaining without resetting or changing the context.
+    pub fn remaining(&self) -> usize {
+        self.context - self.position
+    }
+
     /// Appends a prefix, computing logits only after its last token.
-    /// A bad input ID or capacity request does not consume any tokens. A
-    /// failed evaluation invalidates the session's layer state.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
-        self.append(tokens, false)?;
+        self.append(tokens, Output::Logits)?;
         Ok(&self.logits)
     }
 
-    fn append(&mut self, tokens: &[u32], greedy: bool) -> Result<Option<u32>> {
+    /// Consumes one token and returns next-token logits in vocabulary order.
+    pub fn step(&mut self, token: u32) -> Result<&[f32]> {
+        self.prefill(std::slice::from_ref(&token))
+    }
+
+    pub(crate) fn select(&mut self, tokens: &[u32], sampler: &mut Sampler) -> Result<u32> {
+        if sampler.is_greedy() {
+            let selected = self.append(tokens, Output::Greedy)?;
+            Ok(selected.unwrap_or_else(|| argmax(&self.logits)))
+        } else {
+            self.append(tokens, Output::Logits)?;
+            sampler.sample(&self.logits)
+        }
+    }
+
+    /// Retains completed turn tokens without computing an unused distribution.
+    pub(crate) fn retain(&mut self, tokens: &[u32]) -> Result<()> {
+        self.append(tokens, Output::State)?;
+        Ok(())
+    }
+
+    pub(crate) fn check_state(&self) -> Result<()> {
+        if self.failed {
+            return Err(Error::invalid(
+                "session cannot be reused after a failed evaluation or stream",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.failed = true;
+    }
+
+    fn append(&mut self, tokens: &[u32], output: Output) -> Result<Option<u32>> {
         self.check_state()?;
-        let (&last, rest) = tokens
-            .split_last()
-            .ok_or_else(|| Error::invalid("empty tokenized prompt"))?;
-        if tokens.len() > self.context - self.position {
+        if tokens.is_empty() {
+            return Err(Error::invalid("empty tokenized prompt"));
+        }
+        if tokens.len() > self.remaining() {
             return Err(Error::invalid("prefix exceeds remaining session context"));
         }
         if let Some(&bad) = tokens.iter().find(|&&id| id as usize >= self.logits.len()) {
@@ -288,100 +259,37 @@ impl Session<'_> {
                 "token id {bad} is outside the vocabulary"
             )));
         }
+        let wants_logits = output != Output::State;
+        let host = wants_logits.then_some(self.logits.as_mut_slice());
+        let greedy = output == Output::Greedy;
         let result = match &mut self.forward {
-            Forward::Lfm3(net, work) => {
-                Some(net.evaluate(tokens, self.position, work, Some(&mut self.logits), greedy))
-            }
+            Forward::Cpu(net, work) => net.evaluate(tokens, self.position, work, host, greedy),
             #[cfg(feature = "cuda")]
-            Forward::CudaLfm3(net, work) => Some(net.evaluate(
+            Forward::Cuda(net, work) => net.evaluate(
                 tokens,
                 self.position,
                 work.as_deref_mut().expect("live workspace"),
-                Some(&mut self.logits),
-                greedy,
-            )),
-            Forward::Qwen3(..) => None,
-        };
-        if let Some(result) = result {
-            let selected = self.complete(result, true)?;
-            self.position += tokens.len();
-            return Ok(selected);
-        }
-        for &token in rest {
-            self.advance(token, false, false)?;
-        }
-        self.advance(last, true, greedy)
-    }
-
-    /// Consumes one token and returns next-token logits in vocabulary order.
-    pub fn step(&mut self, token: u32) -> Result<&[f32]> {
-        self.advance(token, true, false)?;
-        Ok(&self.logits)
-    }
-
-    fn step_token(&mut self, token: u32) -> Result<u32> {
-        let selected = self.advance(token, true, true)?;
-        Ok(selected.unwrap_or_else(|| argmax(&self.logits)))
-    }
-
-    fn check_state(&self) -> Result<()> {
-        if self.failed {
-            return Err(Error::invalid(
-                "session cannot be reused after a failed evaluation",
-            ));
-        }
-        Ok(())
-    }
-
-    fn advance(&mut self, token: u32, compute_logits: bool, greedy: bool) -> Result<Option<u32>> {
-        self.check_state()?;
-        if token as usize >= self.logits.len() {
-            return Err(Error::invalid(format!(
-                "token id {token} is outside the vocabulary"
-            )));
-        }
-        if self.position == self.context {
-            return Err(Error::invalid("session context is full"));
-        }
-        let logits = compute_logits.then_some(self.logits.as_mut_slice());
-        let result = match &mut self.forward {
-            Forward::Qwen3(net, work) => {
-                net.forward(token, self.position, work, logits);
-                Ok(None)
-            }
-            Forward::Lfm3(net, work) => net.evaluate(
-                std::slice::from_ref(&token),
-                self.position,
-                work,
-                logits,
-                greedy,
-            ),
-            #[cfg(feature = "cuda")]
-            Forward::CudaLfm3(net, work) => net.evaluate(
-                std::slice::from_ref(&token),
-                self.position,
-                work.as_deref_mut().expect("live workspace"),
-                logits,
+                host,
                 greedy,
             ),
         };
-        let selected = self.complete(result, compute_logits)?;
-        self.position += 1;
+        let selected = self.complete(result, wants_logits)?;
+        self.position += tokens.len();
         Ok(selected)
     }
 
     fn complete(&mut self, result: Result<Option<u32>>, check_logits: bool) -> Result<Option<u32>> {
         match result {
             Err(error) => {
-                self.failed = true;
+                self.invalidate();
                 Err(error)
             }
             Ok(Some(token)) if token as usize >= self.logits.len() => {
-                self.failed = true;
+                self.invalidate();
                 Err(Error::invalid("device produced an invalid token ID"))
             }
             Ok(None) if check_logits && self.logits.iter().any(|score| !score.is_finite()) => {
-                self.failed = true;
+                self.invalidate();
                 Err(Error::invalid("model produced non-finite logits"))
             }
             Ok(selected) => Ok(selected),
@@ -393,30 +301,10 @@ impl Session<'_> {
 impl Drop for Session<'_> {
     fn drop(&mut self) {
         if !self.failed
-            && let Forward::CudaLfm3(net, work) = &mut self.forward
+            && let Forward::Cuda(net, work) = &mut self.forward
             && let Some(work) = work.take()
         {
             net.recycle(work);
         }
-    }
-}
-
-fn argmax(scores: &[f32]) -> u32 {
-    let mut winner = 0;
-    for i in 1..scores.len() {
-        if scores[i] > scores[winner] {
-            winner = i;
-        }
-    }
-    winner as u32
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn greedy_ties_keep_the_lowest_id() {
-        assert_eq!(argmax(&[-2.0, -1.0, -1.0, -5.0]), 1);
     }
 }

@@ -1,7 +1,8 @@
 //! Tiny generated test checkpoints, never trained weights or network fixtures.
 
-pub mod dense_reference;
+pub mod chat;
 pub mod lfm3;
+pub mod lfm_reference;
 
 use std::{
     env, fs,
@@ -19,7 +20,6 @@ const HIDDEN: usize = 64;
 const HEAD: usize = 16;
 const QUERY: usize = 64;
 const KV: usize = 32;
-const LAYERS: usize = 2;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Encoding {
@@ -41,6 +41,14 @@ pub struct Tensor {
 
 impl Checkpoint {
     pub fn new(encoding: Encoding, force_output: Option<u32>) -> Self {
+        let mut model = lfm3::checkpoint(encoding, [0, 2, 2]);
+        if let Some(id) = force_output {
+            model.force_output_from(u32::from(b'A'), id, encoding);
+        }
+        model
+    }
+
+    fn base(encoding: Encoding) -> Self {
         let mut model = Self {
             metadata: Vec::new(),
             tensors: Vec::new(),
@@ -50,33 +58,11 @@ impl Checkpoint {
         let mut types = vec![1_i32; VOCAB];
         types[EOS as usize] = 3;
         types[END_OF_TEXT as usize] = 3;
-        model.put_text("general.architecture", "qwen3");
+        model.put_text("general.architecture", "lfm3");
         model.put_text("general.type", "model");
-        for (key, value) in [
-            ("qwen3.embedding_length", WIDTH),
-            ("qwen3.feed_forward_length", HIDDEN),
-            ("qwen3.block_count", LAYERS),
-            ("qwen3.context_length", 32),
-            ("qwen3.attention.head_count", QUERY / HEAD),
-            ("qwen3.attention.head_count_kv", KV / HEAD),
-            ("qwen3.attention.key_length", HEAD),
-            ("qwen3.attention.value_length", HEAD),
-            ("tokenizer.ggml.eos_token_id", EOS as usize),
-        ] {
-            model.put(key, 4, (value as u32).to_le_bytes().to_vec());
-        }
-        model.put(
-            "qwen3.attention.layer_norm_rms_epsilon",
-            6,
-            1e-5_f32.to_le_bytes().to_vec(),
-        );
-        model.put(
-            "qwen3.rope.freq_base",
-            6,
-            10_000.0_f32.to_le_bytes().to_vec(),
-        );
+        model.put("tokenizer.ggml.eos_token_id", 4, EOS.to_le_bytes().to_vec());
         model.put_text("tokenizer.ggml.model", "gpt2");
-        model.put_text("tokenizer.ggml.pre", "qwen2");
+        model.put_text("tokenizer.ggml.pre", "lfm2");
         model.put_texts("tokenizer.ggml.tokens", &tokens);
         model.put_texts("tokenizer.ggml.merges", &["a b".into()]);
         let mut type_data = 5_u32.to_le_bytes().to_vec();
@@ -85,43 +71,72 @@ impl Checkpoint {
         model.put("tokenizer.ggml.token_type", 9, type_data);
         model.matrix("token_embd.weight", WIDTH, VOCAB, 1, encoding);
         model.norm("output_norm.weight", WIDTH, 2);
-        for layer in 0..LAYERS {
-            let name = |suffix: &str| format!("blk.{layer}.{suffix}.weight");
-            let base = layer as u32 * 11 + 3;
-            model.norm(&name("attn_norm"), WIDTH, base);
-            model.matrix(&name("attn_q"), WIDTH, QUERY, base + 1, encoding);
-            model.matrix(&name("attn_k"), WIDTH, KV, base + 2, encoding);
-            model.matrix(&name("attn_v"), WIDTH, KV, base + 3, encoding);
-            model.norm(&name("attn_q_norm"), HEAD, base + 4);
-            model.norm(&name("attn_k_norm"), HEAD, base + 5);
-            model.matrix(&name("attn_output"), QUERY, WIDTH, base + 6, encoding);
-            model.norm(&name("ffn_norm"), WIDTH, base + 7);
-            model.matrix(&name("ffn_gate"), WIDTH, HIDDEN, base + 8, encoding);
-            model.matrix(&name("ffn_up"), WIDTH, HIDDEN, base + 9, encoding);
-            model.matrix(&name("ffn_down"), HIDDEN, WIDTH, base + 10, encoding);
-        }
-        if let Some(id) = force_output {
-            // Every logit except id is zero. Choose the active row from the
-            // tied-model oracle for the first input 'A', whose score is > 0.
-            let mut rows = vec![0.0_f32; WIDTH * VOCAB];
-            let row = &mut rows[id as usize * WIDTH..][..WIDTH];
-            for (column, value) in row.iter_mut().enumerate() {
-                *value = f32::from(coefficient(1, b'A' as usize, column)) * scale(column);
-            }
-            model.tensors.push(Tensor {
-                name: "output.weight".into(),
-                shape: vec![WIDTH as u64, VOCAB as u64],
-                kind: 0,
-                bytes: rows.into_iter().flat_map(f32::to_le_bytes).collect(),
-            });
-        }
         model
+    }
+
+    fn force_output_from(&mut self, input: u32, target: u32, encoding: Encoding) {
+        assert!(input != target);
+        for tensor in &mut self.tensors {
+            if tensor.name.ends_with("shortconv.out_proj.weight")
+                || tensor.name.ends_with("attn_output.weight")
+                || tensor.name.ends_with("ffn_down.weight")
+            {
+                match encoding {
+                    Encoding::F32 => tensor.bytes.fill(0),
+                    Encoding::Q8 => {
+                        for block in tensor.bytes.chunks_exact_mut(34) {
+                            block[2..].fill(0);
+                        }
+                    }
+                }
+            }
+        }
+        let embedding = self
+            .tensors
+            .iter_mut()
+            .find(|tensor| tensor.name == "token_embd.weight")
+            .unwrap();
+        let row_bytes = match encoding {
+            Encoding::F32 => WIDTH * 4,
+            Encoding::Q8 => WIDTH + 2,
+        };
+        let rows = embedding.shape[1] as usize;
+        assert!((input as usize) < rows && (target as usize) < rows);
+        let source = embedding.bytes[input as usize * row_bytes..][..row_bytes].to_vec();
+        embedding.bytes.fill(0);
+        let source_offset = input as usize * row_bytes;
+        embedding.bytes[source_offset..source_offset + row_bytes].copy_from_slice(&source);
+        let target = target as usize * row_bytes;
+        embedding.bytes[target..target + row_bytes].copy_from_slice(&source);
+        match encoding {
+            Encoding::F32 => {
+                for chunk in embedding.bytes[target..target + row_bytes].chunks_exact_mut(4) {
+                    let value = f32::from_le_bytes(chunk.try_into().unwrap()) * 8.0;
+                    chunk.copy_from_slice(&value.to_le_bytes());
+                }
+            }
+            Encoding::Q8 => {
+                for value in &mut embedding.bytes[target + 2..target + row_bytes] {
+                    *value = ((*value as i8) * 8) as u8;
+                }
+            }
+        }
     }
 
     pub fn put_text(&mut self, key: &str, value: &str) {
         let mut data = Vec::new();
         string_at(&mut data, value);
         self.put(key, 8, data);
+    }
+
+    pub fn set_architecture(&mut self, name: &str) {
+        let (_, value) = self
+            .metadata
+            .iter_mut()
+            .find(|(key, _)| key == "general.architecture")
+            .unwrap();
+        value.truncate(4);
+        string_at(value, name);
     }
 
     fn put_texts(&mut self, key: &str, values: &[String]) {

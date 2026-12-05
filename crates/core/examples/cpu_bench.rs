@@ -56,7 +56,7 @@ struct Workload {
 }
 
 fn workload(model: &Model, length: usize) -> Result<Workload> {
-    let corpus: String = (0..96).map(|i| format!(
+    let corpus: String = (0..96.max(length.div_ceil(12))).map(|i| format!(
         "Entry {i}: In the archive, numbered drawers hold letters, maps, and notes for the next traveler.\n"
     )).collect();
     let tokenizer = model.tokenizer();

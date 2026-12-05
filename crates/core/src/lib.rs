@@ -2,6 +2,8 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod chat_template;
+mod conversation;
 mod cpu;
 #[cfg(feature = "cpu-timing")]
 pub mod cpu_timing;
@@ -9,15 +11,26 @@ pub mod cpu_timing;
 mod cuda;
 #[cfg(feature = "cuda-timing")]
 pub mod cuda_timing;
+mod generation;
 mod gguf;
 mod lfm3;
+mod limits;
 mod ops;
-mod qwen3;
 mod runtime;
+mod sampling;
+mod stream;
 mod tokenizer;
 
+#[cfg(test)]
+#[allow(dead_code)] // Shared support also has CLI-only helpers.
+#[path = "../tests/support/mod.rs"]
+mod test_support;
+
+pub use conversation::Conversation;
 pub use cpu::CpuKernel;
-pub use runtime::{Generation, GenerationEvent, Model, Session};
+pub use generation::{Generation, GenerationEvent, GenerationOptions, StopReason, StreamEvent};
+pub use runtime::{Model, Session};
+pub use sampling::SamplingOptions;
 pub use tokenizer::Tokenizer;
 
 use std::{fmt, io};

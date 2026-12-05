@@ -4,6 +4,7 @@ use super::{Checkpoint, Encoding, FileFixture, VOCAB, common, inference};
 use inference_core::{CpuKernel, CudaCompute, Device, Model};
 
 const MAX_LOGIT_ERROR: f32 = 3e-5;
+const MAX_Q16_LOGIT_ERROR: f32 = 5e-3;
 
 #[test]
 #[ignore = "requires an explicitly selected CUDA GPU"]
@@ -28,11 +29,9 @@ fn cuda_q16_sessions_keep_causal_state_across_tiles_and_reuse() {
     let compare_tiles = |a: &[f32], b: &[f32]| {
         assert_eq!(a.len(), b.len());
         assert_eq!(winner(a), winner(b));
-        assert!(
-            a.iter()
-                .zip(b)
-                .all(|(&x, &y)| x.is_finite() && y.is_finite() && (x - y).abs() <= 5e-3)
-        );
+        assert!(a.iter().zip(b).all(|(&x, &y)| x.is_finite()
+            && y.is_finite()
+            && (x - y).abs() <= MAX_Q16_LOGIT_ERROR));
     };
     let mut start = 0;
     for end in [1, 5, 14, 22, 25, prefix.len()] {
@@ -73,11 +72,9 @@ fn cuda_q16_repeated_prefill_shapes_advance_current_session() {
     .unwrap();
     let compare = |a: &[f32], b: &[f32]| {
         assert_eq!(winner(a), winner(b));
-        assert!(
-            a.iter()
-                .zip(b)
-                .all(|(&x, &y)| x.is_finite() && y.is_finite() && (x - y).abs() <= 5e-3)
-        );
+        assert!(a.iter().zip(b).all(|(&x, &y)| x.is_finite()
+            && y.is_finite()
+            && (x - y).abs() <= MAX_Q16_LOGIT_ERROR));
     };
     for count in [32, 33] {
         // First run captures and replays; the second recycles the workspace.
@@ -103,6 +100,97 @@ fn cuda_q16_repeated_prefill_shapes_advance_current_session() {
             drop(other);
         }
     }
+}
+
+#[test]
+#[ignore = "requires an explicitly selected CUDA GPU and a long 4096-token session"]
+fn cuda_q16_long_context_replays_prefill_and_decode_graphs_after_recycling() {
+    let mut checkpoint = common::lfm3::checkpoint(Encoding::Q8, [0, 2, 2]);
+    let (_, context) = checkpoint
+        .metadata
+        .iter_mut()
+        .find(|(key, _)| key == "lfm3.context_length")
+        .unwrap();
+    context[4..].copy_from_slice(&4096_u32.to_le_bytes());
+    let file = FileFixture::write(&checkpoint.bytes());
+    let cpu = Model::load(file.path()).unwrap();
+    let gpu = Model::load_on(
+        file.path(),
+        Device::Cuda {
+            ordinal: 0,
+            compute: CudaCompute::Q16,
+        },
+    )
+    .unwrap();
+    let prefix: Vec<_> = (0..4096)
+        .map(|index| u32::from(b'A' + ((index * 5 + index / 7) % 7) as u8))
+        .collect();
+    let compare_q16 = |reference: &[f32], actual: &[f32], position: usize| {
+        assert_eq!(reference.len(), VOCAB);
+        assert_eq!(actual.len(), VOCAB);
+        assert_eq!(
+            winner(reference),
+            winner(actual),
+            "token {position}: greedy ID"
+        );
+        for (id, (&expected, &observed)) in reference.iter().zip(actual).enumerate() {
+            assert!(
+                expected.is_finite() && observed.is_finite(),
+                "token {position}: non-finite logit {id}"
+            );
+            let error = (expected - observed).abs();
+            assert!(
+                error <= MAX_Q16_LOGIT_ERROR,
+                "token {position}, logit {id}: error {error:.8e}"
+            );
+        }
+    };
+
+    let mut reference = cpu.session(4096).unwrap();
+    let mut actual = gpu.session(4096).unwrap();
+    let mut start = 0;
+    // The second 256-token append captures this shape; later appends replay
+    // it with new input and cursor positions on both sides of 1024 and 2048.
+    for end in (256..=3840).step_by(256) {
+        compare_q16(
+            reference.prefill(&prefix[start..end]).unwrap(),
+            actual.prefill(&prefix[start..end]).unwrap(),
+            end,
+        );
+        start = end;
+    }
+    compare_q16(
+        reference.prefill(&prefix[start..4093]).unwrap(),
+        actual.prefill(&prefix[start..4093]).unwrap(),
+        4093,
+    );
+    // First decode captures; the next two replay at the final live positions.
+    for (position, &token) in prefix.iter().enumerate().skip(4093) {
+        compare_q16(
+            reference.step(token).unwrap(),
+            actual.step(token).unwrap(),
+            position + 1,
+        );
+    }
+    assert_eq!(actual.position(), 4096);
+    assert!(actual.step(u32::from(b'A')).is_err());
+    assert_eq!(actual.position(), 4096);
+    drop(actual);
+
+    // The pooled workspace still owns its captured decode graph. New history
+    // starts from zero and a new cursor, with different input tokens.
+    let mut fresh = cpu.session(4096).unwrap();
+    let mut recycled = gpu.session(4096).unwrap();
+    compare_q16(
+        fresh.prefill(&prefix[64..97]).unwrap(),
+        recycled.prefill(&prefix[64..97]).unwrap(),
+        33,
+    );
+    compare_q16(
+        fresh.step(prefix[97]).unwrap(),
+        recycled.step(prefix[97]).unwrap(),
+        34,
+    );
 }
 
 fn winner(scores: &[f32]) -> usize {
@@ -263,14 +351,12 @@ fn cuda_rejected_input_preserves_session_and_failed_evaluation_poisoning() {
 }
 
 #[test]
-fn cuda_rejects_unverified_qwen3_before_opening_a_device() {
-    let file = FileFixture::write(&Checkpoint::new(Encoding::Q8, None).bytes());
+fn cuda_rejects_unknown_architecture_before_opening_a_device() {
+    let mut checkpoint = Checkpoint::new(Encoding::Q8, None);
+    checkpoint.set_architecture("unverified_test_architecture");
+    let file = FileFixture::write(&checkpoint.bytes());
     let error = Model::load_on(file.path(), Device::cuda(0)).err().unwrap();
-    assert!(
-        error
-            .to_string()
-            .contains("CUDA execution is only verified for LFM3")
-    );
+    assert!(error.to_string().contains("architecture"));
     let output = inference()
         .arg("run")
         .arg(file.path())
@@ -278,5 +364,5 @@ fn cuda_rejects_unverified_qwen3_before_opening_a_device() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("only verified for LFM3"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("architecture"));
 }

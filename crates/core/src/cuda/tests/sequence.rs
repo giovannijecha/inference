@@ -90,6 +90,34 @@ fn shared_attention_panels_respect_causal_tails_and_wrapped_history() {
 
 #[test]
 #[ignore = "requires a compute capability 12.0 CUDA device"]
+fn long_attention_crosses_chunk_limits_and_fills_the_context() {
+    // Generic attention, the long score buffer, and the block-wide merge
+    // must all work with a populated global cache, not just its allocation.
+    let counts = &[512, 512, 1, 17, 512, 512, 512, 512, 512, 493, 1];
+    assert_eq!(counts.iter().sum::<usize>(), 4096);
+    verify_attention(
+        Heads {
+            query: 2,
+            kv: 1,
+            width: 18,
+        },
+        &[(4096, None, counts), (4096, Some(256), counts)],
+    );
+    // Exercise the 128-wide panel and partial specializations beyond 32
+    // merge chunks, with a short appended tail and a subsequent decode.
+    let counts = &[512, 512, 1, 17, 512, 512, 1];
+    verify_attention(
+        Heads {
+            query: 2,
+            kv: 1,
+            width: 128,
+        },
+        &[(4096, None, counts), (4096, Some(256), counts)],
+    );
+}
+
+#[test]
+#[ignore = "requires a compute capability 12.0 CUDA device"]
 fn shared_attention_never_uses_masked_nonfinite_keys_or_values() {
     let d = gpu();
     let _guard = d.enter().unwrap();

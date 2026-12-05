@@ -3,24 +3,23 @@
 An original native engine for running language models locally.
 
 Inference combines a small Rust core with explicit model architectures, native
-compute kernels, and reproducible evaluation. The engine runs independently
-of other inference runtimes and has no external Rust dependencies.
+compute kernels, persistent execution sessions, and reproducible evaluation.
+The engine runs independently of other inference runtimes and has no external
+Rust dependencies.
 
 ## Status
 
-Early development. The engine currently supports native inference
-and deterministic text generation with two verified GGUF checkpoints:
+Early development. The verified model profile is
+[LFM3-1.7B Q8_0](docs/MODELS.md#lfm3-17b), with scalar and accelerated x86-64
+CPU execution and native NVIDIA CUDA execution. The engine provides raw text
+continuation and a shared, stateful text generation runtime, including plain
+multi-turn chat, streaming, and seeded sampling.
 
-| Model | Weights | Execution |
-|---|---|---|
-| [LFM3-1.7B](docs/MODELS.md#lfm3-17b) | Q8_0 | Scalar, accelerated AVX2, native CUDA |
-| [Qwen3-0.6B](docs/MODELS.md#qwen3-06b) | Q8_0 | Scalar |
-
-Both CPU checkpoints and the LFM3 CUDA profiles have been verified on
-Windows x86-64 and in native Linux x86-64 executables under WSL, on compute
-capability 12.0 for CUDA. The WSL check used PTX generated through the
-local Windows Clang NVPTX compiler. Compatibility is specific to the
-documented artifacts and configurations, not every model packaged in GGUF.
+Compatibility is restricted to the documented artifacts and configurations,
+not every model packaged in GGUF. The runtime and full populated 4,096-token
+context checks passed on Windows x86-64 and native Linux under WSL.
+See [Models](docs/MODELS.md) and
+[Performance](docs/PERFORMANCE.md) for verification scope.
 
 ## Quick start
 
@@ -33,26 +32,27 @@ cd inference
 cargo build --release --locked --offline --workspace
 ```
 
-Download a verified checkpoint from [Models](docs/MODELS.md) and keep it
-outside the source tree. For example, with Qwen3-0.6B Q8_0:
+Download the verified checkpoint from [Models](docs/MODELS.md) and keep it
+outside the source tree. For example:
 
 ```sh
-cargo run --release --locked --offline -p inference-cli -- tokenize "/path/to/Qwen3-0.6B-Q8_0.gguf" "The capital of France is"
-cargo run --release --locked --offline -p inference-cli -- run "/path/to/Qwen3-0.6B-Q8_0.gguf" "The capital of France is" --max-new-tokens 8 --context 128
+cargo run --release --locked --offline -p inference-cli -- tokenize "/path/to/LFM3-1.7B-Q8_0.gguf" "La capitale d'Italia è"
+cargo run --release --locked --offline -p inference-cli -- run "/path/to/LFM3-1.7B-Q8_0.gguf" "La capitale d'Italia è" --max-new-tokens 6 --context 128
 ```
 
-The tokenizer returns `[785, 6722, 315, 9625, 374]`. The current CLI performs
-raw greedy continuation and writes only the generated text, including its
-leading space. It does not apply a chat template or download weights.
+The tokenizer returns `[2501, 36848, 277, 39211, 3292]`. The raw greedy
+continuation is ` Roma. La città è situ`. `run` writes only the continuation,
+including any leading space, without applying a chat template.
 
-For LFM3, select `--kernel avx2-packed` on x86-64 processors with AVX2 and
-F16C to use the verified packed CPU path. The portable scalar path is the
-default. Run the CLI with `--help` for the available options.
+On x86-64 processors with AVX2 and F16C, select `--kernel avx2-packed` for
+the accelerated LFM3 CPU path. The portable scalar path is the default.
 
-For native LFM3 CUDA execution, build with Clang 22 and its NVPTX target
-available (`INFERENCE_CUDA_CLANG` can select the device compiler). A CUDA
-driver supporting PTX 8.7 and a compute capability 12.0 device are required.
-The CPU-only build does not require either. CUDA placement is explicit:
+### Native CUDA
+
+Build with Clang 22 and its NVPTX target available (`INFERENCE_CUDA_CLANG`
+can select the device compiler). A CUDA driver supporting PTX 8.7 and a
+compute capability 12.0 device are required. The CPU-only build requires
+neither. CUDA placement is explicit:
 
 ```sh
 cargo run --release --locked --offline -p inference-cli --features cuda -- run "/path/to/LFM3-1.7B-Q8_0.gguf" "The capital of Italy is" --device cuda --max-new-tokens 8 --context 128
@@ -60,21 +60,47 @@ cargo run --release --locked --offline -p inference-cli --features cuda -- run "
 
 CUDA defaults to the strict F32 activation profile. Select
 `--cuda-compute q16` explicitly for the measured, block-scaled 16-bit
-fixed-point projection profile. Both profiles keep the original Q8_0
-weights and F32 sequence state and logits; exceptional Q16 blocks are
-evaluated using their original F32 inputs on the GPU. There is no implicit
-CPU placement fallback.
+fixed-point projection profile. Both retain the original Q8_0 weights and
+F32 sequence state and logits; exceptional Q16 blocks use their original
+F32 inputs on the GPU. There is no implicit CPU placement fallback.
+
+### Interactive chat
+
+```sh
+cargo run --release --locked --offline -p inference-cli --features cuda -- chat "/path/to/LFM3-1.7B-Q8_0.gguf" --device cuda --cuda-compute q16 --context 4096 --max-new-tokens 256
+```
+
+Use `--device cpu --kernel avx2-packed` instead for the corresponding CPU
+path. The model is loaded once; each new message appends to the existing
+conversation's KV cache and convolution history. The CLI reads one line
+per turn and streams valid UTF-8. `/reset` clears the conversation without
+reloading weights; `/exit` or end of input exits. `--system TEXT` supplies
+an optional system message that remains in effect after reset.
+
+The supported LFM3 template uses plain non-thinking text mode. The input,
+requested output, and closing frame must fit the remaining context before
+evaluation begins. History is never silently truncated and is not saved to
+disk. If context runs out, reset explicitly or choose a larger supported
+capacity for a new conversation.
+
+Both `run` and `chat` accept `--temperature`, `--top-k`, `--top-p`, and
+`--seed`. The defaults are greedy (`temperature=0`), no top-k or nucleus
+filter, and seed 0. A positive temperature enables sampled generation. The
+seed is initialized per request/turn; `top-k=0` and `top-p=1` disable their
+respective filters, and `top-k=1` is equivalent to greedy selection.
+Greedy generation retains device-side token selection
+on CUDA; sampling uses the shared host sampler over full logits.
 
 ## Design
 
-- One shared engine, with model-specific architecture adapters.
-- Explicit numerical formats, checked model loading, and session-owned state.
+- One shared engine, with explicit architecture and device boundaries.
+- Checked model loading, numerical formats, and session-owned state.
 - Scalar reference operations and independently verified acceleration.
+- A shared generation and conversation runtime usable by future clients.
 - Native Windows and Linux as first-class platform targets.
-- A small command-line client over the reusable library.
 
-See [Architecture](docs/ARCHITECTURE.md) for the current implementation and
-the boundaries for future device backends.
+See [Architecture](docs/ARCHITECTURE.md) for the implementation and public
+library contracts.
 
 ## Verification and performance
 
@@ -89,20 +115,18 @@ cargo clippy --locked --offline --workspace --all-targets -- -D warnings
 cargo test --locked --offline --workspace --all-targets
 ```
 
-For an enabled CUDA build, the explicit device tests run with
+For an enabled CUDA build, run the explicit device tests with
 `cargo test --release --locked --offline --workspace --features cuda -- --ignored --test-threads=1`.
-
-[Performance](docs/PERFORMANCE.md) documents reproducible measurements,
-including the exact workload, prefill latency, decode throughput, memory,
-and numerical checks. Results are scoped to the measured configuration.
+See [Performance](docs/PERFORMANCE.md) for deterministic regressions, context
+and generation verification, and measured workloads.
 
 ## Current limits
 
-Text-only, greedy generation; single-file GGUF v3 with supported architectures
-and tensor encodings; at most 1,024 session tokens, subject to the checkpoint
-and memory budget. Chat interfaces, serving, additional formats,
-long-context execution beyond this limit, and multimodal support are not yet
-implemented.
+Single-file GGUF v3 with supported tensor encodings; text-only inference and
+plain conversation with the documented model profile. Context capacity is
+bounded by the verified implementation and KV budget (at most 4,096 tokens).
+Other chat templates, multimodal inputs, tool calling, model serving,
+multi-device placement, and concurrent-request batching are not implemented.
 
 ## License
 

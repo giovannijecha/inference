@@ -1,6 +1,6 @@
 //! Loader-side validation for the tri-hybrid LFM3 profile.
 
-use crate::{Error, Result, gguf::Gguf, ops::Heads};
+use crate::{Error, Result, gguf::Gguf, limits::MAX_CONTEXT_TOKENS, ops::Heads};
 
 #[derive(Clone, Copy)]
 pub(super) enum LayerKind {
@@ -121,7 +121,7 @@ impl Config {
         let kv_bytes_per_token = 2 * attention_layers * heads.kv_width() * size_of::<f32>();
         let context_limit = gguf
             .dimension("lfm3.context_length", 1 << 20)?
-            .min(1024)
+            .min(MAX_CONTEXT_TOKENS)
             .min((256 << 20) / kv_bytes_per_token);
         Ok(Self {
             width: gguf.dimension("lfm3.embedding_length", 4096)?,

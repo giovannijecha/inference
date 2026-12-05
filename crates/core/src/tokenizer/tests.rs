@@ -22,17 +22,8 @@ fn fixture(extra: &[(&str, i32)]) -> (Vec<String>, Vec<i32>) {
 }
 
 fn make(extra: &[(&str, i32)], merges: &[&str]) -> Result<Tokenizer> {
-    make_with_profile(Profile::Qwen2, extra, merges)
-}
-
-fn make_with_profile(
-    profile: Profile,
-    extra: &[(&str, i32)],
-    merges: &[&str],
-) -> Result<Tokenizer> {
     let (tokens, types) = fixture(extra);
     Tokenizer::new(
-        profile,
         tokens,
         types,
         merges.iter().map(|rule| (*rule).into()).collect(),
@@ -53,6 +44,12 @@ fn byte_alphabet_and_lossy_utf8() {
     assert_eq!(tokenizer.decode(&[127, EOS, 102]).unwrap(), "é");
     assert_eq!(tokenizer.decode(&[127]).unwrap(), "\u{FFFD}");
     assert_eq!(tokenizer.decode(&[102, 0]).unwrap(), "\u{FFFD}!");
+    assert_eq!(tokenizer.token_bytes(127).unwrap(), Some(&[0xC3][..]));
+    assert_eq!(tokenizer.token_bytes(EOS).unwrap(), None);
+    assert!(matches!(
+        tokenizer.token_bytes(u32::MAX),
+        Err(Error::Invalid(_))
+    ));
     assert!(matches!(
         tokenizer.decode(&[u32::MAX]),
         Err(Error::Invalid(_))
@@ -79,7 +76,8 @@ fn raw_prompt_markers_do_not_emit_added_tokens() {
     .unwrap();
     let raw = "<|im_start|><think><|im_end|><|endoftext|>";
     let encoded = tokenizer.encode(raw).unwrap();
-    assert!(encoded.iter().all(|&id| id < EOS));
+    assert!(encoded.contains(&259));
+    assert!(encoded.iter().all(|&id| ![EOS, 257, 258].contains(&id)));
     assert_eq!(tokenizer.decode(&encoded).unwrap(), raw);
     assert!(tokenizer.is_stop(EOS));
     assert!(tokenizer.is_stop(257));
@@ -106,12 +104,10 @@ fn lfm2_looks_up_whole_pieces_before_ranked_bpe() {
         ("čĊ", NORMAL),
     ];
     let merges = ["a b", "č Ċ"];
-    let lfm2 = make_with_profile(Profile::Lfm2, &extra, &merges).unwrap();
-    let qwen2 = make(&extra, &merges).unwrap();
+    let lfm2 = make(&extra, &merges).unwrap();
 
     // LFM3 has whole-piece IDs such as "nclu" that are not found by BPE.
     assert_eq!(lfm2.encode("nclu").unwrap(), [260]);
-    assert_eq!(qwen2.encode("nclu").unwrap(), [77, 66, 75, 84]);
     // A non-matching piece still uses the ranks, not whole-piece substrings.
     assert_eq!(lfm2.encode("abc").unwrap(), [261, 66]);
     assert_eq!(lfm2.encode("nclus").unwrap(), [77, 66, 75, 84, 82]);
@@ -124,8 +120,7 @@ fn lfm2_looks_up_whole_pieces_before_ranked_bpe() {
 
 #[test]
 fn lfm2_recognizes_user_pieces_but_not_control_or_unused_spellings() {
-    let tokenizer = make_with_profile(
-        Profile::Lfm2,
+    let tokenizer = make(
         &[
             ("<think>", USER_DEFINED),
             ("</think>", USER_DEFINED),
@@ -153,13 +148,10 @@ fn lfm2_recognizes_user_pieces_but_not_control_or_unused_spellings() {
 #[test]
 fn lfm2_validates_literal_spellings_and_merge_types() {
     for extra in [vec![("", USER_DEFINED)], vec![("ab", USER_DEFINED); 2]] {
-        assert!(matches!(
-            make_with_profile(Profile::Lfm2, &extra, &[]),
-            Err(Error::Invalid(_))
-        ));
+        assert!(matches!(make(&extra, &[]), Err(Error::Invalid(_))));
     }
     assert!(matches!(
-        make_with_profile(Profile::Lfm2, &[("ab", USER_DEFINED)], &["a b"]),
+        make(&[("ab", USER_DEFINED)], &["a b"]),
         Err(Error::Invalid(_))
     ));
 }
@@ -197,8 +189,8 @@ fn merges_neither_cross_boundaries_nor_bypass_the_ranks() {
         &["1 2", "a !", "Ġ Ġ"],
     )
     .unwrap();
-    assert_eq!(tokenizer.encode("12a!").unwrap(), [16, 17, 64, 0]);
-    assert_eq!(tokenizer.encode("ab").unwrap(), [64, 65]);
+    assert_eq!(tokenizer.encode("12a!").unwrap(), [257, 64, 0]);
+    assert_eq!(tokenizer.encode("ab").unwrap(), [259]);
     assert_eq!(tokenizer.encode("  a").unwrap(), [220, 220, 64]);
     assert_eq!(tokenizer.encode("  ").unwrap(), [260]);
 }
@@ -248,18 +240,18 @@ fn rejects_invalid_vocabulary_metadata() {
     let (tokens, mut types) = fixture(&[]);
     types.pop();
     assert!(matches!(
-        Tokenizer::new(Profile::Qwen2, tokens, types, vec![], EOS),
+        Tokenizer::new(tokens, types, vec![], EOS),
         Err(Error::Invalid(_))
     ));
     let (tokens, mut types) = fixture(&[]);
     types[0] = CONTROL;
     assert!(matches!(
-        Tokenizer::new(Profile::Qwen2, tokens, types, vec![], EOS),
+        Tokenizer::new(tokens, types, vec![], EOS),
         Err(Error::Invalid(_))
     ));
     let (tokens, types) = fixture(&[]);
     assert!(matches!(
-        Tokenizer::new(Profile::Qwen2, tokens, types, vec![], 999),
+        Tokenizer::new(tokens, types, vec![], 999),
         Err(Error::Invalid(_))
     ));
     assert!(matches!(make(&[("", NORMAL)], &[]), Err(Error::Invalid(_))));
@@ -269,6 +261,10 @@ fn rejects_invalid_vocabulary_metadata() {
     ));
     assert!(matches!(
         make(&[("a", NORMAL)], &[]),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        make(&[("<|im_end|>", CONTROL)], &[]),
         Err(Error::Invalid(_))
     ));
     assert!(matches!(

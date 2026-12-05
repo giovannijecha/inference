@@ -156,7 +156,7 @@ impl Args {
         }
         if !(2..=128).contains(&parsed.new_tokens)
             || !(1..=12).contains(&parsed.repeat)
-            || !(3..=1024).contains(&parsed.context)
+            || parsed.context < 3
             || !(1..=8).contains(&parsed.prompts.len())
             || parsed
                 .prompts
@@ -164,7 +164,7 @@ impl Args {
                 .any(|&count| count < 8 || count.saturating_add(parsed.new_tokens) > parsed.context)
         {
             return Err(invalid(
-                "need 1..=12 repetitions, 2..=128 new tokens and 1..=8 prompt lengths >= 8 that fit the context (max 1024)",
+                "need 1..=12 repetitions, 2..=128 new tokens and 1..=8 prompt lengths >= 8 that fit the context; the model limit is checked on load",
             ));
         }
         Ok(Some(parsed))
@@ -199,6 +199,27 @@ mod tests {
         assert_eq!(parse("16,32").unwrap().unwrap().prompts, [16, 32]);
         assert!(parse("16,33").is_err());
         assert!(parse("0").is_err());
+    }
+
+    #[test]
+    fn accepts_populated_long_context_workload() {
+        let args = Args::parse(
+            [
+                "x.gguf",
+                "--context",
+                "4096",
+                "--prompts",
+                "1024,4032",
+                "--new-tokens",
+                "64",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(args.context, 4096);
+        assert_eq!(args.prompts, [1024, 4032]);
     }
 
     #[test]

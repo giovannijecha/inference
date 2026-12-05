@@ -5,12 +5,13 @@ use std::ops::Range;
 use super::{
     Conv, Cuda, Kv, Logits, Matrix,
     buffer::Buffer,
-    context::Current,
+    context::{Current, Kernel},
     dispatch::{dim, grid, launch, require},
     graph::Graph,
 };
 use crate::{
     Error, Result,
+    limits::MAX_CONTEXT_TOKENS,
     ops::{Attention, Batch, Heads, LayerScratch, Ops, Sequence, TileSize, WeightType},
 };
 
@@ -63,7 +64,7 @@ impl Ops for Cuda {
             batch.count == tokens.len()
                 && batch.count > 0
                 && ids.len() > batch.count
-                && batch.start + batch.count <= 1024,
+                && batch.start + batch.count <= MAX_CONTEXT_TOKENS,
         )?;
         if tokens.len() == 1 {
             ids.upload_ids(&[dim(batch.start), tokens[0]])
@@ -170,7 +171,7 @@ impl Ops for Cuda {
     }
 
     fn kv_state_window(&self, context: usize, heads: Heads, window: Option<usize>) -> Result<Kv> {
-        require(context > 0 && window != Some(0))?;
+        require(context > 0 && context <= MAX_CONTEXT_TOKENS && window != Some(0))?;
         let capacity = window.map_or(context, |size| context.min(size));
         let len = capacity * heads.kv_width();
         Ok(Kv {
@@ -354,7 +355,7 @@ impl Ops for Cuda {
         require(
             batch.count > 0
                 && end <= cache.context
-                && end <= 1024
+                && end <= MAX_CONTEXT_TOKENS
                 && width.is_multiple_of(2)
                 && width <= 512
                 && h.kv > 0
@@ -402,7 +403,12 @@ impl Ops for Cuda {
                     args.sequence.ids.pointer(), dim(h.query), dim(h.kv), dim(width),
                     dim(args.window.unwrap_or(0)), dim(cache.capacity), ring_mask, dim(chunks))?;
             }
-            launch!(self, AttentionMerge, [dim(h.query), 1, 1], 128;
+            let merge = if chunks <= 16 {
+                Kernel::AttentionMerge
+            } else {
+                Kernel::AttentionMergeLong
+            };
+            launch!(self, (merge), [dim(h.query), 1, 1], 128;
                 args.scores.pointer(), args.gates.pointer(), args.output.pointer(),
                 dim(width), dim(chunks), digits, scales, flags)?;
         } else if width == 128 && batch.count >= 32 {
@@ -420,7 +426,14 @@ impl Ops for Cuda {
                 args.sequence.ids.pointer(), dim(h.query), dim(h.kv), dim(width),
                 dim(args.window.unwrap_or(0)), dim(cache.capacity), ring_mask, dim(batch.count), head_shift)?;
         } else {
-            launch!(self, Attention, [dim(batch.count * h.query), 1, 1], 128;
+            // Select by capacity, not the current position: captured schedules
+            // can replay at later positions with the same batch shape.
+            let attention = if cache.capacity <= 1024 {
+                Kernel::Attention
+            } else {
+                Kernel::AttentionLong
+            };
+            launch!(self, (attention), [dim(batch.count * h.query), 1, 1], 128;
                 args.q.pointer(), args.k.pointer(), args.v.pointer(), cache.keys.pointer(),
                 cache.values.pointer(), args.gates.pointer(),
                 args.output.pointer(), args.sequence.ids.pointer(), dim(h.query), dim(h.kv),

@@ -1,11 +1,15 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
+#[path = "src/limits.rs"]
+mod limits;
+
 fn main() {
     if env::var_os("CARGO_FEATURE_CUDA").is_none() {
         return;
     }
     println!("cargo:rerun-if-env-changed=INFERENCE_CUDA_CLANG");
     println!("cargo:rerun-if-changed=src/cuda/kernels");
+    println!("cargo:rerun-if-changed=src/limits.rs");
     let compiler = env::var_os("INFERENCE_CUDA_CLANG").unwrap_or_else(|| "clang".into());
     let source = PathBuf::from("src/cuda/kernels/kernels.cu");
     let output =
@@ -26,6 +30,10 @@ fn main() {
             "-O3",
             "-ffp-contract=off",
         ])
+        .arg(format!(
+            "-DINFERENCE_MAX_CONTEXT_TOKENS={}",
+            limits::MAX_CONTEXT_TOKENS
+        ))
         .arg(source)
         .arg("-o")
         .arg(&output)

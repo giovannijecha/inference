@@ -1,4 +1,4 @@
-//! Unicode 15.1.0 General_Category ranges for Qwen2 and Lfm2.
+//! Unicode 15.1.0 General_Category ranges for the pinned LFM3 tokenizer.
 //!
 //! Derived from the Unicode Character Database via Python's `unicodedata`
 //! 15.1.0: iterate non-ASCII scalar values, group consecutive code points

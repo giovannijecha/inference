@@ -1,12 +1,16 @@
+#[allow(dead_code)] // Shared support also has core-only chat helpers.
+#[path = "../../core/tests/support/mod.rs"]
 mod common;
 #[cfg(feature = "cuda")]
 #[path = "cuda/gates.rs"]
 mod cuda;
+#[path = "generation/mod.rs"]
+mod generation;
 
 use std::process::Command;
 
-use common::{AB, Checkpoint, END_OF_TEXT, EOS, Encoding, FileFixture, VOCAB, dense_reference};
-use inference_core::Model;
+use common::{AB, Checkpoint, END_OF_TEXT, EOS, Encoding, FileFixture, VOCAB, lfm_reference};
+use inference_core::{Model, StopReason};
 
 fn inference() -> Command {
     Command::new(env!("CARGO_BIN_EXE_inference"))
@@ -153,7 +157,7 @@ fn shared_prefill_and_observed_generation_match_incremental_and_raw_paths() {
         .unwrap();
     assert_eq!(raw.text, measured.text);
     assert_eq!(raw.tokens, measured.tokens);
-    assert_eq!(raw.stopped_on_eos, measured.stopped_on_eos);
+    assert_eq!(raw.stop_reason, measured.stop_reason);
     assert_eq!(
         events,
         [PrefillStarted, PrefillFinished]
@@ -166,8 +170,8 @@ fn shared_prefill_and_observed_generation_match_incremental_and_raw_paths() {
 #[test]
 fn cached_logits_match_the_independent_prefix_oracle() {
     let prefix = b"ABCA".map(u32::from);
-    let expected = dense_reference::logits(&prefix);
-    let winners = [125, 159, 201, 134];
+    let expected = lfm_reference::logits(&prefix);
+    let winners = [217, 240, 55, 214];
     for encoding in [Encoding::F32, Encoding::Q8] {
         let file = FileFixture::write(&Checkpoint::new(encoding, None).bytes());
         let model = Model::load(file.path()).unwrap();
@@ -191,8 +195,8 @@ fn cached_logits_match_the_independent_prefix_oracle() {
         assert!(session.step(u32::from(b'A')).is_err());
 
         let result = model.generate("AB", 4, 6).unwrap();
-        assert_eq!(result.tokens, [159, 212, 212, 212]);
-        assert!(!result.stopped_on_eos);
+        assert_eq!(result.tokens, [240, 214, 3, 92]);
+        assert_eq!(result.stop_reason, StopReason::TokenLimit);
         assert!(model.generate("", 4, 6).is_err());
         assert!(model.generate("AB", 0, 6).is_err());
         assert!(model.session(model.context_limit() + 1).is_err());
@@ -207,7 +211,7 @@ fn eos_and_end_of_text_stop_before_emission() {
             .unwrap()
             .generate("A", 3, 4)
             .unwrap();
-        assert!(result.stopped_on_eos);
+        assert_eq!(result.stop_reason, StopReason::EndOfSequence);
         assert!(result.tokens.is_empty());
         assert!(result.text.is_empty());
     }
@@ -407,23 +411,20 @@ fn non_finite_tiled_prefill_cannot_leave_live_history() {
 }
 
 #[test]
-fn tiled_prefill_rejects_an_unverified_architecture() {
+fn cpu_kernels_reject_unknown_architecture_before_open() {
     use inference_core::CpuKernel;
-    if !CpuKernel::Avx2Batch.is_available() {
-        return;
-    }
-    let file = FileFixture::write(&Checkpoint::new(Encoding::Q8, None).bytes());
+    let mut checkpoint = Checkpoint::new(Encoding::Q8, None);
+    checkpoint.set_architecture("unverified_test_architecture");
+    let file = FileFixture::write(&checkpoint.bytes());
     for kernel in [
+        CpuKernel::Scalar,
         CpuKernel::Avx2Batch,
         CpuKernel::Avx2Wide,
         CpuKernel::VnniPrecise,
         CpuKernel::Avx2Packed,
     ] {
-        if !kernel.is_available() {
-            continue;
-        }
         let error = Model::load_with_kernel(file.path(), kernel).err().unwrap();
-        assert!(error.to_string().contains("only verified for LFM3"));
+        assert!(error.to_string().contains("architecture"));
     }
 }
 
@@ -462,20 +463,20 @@ fn loader_rejects_truncation_and_wrong_shapes() {
     let norm = model
         .tensors
         .iter_mut()
-        .find(|t| t.name == "blk.0.attn_q_norm.weight")
+        .find(|t| t.name == "blk.1.attn_q_norm.weight")
         .unwrap();
     norm.shape[0] /= 2;
     reject(
         &model.bytes(),
-        "tensor blk.0.attn_q_norm.weight: expected shape",
+        "tensor blk.1.attn_q_norm.weight: expected shape",
     );
 }
 
 #[test]
 fn loader_rejects_duplicate_metadata_and_unsupported_architecture_options() {
     let mut model = Checkpoint::new(Encoding::F32, None);
-    model.put_text("qwen3.rope.scaling.type", "yarn");
-    reject(&model.bytes(), "Qwen3 metadata qwen3.rope.scaling.type");
-    model.put_text("general.architecture", "qwen3");
+    model.put_text("lfm3.rope.scaling.type", "yarn");
+    reject(&model.bytes(), "LFM3 metadata lfm3.rope.scaling.type");
+    model.put_text("general.architecture", "lfm3");
     reject(&model.bytes(), "duplicate metadata general.architecture");
 }

@@ -1,4 +1,4 @@
-//! Byte-level BPE for the pinned Qwen3 and LFM3 GGUF tokenizers.
+//! Byte-level BPE for the pinned LFM3 GGUF tokenizer.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -19,19 +19,14 @@ const USER_DEFINED: i32 = 4;
 const UNUSED: i32 = 5;
 const END_OF_TEXT: &str = "<|endoftext|>";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Profile {
-    Qwen2,
-    Lfm2,
-}
-
 /// The byte-level BPE tokenizer for raw text and generated token IDs.
 pub struct Tokenizer {
-    profile: Profile,
     pieces: Vec<Option<Box<[u8]>>>,
     byte_ids: [u32; 256],
     whole_piece_ids: HashMap<Box<[u8]>, u32>,
     user_pieces: HashMap<char, Vec<UserPiece>>,
+    user_defined_ids: HashMap<Box<str>, u32>,
+    control_ids: HashMap<Box<str>, u32>,
     merges: HashMap<(u32, u32), Merge>,
     eos: u32,
     end_of_text: Option<u32>,
@@ -63,7 +58,6 @@ struct Scratch {
 
 impl Tokenizer {
     pub(crate) fn new(
-        profile: Profile,
         tokens: Vec<String>,
         types: Vec<i32>,
         merges: Vec<String>,
@@ -85,11 +79,10 @@ impl Tokenizer {
 
         let mut pieces = Vec::with_capacity(tokens.len());
         let mut normal_ids = HashMap::with_capacity(tokens.len());
-        let mut whole_piece_ids = match profile {
-            Profile::Qwen2 => HashMap::new(),
-            Profile::Lfm2 => HashMap::with_capacity(tokens.len()),
-        };
+        let mut whole_piece_ids = HashMap::with_capacity(tokens.len());
         let mut user_pieces = HashMap::<char, Vec<UserPiece>>::new();
+        let mut user_defined_ids = HashMap::new();
+        let mut control_ids = HashMap::new();
         let mut base_ids = [None; 256];
         let mut end_of_text = None;
         for (index, (piece, kind)) in tokens.iter().zip(types).enumerate() {
@@ -111,24 +104,33 @@ impl Tokenizer {
                         .into_boxed_slice();
                     if let [byte] = bytes.as_ref() {
                         base_ids[usize::from(*byte)] = Some(id);
-                    } else if profile == Profile::Lfm2 {
+                    } else {
                         whole_piece_ids.insert(bytes.clone(), id);
                     }
                     Some(bytes)
                 }
                 USER_DEFINED => {
-                    if profile == Profile::Lfm2 {
-                        let first = piece.chars().next().ok_or_else(|| {
-                            Error::Invalid(format!("empty user-defined tokenizer piece at ID {id}"))
-                        })?;
-                        user_pieces.entry(first).or_default().push(UserPiece {
-                            text: Box::from(piece.as_str()),
-                            id,
-                        });
+                    let first = piece.chars().next().ok_or_else(|| {
+                        Error::Invalid(format!("empty user-defined tokenizer piece at ID {id}"))
+                    })?;
+                    if user_defined_ids
+                        .insert(Box::from(piece.as_str()), id)
+                        .is_some()
+                    {
+                        return Err(Error::Invalid(
+                            "duplicate user-defined tokenizer piece".into(),
+                        ));
                     }
+                    user_pieces.entry(first).or_default().push(UserPiece {
+                        text: Box::from(piece.as_str()),
+                        id,
+                    });
                     Some(Box::from(piece.as_bytes()))
                 }
                 CONTROL => {
+                    if control_ids.insert(Box::from(piece.as_str()), id).is_some() {
+                        return Err(Error::Invalid("duplicate control tokenizer piece".into()));
+                    }
                     if piece == END_OF_TEXT && end_of_text.replace(id).is_some() {
                         return Err(Error::Invalid("duplicate end-of-text control token".into()));
                     }
@@ -151,11 +153,6 @@ impl Tokenizer {
                     .cmp(&a.text.len())
                     .then_with(|| a.text.cmp(&b.text))
             });
-            if group.windows(2).any(|pair| pair[0].text == pair[1].text) {
-                return Err(Error::Invalid(
-                    "duplicate user-defined tokenizer piece".into(),
-                ));
-            }
         }
 
         let mut byte_ids = [0; 256];
@@ -198,11 +195,12 @@ impl Tokenizer {
         }
 
         Ok(Self {
-            profile,
             pieces,
             byte_ids,
             whole_piece_ids,
             user_pieces,
+            user_defined_ids,
+            control_ids,
             merges: ranked,
             eos,
             end_of_text,
@@ -210,8 +208,8 @@ impl Tokenizer {
     }
 
     /// Encodes raw UTF-8 without normalization, a chat template, or added
-    /// BOS/EOS tokens. Control spellings are not recognized; only Lfm2
-    /// recognizes literal user-defined pieces.
+    /// BOS/EOS tokens. Control spellings are not recognized; literal
+    /// user-defined pieces are recognized.
     pub fn encode(&self, mut text: &str) -> Result<Vec<u32>> {
         let mut output = Vec::new();
         let mut scratch = Scratch::default();
@@ -242,7 +240,7 @@ impl Tokenizer {
 
     fn encode_text(&self, mut text: &str, scratch: &mut Scratch, output: &mut Vec<u32>) {
         while !text.is_empty() {
-            let (piece, rest) = text.split_at(piece_len(self.profile, text));
+            let (piece, rest) = text.split_at(piece_len(text));
             let bytes = piece.as_bytes();
             // Lfm2's ignore_merges fast path applies to entire split pieces
             // only. Other pieces still use the ranked BPE rules.
@@ -275,6 +273,25 @@ impl Tokenizer {
     /// Returns the number of token IDs, including non-text tokens.
     pub fn vocab_size(&self) -> usize {
         self.pieces.len()
+    }
+
+    pub(crate) fn token_bytes(&self, id: u32) -> Result<Option<&[u8]>> {
+        self.pieces
+            .get(id as usize)
+            .map(|piece| piece.as_deref())
+            .ok_or_else(|| Error::Invalid(format!("tokenizer ID {id} is outside the vocabulary")))
+    }
+
+    pub(crate) fn control_id(&self, spelling: &str) -> Option<u32> {
+        self.control_ids.get(spelling).copied()
+    }
+
+    pub(crate) fn user_defined_id(&self, spelling: &str) -> Option<u32> {
+        self.user_defined_ids.get(spelling).copied()
+    }
+
+    pub(crate) fn eos_id(&self) -> u32 {
+        self.eos
     }
 
     pub(crate) fn is_stop(&self, token: u32) -> bool {

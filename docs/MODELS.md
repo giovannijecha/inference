@@ -36,35 +36,34 @@ pinned artifact. The accelerated path requires x86-64 AVX2 and F16C.
 
 The native CUDA backend was checked on the pinned artifact on Windows x86-64
 and in native Linux executables under WSL, with a GeForce RTX 5070 Ti Laptop
-GPU (compute capability 12.0). It retains the original Q8_0 weights, F32 KV
-state, greedy IDs, and causal state through the 256-token window. Select a
-CUDA-enabled build and `--device cuda` for default F32 activation compute;
-`--cuda-compute q16` explicitly selects the verified fixed-point projection
-profile. Other unverified architecture/device combinations fail explicitly.
+GPU (compute capability 12.0). It retains the original Q8_0 weights and F32
+KV state. Select a CUDA-enabled build and `--device cuda` for default F32
+activation compute; `--cuda-compute q16` explicitly selects the fixed-point
+projection profile. Other unverified architecture/device combinations fail
+explicitly. See [Performance](PERFORMANCE.md) for the numerical gates and
+populated-context coverage.
 
-## Qwen3-0.6B
+## Text conversation
 
-| Field | Value |
-|---|---|
-| Publisher | [Qwen/Qwen3-0.6B-GGUF](https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/tree/23749fefcc72300e3a2ad315e1317431b06b590a) |
-| Revision | `23749fefcc72300e3a2ad315e1317431b06b590a` |
-| File | `Qwen3-0.6B-Q8_0.gguf` |
-| Size | 639,446,688 bytes |
-| SHA-256 | `9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031` |
-| Artifact license | Apache-2.0 |
+The pinned GGUF contains the LFM3 chat template and associated control
+tokens. Inference recognizes this exact template profile and token
+inventory; it does not execute arbitrary Jinja. A checkpoint with a missing
+or unrecognized chat template may still support raw continuation if its
+model and tokenizer configuration are supported.
 
-The verified dense profile contains 28 blocks with hidden width 1,024,
-16 query heads, eight KV heads, and head width 128. It uses tied output
-weights, split-half rotary embeddings, and the Qwen2 byte-BPE tokenizer
-profile. The scalar backend is the fixed regression path.
-
-```sh
-cargo run --release --locked --offline -p inference-cli -- run "/path/to/Qwen3-0.6B-Q8_0.gguf" "The capital of France is" --max-new-tokens 8 --context 128
-```
-
-The expected continuation is ` Paris. The capital of France is also`. The
-prompt token IDs are `[785, 6722, 315, 9625, 374]`, and the generated IDs are
-`[12095, 13, 576, 6722, 315, 9625, 374, 1083]`.
+The supported mode is text-only, with an optional system message and user
+and assistant turns. The adapter inserts verified BOS and turn controls and
+the plain non-thinking assistant prefix. Literal control spellings in raw
+message content do not become role delimiter IDs. Generated end tokens
+stop the reply before emission. Completed replies retain their exact token
+IDs and a canonical end-of-turn frame, including when capped by the output
+budget. Unexpected non-text generation tokens are rejected instead of being
+silently retained as role controls. Literal user-defined text markers, if
+generated, remain text; the non-thinking prompt does not guarantee that a
+model never emits such spellings. This token-native history does not re-render
+or re-tokenize earlier replies through the full embedded template.
+Thinking-mode history rewriting, tools, and multimodal template branches
+are not supported.
 
 ## Compatibility limits
 
@@ -73,17 +72,17 @@ verify the downloaded file. The engine accepts a caller-supplied local path;
 it does not fetch or convert weights.
 
 - Little-endian, single-file GGUF v3; file limit 2 GiB, header limit 16 MiB.
-- F32 vectors and F32 or Q8_0 matrices for the implemented architecture profiles.
-- At most 1,024 session tokens and a 256 MiB KV budget. The input and requested
-  output must fit the selected context. A checkpoint's training context does
-  not override these engine limits.
+- F32 vectors and F32 or Q8_0 matrices for the implemented architecture profile.
+- At most 4,096 session tokens and a conservative 256 MiB KV budget. The
+  checkpoint declares a training context of 262,144 tokens; this does not
+  override the engine's independently verified limit. The input, requested
+  output and (for conversation) closing frame must fit the remaining context.
 - F32 reference activations and KV state. The explicit CUDA Q16 profile
   encodes Q8_0 projection inputs using block-scaled fixed-point values,
-  while retaining F32 sequence state and logits. Raw UTF-8 byte-BPE input
-  and greedy generation; no automatic BOS or chat template and no
-  interpretation of control markers.
-- Text only. CUDA is restricted to the verified LFM3 profile and device
-  capability. No vision, tool execution, or model serving.
+  while retaining F32 sequence state and logits.
+- Raw UTF-8 byte-BPE, greedy or sampled generation, and the verified plain
+  text conversation profile. No general chat-template interpreter, tool
+  execution, model serving or vision.
 
-These are implementation limits, not claims about the models' full published
+These are implementation limits, not claims about the model's full published
 capabilities. Model licenses remain separate from the engine license.

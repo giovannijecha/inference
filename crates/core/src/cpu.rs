@@ -12,7 +12,7 @@ mod short_conv;
 #[cfg(target_arch = "x86_64")]
 mod vnni;
 
-pub(crate) use crate::ops::{Heads, WeightType};
+pub(crate) use crate::ops::WeightType;
 pub(crate) use attention::KvCache;
 pub(crate) use device::Cpu;
 pub(crate) use short_conv::ShortConv;

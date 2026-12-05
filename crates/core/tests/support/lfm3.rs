@@ -3,13 +3,7 @@
 use super::{Checkpoint, Encoding, HEAD, HIDDEN, KV, QUERY, Tensor, WIDTH, u64_at};
 
 pub fn checkpoint(encoding: Encoding, kv_counts: [i32; 3]) -> Checkpoint {
-    let mut model = Checkpoint::new(encoding, None);
-    model.metadata.retain(|(key, _)| {
-        !key.starts_with("qwen3.") && key != "general.architecture" && key != "tokenizer.ggml.pre"
-    });
-    model.tensors.retain(|t| !t.name.starts_with("blk."));
-    model.put_text("general.architecture", "lfm3");
-    model.put_text("tokenizer.ggml.pre", "lfm2");
+    let mut model = Checkpoint::base(encoding);
     for (key, value) in [
         ("block_count", 3),
         ("context_length", 32),
