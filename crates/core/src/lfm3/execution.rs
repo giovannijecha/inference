@@ -7,12 +7,17 @@ use crate::{
 };
 
 pub(crate) struct Workspace<D: Ops> {
-    // A captured schedule must be released before its bound allocations.
+    // A captured schedule must be released before decode, state, and logits.
     schedule: D::Schedule,
     context: usize,
     tile: TileSize,
     memories: Vec<mixer::State<D>>,
-    buffers: Option<Box<WorkBuffers<D>>>,
+    // CUDA binds size-one decode addresses to the graph. CPU keeps its one
+    // tile-sized buffer here and never allocates a separate prefill buffer.
+    decode: Box<WorkBuffers<D>>,
+    // CUDA prefill grows to the largest actually populated tile and may be
+    // replaced without invalidating the captured decode schedule.
+    prefill: Option<Box<WorkBuffers<D>>>,
     logits: D::Logits,
 }
 
@@ -68,7 +73,7 @@ impl<D: Ops> Network<D> {
         }
         let config = &self.config;
         let tile = d.tile_size(context);
-        let size = if d.lazy_scratch() { 1 } else { tile.capacity };
+        let decode_size = if d.lazy_scratch() { 1 } else { tile.capacity };
         let memories = self
             .layers
             .iter()
@@ -79,7 +84,8 @@ impl<D: Ops> Network<D> {
             context,
             tile,
             memories,
-            buffers: Some(Box::new(WorkBuffers::new(d, config, context, size)?)),
+            decode: Box::new(WorkBuffers::new(d, config, context, decode_size)?),
+            prefill: None,
             logits: d.logits_buffer(self.vocab)?,
         }))
     }
@@ -106,19 +112,16 @@ impl<D: Ops> Network<D> {
     ) -> Result<Option<u32>> {
         let d = &self.device;
         let _guard = d.enter()?;
-        if d.lazy_scratch() {
+        let use_prefill = d.lazy_scratch() && tokens.len() > 1;
+        if use_prefill {
             let needed = tokens.len().min(work.tile.capacity);
             if work
-                .buffers
+                .prefill
                 .as_ref()
                 .is_none_or(|buffers| buffers.capacity < needed)
             {
-                // A captured graph refers to the old addresses. Release it
-                // and the old scratch before allocating a larger populated
-                // tile; persistent sequence state is not moved.
-                work.schedule = Default::default();
-                drop(work.buffers.take());
-                work.buffers = Some(Box::new(WorkBuffers::new(
+                drop(work.prefill.take());
+                work.prefill = Some(Box::new(WorkBuffers::new(
                     d,
                     &self.config,
                     work.context,
@@ -126,32 +129,37 @@ impl<D: Ops> Network<D> {
                 )?));
             }
         }
+        let Workspace {
+            schedule,
+            tile,
+            memories,
+            decode,
+            prefill,
+            logits: device_logits,
+            ..
+        } = work;
+        let buffers = if use_prefill {
+            prefill.as_deref_mut().expect("allocated prefill scratch")
+        } else {
+            decode.as_mut()
+        };
         if tokens.len() == 1
             && let Some(host) = logits
         {
             let batch = Batch { start, count: 1 };
-            d.prepare_batch(
-                batch,
-                tokens,
-                &mut work.buffers.as_mut().expect("live scratch").ids,
-            )?;
-            // The schedule is kept separate from the buffers borrowed by
-            // the same layer recipe during capture.
-            let mut schedule = std::mem::take(&mut work.schedule);
-            let result = d.decode(&mut schedule, || {
-                self.eval_batch(batch, tokens, work)?;
-                self.finish_logits(work, 1, host)
-            });
-            work.schedule = schedule;
-            result?;
-            return self.read_output(work, host, greedy);
+            d.prepare_batch(batch, tokens, &mut buffers.ids)?;
+            d.decode(schedule, || {
+                self.eval_batch(batch, tokens, memories, buffers)?;
+                self.finish_logits(buffers, device_logits, 1, host)
+            })?;
+            return self.read_output(device_logits, host, greedy);
         }
         let mut offset = 0;
         let mut last_count = 0;
         while offset < tokens.len() {
             let remaining = tokens.len() - offset;
-            let capacity = work.tile.capacity;
-            let count = if work.tile.partial || remaining >= capacity {
+            let capacity = tile.capacity;
+            let count = if tile.partial || remaining >= capacity {
                 remaining.min(capacity)
             } else {
                 1
@@ -161,18 +169,14 @@ impl<D: Ops> Network<D> {
                 count,
             };
             let input = &tokens[offset..offset + count];
-            d.prepare_batch(
-                batch,
-                input,
-                &mut work.buffers.as_mut().expect("live scratch").ids,
-            )?;
-            self.eval_batch(batch, input, work)?;
+            d.prepare_batch(batch, input, &mut buffers.ids)?;
+            self.eval_batch(batch, input, memories, buffers)?;
             last_count = count;
             offset += count;
         }
         if let Some(host) = logits {
-            self.finish_logits(work, last_count, host)?;
-            self.read_output(work, host, greedy)
+            self.finish_logits(buffers, device_logits, last_count, host)?;
+            self.read_output(device_logits, host, greedy)
         } else {
             d.synchronize()?;
             Ok(None)
@@ -181,21 +185,26 @@ impl<D: Ops> Network<D> {
 
     fn read_output(
         &self,
-        work: &Workspace<D>,
+        logits: &D::Logits,
         host: &mut [f32],
         greedy: bool,
     ) -> Result<Option<u32>> {
         if greedy {
-            self.device.read_greedy(&work.logits, host)
+            self.device.read_greedy(logits, host)
         } else {
-            self.device.read_logits(&work.logits, host)?;
+            self.device.read_logits(logits, host)?;
             Ok(None)
         }
     }
 
-    fn finish_logits(&self, work: &mut Workspace<D>, count: usize, host: &mut [f32]) -> Result<()> {
+    fn finish_logits(
+        &self,
+        buffers: &mut WorkBuffers<D>,
+        logits: &mut D::Logits,
+        count: usize,
+        host: &mut [f32],
+    ) -> Result<()> {
         let d = &self.device;
-        let buffers = work.buffers.as_mut().expect("live scratch");
         d.norm(
             &buffers.tokens,
             count - 1..count,
@@ -203,12 +212,17 @@ impl<D: Ops> Network<D> {
             self.config.epsilon,
             &mut buffers.normalized,
         )?;
-        d.logits(&self.embedding, &buffers.normalized, &mut work.logits, host)
+        d.logits(&self.embedding, &buffers.normalized, logits, host)
     }
 
-    fn eval_batch(&self, batch: Batch, tokens: &[u32], work: &mut Workspace<D>) -> Result<()> {
+    fn eval_batch(
+        &self,
+        batch: Batch,
+        tokens: &[u32],
+        memories: &mut [mixer::State<D>],
+        buffers: &mut WorkBuffers<D>,
+    ) -> Result<()> {
         let d = &self.device;
-        let buffers = work.buffers.as_mut().expect("live scratch");
         let epsilon = self.config.epsilon;
         let count = batch.count;
         let sequence = Sequence {
@@ -239,7 +253,7 @@ impl<D: Ops> Network<D> {
             epsilon,
             &mut buffers.normalized,
         )?;
-        for (index, (layer, memory)) in self.layers.iter().zip(&mut work.memories).enumerate() {
+        for (index, (layer, memory)) in self.layers.iter().zip(memories).enumerate() {
             layer.mixer.forward(
                 d,
                 memory,
