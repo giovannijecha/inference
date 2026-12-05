@@ -55,10 +55,20 @@ impl Cuda {
         scratch: &ActivationPacking,
     ) -> Result<()> {
         let threads = if count <= 32 { 128 } else { 256 };
-        launch!(self, BatchQ8Int8, [dim(matrix.rows).div_ceil(16), dim(count).div_ceil(threads / 4), 1], threads;
-            matrix.data.pointer(), scratch.digits.pointer(), scratch.scales.pointer(),
-            scratch.residuals.pointer(), scratch.flags.pointer(), output.pointer(),
-            dim(matrix.columns), dim(matrix.rows), dim(count))
+        let rows = dim(matrix.rows);
+        let tokens = dim(count);
+        let grid = [rows.div_ceil(16), tokens.div_ceil(threads / 4), 1];
+        if rows.is_multiple_of(16) && tokens.is_multiple_of(threads / 4) {
+            launch!(self, BatchQ8Int8Full, grid, threads;
+                matrix.data.pointer(), scratch.digits.pointer(), scratch.scales.pointer(),
+                scratch.residuals.pointer(), scratch.flags.pointer(), output.pointer(),
+                dim(matrix.columns), rows, tokens)
+        } else {
+            launch!(self, BatchQ8Int8, grid, threads;
+                matrix.data.pointer(), scratch.digits.pointer(), scratch.scales.pointer(),
+                scratch.residuals.pointer(), scratch.flags.pointer(), output.pointer(),
+                dim(matrix.columns), rows, tokens)
+        }
     }
 
     pub(super) fn project_matrix(

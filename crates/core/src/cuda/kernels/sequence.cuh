@@ -21,6 +21,51 @@ KERNEL void short_conv(float *history, const float *filter, float *packed,
     }
 }
 
+// In a prefill tile, a causal tap can read the projected row directly.
+// History is committed only after all output rows have consumed the old
+// ring; this removes the per-channel serial walk without changing taps.
+KERNEL void short_conv_batch(const float *history, const float *filter,
+                             const float *packed, float *out,
+                             u32 width, u32 taps, const u32 *cursor, u32 count) {
+    const u32 index = block_x() * block_size() + thread_x();
+    if (index >= width * count) return;
+    const u32 i = index / width;
+    const u32 channel = index % width;
+    const u32 start = cursor[0];
+    const u32 position = start + i;
+    float sum = 0.0f;
+    for (u32 tap = 0; tap < taps; ++tap) {
+        const u32 end = position + 1 + tap;
+        float value = 0.0f;
+        if (end >= taps) {
+            const u32 time = end - taps;
+            if (time >= start) {
+                const u32 offset = (time - start) * 3 * width + channel;
+                value = packed[offset] * packed[offset + 2 * width];
+            } else {
+                value = history[(time % taps) * width + channel];
+            }
+        }
+        sum += filter[channel * taps + tap] * value;
+    }
+    out[index] = sum * packed[i * 3 * width + channel + width];
+}
+
+KERNEL void short_conv_commit(float *history, float *packed, u32 width,
+                              u32 taps, const u32 *cursor, u32 count) {
+    const u32 index = block_x() * block_size() + thread_x();
+    if (index >= width * count) return;
+    const u32 i = index / width;
+    const u32 channel = index % width;
+    const u32 base = i * 3 * width + channel;
+    const float value = packed[base] * packed[base + 2 * width];
+    packed[base] = value;
+    if (i + taps >= count) {
+        const u32 position = cursor[0] + i;
+        history[(position % taps) * width + channel] = value;
+    }
+}
+
 KERNEL void prepare_attention(float *q, float *k, const float *v,
                                const float *q_norm, const float *k_norm,
                                const float *rotary, float *keys, float *values,

@@ -216,3 +216,133 @@ KERNEL void batch_q8_int8(const u8 *weights, const u8 *digits,
         if (row < rows && index < count) out[index * rows + row] = sum[i];
     }
 }
+
+DEVICE bool int8_warp_any(bool predicate) {
+    u32 ballot;
+    asm volatile("{ .reg .pred p; setp.ne.u32 p, %1, 0; "
+                 "vote.ballot.sync.b32 %0, p, 0xffffffff; }"
+                 : "=r"(ballot) : "r"(static_cast<u32>(predicate)));
+    return ballot != 0;
+}
+
+DEVICE float int8_fma(float left, float right, float addend) {
+    float value;
+    asm("fma.rn.f32 %0, %1, %2, %3;"
+        : "=f"(value) : "f"(left), "f"(right), "f"(addend));
+    return value;
+}
+
+DEVICE bool int8_normal_finite(float value) {
+    const u32 exponent = (int8_bits(value) >> 23) & 255;
+    return exponent != 0 && exponent != 255;
+}
+
+template<bool Signed>
+DEVICE void int8_mma_raw(const u32 a[4], const u32 b[2], int d[4]) {
+    if (Signed) {
+        asm volatile(
+            "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+    } else {
+        asm volatile(
+            "mma.sync.aligned.m16n8k32.row.col.s32.s8.u8.s32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+    }
+}
+
+// Select only when rows are a multiple of 16 and count a multiple of
+// threads/4. The generic kernel handles every other shape.
+KERNEL void batch_q8_int8_full(const u8 *weights, const u8 *digits,
+                               const float *activation_scales, const float *residuals,
+                               const u32 *flags, float *out,
+                               u32 columns, u32 rows, u32 count) {
+    const u32 lane = thread_x() % 32;
+    const u32 warp = thread_x() / 32;
+    const u32 group = lane / 4;
+    const u32 within = lane % 4;
+    const u32 row_base = block_x() * 16;
+    const u32 token_base = block_y() * (block_size() / 4) + warp * 8;
+    const u32 blocks = columns / 32;
+    const u16 *weight_scales = q8_scales(weights, columns, rows);
+    float sum[4] = {};
+
+    for (u32 block = 0; block < blocks; ++block) {
+        const u32 weight_tile = block_x() * blocks + block;
+        const u8 *weight_block = weights + weight_tile * 512;
+        const u32 activation_tile = token_base / 8 * blocks + block;
+        const u32 item = activation_tile * 8 + within * 2;
+        const float activation0 = activation_scales[item];
+        const float activation1 = activation_scales[item + 1];
+        const u32 mask0 = flags[item];
+        const u32 mask1 = flags[item + 1];
+        const bool correction = int8_warp_any(mask0 != 0 || mask1 != 0);
+        const float weight0 = half_value(weight_scales[weight_tile * 16 + group]);
+        const float weight1 = half_value(weight_scales[weight_tile * 16 + group + 8]);
+
+        u32 a[4], b[5][2];
+        int8_load4(weight_block + lane * 16, a);
+        #pragma unroll
+        for (u32 plane = 0; plane < 5; ++plane)
+            int8_load2(digits + (activation_tile * 5 + plane) * 256 + lane * 8, b[plane]);
+        int dot[5][4] = {};
+        int8_mma_raw<true>(a, b[4], dot[4]);
+        #pragma unroll
+        for (u32 plane = 0; plane < 4; ++plane)
+            int8_mma_raw<false>(a, b[plane], dot[plane]);
+
+        float fixed[4];
+        #pragma unroll
+        for (u32 i = 0; i < 4; ++i) {
+            const float upper = int8_fma(static_cast<float>(dot[4][i]), 65536.0f,
+                int8_fma(static_cast<float>(dot[3][i]), 256.0f,
+                         static_cast<float>(dot[2][i])));
+            const float lower = int8_fma(static_cast<float>(dot[1][i]), 256.0f,
+                                         static_cast<float>(dot[0][i]));
+            fixed[i] = int8_fma(upper, 65536.0f, lower);
+        }
+        if (!correction) {
+            #pragma unroll
+            for (u32 i = 0; i < 4; ++i) {
+                const float activation = i % 2 == 0 ? activation0 : activation1;
+                const float weight = i < 2 ? weight0 : weight1;
+                const float combined = weight * activation;
+                if (int8_normal_finite(combined))
+                    sum[i] = int8_fma(fixed[i], combined, sum[i]);
+                else
+                    sum[i] += weight * (fixed[i] * activation);
+            }
+        } else {
+            #pragma unroll
+            for (u32 i = 0; i < 4; ++i) {
+                const u32 within_row = group + (i >= 2 ? 8 : 0);
+                const u32 index = token_base + within * 2 + i % 2;
+                u32 mask = i % 2 == 0 ? mask0 : mask1;
+                float value = fixed[i] * (i % 2 == 0 ? activation0 : activation1);
+                if (mask != 0) {
+                    float extra = 0.0f;
+                    while (mask != 0) {
+                        const u32 k = __builtin_ctz(mask);
+                        mask &= mask - 1;
+                        const u32 weight_lane = (within_row % 8) * 4 + (k % 16) / 4;
+                        const u32 word = (within_row >= 8 ? 1 : 0) + (k >= 16 ? 2 : 0);
+                        const float encoded = static_cast<float>(static_cast<i8>(
+                            weight_block[weight_lane * 16 + word * 4 + k % 4]));
+                        extra += encoded * residuals[index * columns + block * 32 + k];
+                    }
+                    value += extra;
+                }
+                sum[i] += (i < 2 ? weight0 : weight1) * value;
+            }
+        }
+    }
+    #pragma unroll
+    for (u32 i = 0; i < 4; ++i) {
+        const u32 row = row_base + group + (i >= 2 ? 8 : 0);
+        const u32 index = token_base + within * 2 + i % 2;
+        out[index * rows + row] = sum[i];
+    }
+}

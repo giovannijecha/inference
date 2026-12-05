@@ -41,7 +41,7 @@ impl Ops for Cuda {
 
     fn tile_size(&self, context: usize) -> TileSize {
         TileSize {
-            capacity: 128.min(context),
+            capacity: 512.min(context),
             partial: true,
         }
     }
@@ -331,9 +331,19 @@ impl Ops for Cuda {
                 && packed.len() >= batch.count * 3 * width
                 && output.len() >= batch.count * width,
         )?;
-        launch!(self, ShortConv, grid(width, 256), 256;
-            state.history.pointer(), filter.pointer(), packed.pointer(), output.pointer(),
-            dim(width), dim(state.taps), sequence.ids.pointer(), dim(batch.count))
+        if batch.count >= 8 {
+            let grid = grid(width * batch.count, 256);
+            launch!(self, ShortConvBatch, grid, 256;
+                state.history.pointer(), filter.pointer(), packed.pointer(), output.pointer(),
+                dim(width), dim(state.taps), sequence.ids.pointer(), dim(batch.count))?;
+            launch!(self, ShortConvCommit, grid, 256;
+                state.history.pointer(), packed.pointer(), dim(width), dim(state.taps),
+                sequence.ids.pointer(), dim(batch.count))
+        } else {
+            launch!(self, ShortConv, grid(width, 256), 256;
+                state.history.pointer(), filter.pointer(), packed.pointer(), output.pointer(),
+                dim(width), dim(state.taps), sequence.ids.pointer(), dim(batch.count))
+        }
     }
 
     fn attention(&self, cache: &mut Kv, args: Attention<'_, Self>) -> Result<()> {

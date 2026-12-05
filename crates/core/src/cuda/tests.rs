@@ -113,8 +113,8 @@ fn compensated_projection_keeps_tiny_and_extreme_f32_values() {
     let d = gpu();
     let _guard = d.enter().unwrap();
     let columns = 32;
-    let rows = 4;
-    let count = 8;
+    let rows = 16;
+    let count = 32;
     let bytes: Vec<_> = (0..rows)
         .flat_map(|row| {
             0x3c00_u16
@@ -147,6 +147,32 @@ fn compensated_projection_keeps_tiny_and_extreme_f32_values() {
         oracle.project(from, to);
     }
     close(&download(&output, expected.len()), &expected, 0.0);
+}
+
+#[test]
+#[ignore = "requires a compute capability 12.0 CUDA device"]
+fn aligned_tiles_match_the_scalar_projection() {
+    let d = gpu();
+    let _guard = d.enter().unwrap();
+    let (columns, rows) = (96, 64);
+    let bytes = encoded(WeightType::Q8_0, columns, rows);
+    let scalar =
+        CpuMatrix::new(WeightType::Q8_0, columns, bytes.clone(), CpuKernel::Scalar).unwrap();
+    let matrix = d.matrix(WeightType::Q8_0, columns, rows, bytes).unwrap();
+    for count in [32, 64, 128] {
+        let source = values(count * columns, count);
+        let input = d.vector(source.clone()).unwrap();
+        let mut output = d.scratch(count * rows).unwrap();
+        let mut expected = vec![0.0; count * rows];
+        for (from, to) in source
+            .chunks_exact(columns)
+            .zip(expected.chunks_exact_mut(rows))
+        {
+            scalar.project(from, to);
+        }
+        d.project(&matrix, &input, &mut output, count).unwrap();
+        close(&download(&output, expected.len()), &expected, 5e-5);
+    }
 }
 
 #[test]
