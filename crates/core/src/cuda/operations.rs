@@ -41,7 +41,7 @@ impl Ops for Cuda {
 
     fn tile_size(&self, context: usize) -> TileSize {
         TileSize {
-            capacity: 512.min(context),
+            capacity: 128.min(context),
             partial: true,
         }
     }

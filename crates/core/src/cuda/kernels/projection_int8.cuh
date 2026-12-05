@@ -57,6 +57,22 @@ DEVICE void int8_load2(const u8 *source, u32 values[2]) {
         : "=r"(values[0]), "=r"(values[1]) : "l"(source));
 }
 
+using U64x2 = u64 __attribute__((ext_vector_type(2)));
+
+DEVICE void int8_load_planes(const u8 *tile, u32 lane, u32 digits[5][2]) {
+    // Adjacent pairs use one aligned 16-byte load per lane; the highest
+    // signed plane has its own 8-byte fragment. No digit bits are changed.
+    u32 pair[4];
+    #pragma unroll
+    for (u32 p = 0; p < 2; ++p) {
+        int8_load4(tile + p * 512 + lane * 16, pair);
+        #pragma unroll
+        for (u32 i = 0; i < 4; ++i)
+            digits[p * 2 + i / 2][i % 2] = pair[i];
+    }
+    int8_load2(tile + 1024 + lane * 8, digits[4]);
+}
+
 // Launch with 128 or 256 threads and grid
 // (ceil(ceil(count/8) * (columns/32) / (threads/32)), 1, 1).
 // Each warp packs eight tokens' 32 F32 values into five MMA B fragments.
@@ -111,14 +127,19 @@ KERNEL void pack_activations(const float *input, u8 *digits, float *scales,
         if (token < count) residuals[token * columns + block * 32 + k] = residual;
         if (residual != 0.0f) missing |= 1u << k;
     }
+    u64 words[5];
     #pragma unroll
     for (u32 plane = 0; plane < 5; ++plane) {
         u64 word = 0;
         #pragma unroll
         for (u32 i = 0; i < 8; ++i)
             word |= static_cast<u64>((bits[i] >> (plane * 8)) & 255) << (i * 8);
-        *reinterpret_cast<u64 *>(digits + (item * 5 + plane) * 256 + lane * 8) = word;
+        words[plane] = word;
     }
+    u8 *tile = digits + item * 1280;
+    *reinterpret_cast<U64x2 *>(tile + lane * 16) = U64x2{words[0], words[1]};
+    *reinterpret_cast<U64x2 *>(tile + 512 + lane * 16) = U64x2{words[2], words[3]};
+    *reinterpret_cast<u64 *>(tile + 1024 + lane * 8) = words[4];
     const u32 correction = int8_group_or(missing);
     if (within == 0) {
         const u32 output = item * 8 + lane / 4;
@@ -176,13 +197,13 @@ KERNEL void batch_q8_int8(const u8 *weights, const u8 *digits,
         int8_load4(weight_block + lane * 16, a);
         float fixed[4] = {};
         const u32 activation_tile = token_base / 8 * blocks + block;
+        u32 b[5][2] = {};
+        if (token_base < count)
+            int8_load_planes(digits + activation_tile * 1280, lane, b);
         #pragma unroll
         for (int plane = 4; plane >= 0; --plane) {
-            u32 b[2] = {};
-            if (token_base < count)
-                int8_load2(digits + (activation_tile * 5 + plane) * 256 + lane * 8, b);
-            if (plane == 4) int8_mma<true>(a, b, fixed);
-            else int8_mma<false>(a, b, fixed);
+            if (plane == 4) int8_mma<true>(a, b[plane], fixed);
+            else int8_mma<false>(a, b[plane], fixed);
         }
         #pragma unroll
         for (u32 i = 0; i < 4; ++i) {
@@ -232,9 +253,12 @@ DEVICE float int8_fma(float left, float right, float addend) {
     return value;
 }
 
-DEVICE bool int8_normal_finite(float value) {
-    const u32 exponent = (int8_bits(value) >> 23) & 255;
-    return exponent != 0 && exponent != 255;
+DEVICE bool int8_scale_product_safe(float scale) {
+    const u32 exponent = (int8_bits(scale) >> 23) & 255;
+    // The packed scale is zero or a bounded power of two. Every nonzero
+    // finite F16 weight scale is at least 2^-24, so a scale >= 2^-102
+    // makes their product exactly representable in normal F32.
+    return exponent == 0 || exponent >= 25;
 }
 
 template<bool Signed>
@@ -279,15 +303,14 @@ KERNEL void batch_q8_int8_full(const u8 *weights, const u8 *digits,
         const float activation1 = activation_scales[item + 1];
         const u32 mask0 = flags[item];
         const u32 mask1 = flags[item + 1];
-        const bool correction = int8_warp_any(mask0 != 0 || mask1 != 0);
+        const bool correction = int8_warp_any(mask0 != 0 || mask1 != 0
+            || !int8_scale_product_safe(activation0) || !int8_scale_product_safe(activation1));
         const float weight0 = half_value(weight_scales[weight_tile * 16 + group]);
         const float weight1 = half_value(weight_scales[weight_tile * 16 + group + 8]);
 
         u32 a[4], b[5][2];
         int8_load4(weight_block + lane * 16, a);
-        #pragma unroll
-        for (u32 plane = 0; plane < 5; ++plane)
-            int8_load2(digits + (activation_tile * 5 + plane) * 256 + lane * 8, b[plane]);
+        int8_load_planes(digits + activation_tile * 1280, lane, b);
         int dot[5][4] = {};
         int8_mma_raw<true>(a, b[4], dot[4]);
         #pragma unroll
@@ -297,12 +320,13 @@ KERNEL void batch_q8_int8_full(const u8 *weights, const u8 *digits,
         float fixed[4];
         #pragma unroll
         for (u32 i = 0; i < 4; ++i) {
-            const float upper = int8_fma(static_cast<float>(dot[4][i]), 65536.0f,
-                int8_fma(static_cast<float>(dot[3][i]), 256.0f,
-                         static_cast<float>(dot[2][i])));
-            const float lower = int8_fma(static_cast<float>(dot[1][i]), 256.0f,
-                                         static_cast<float>(dot[0][i]));
-            fixed[i] = int8_fma(upper, 65536.0f, lower);
+            // Two adjacent plane dots combine exactly in signed I32;
+            // even 32*128*255*257 is below 2^29. Convert each pair once.
+            const int high = dot[4][i] * 256 + dot[3][i];
+            const int low = dot[1][i] * 256 + dot[0][i];
+            const float upper = int8_fma(static_cast<float>(high), 256.0f,
+                                         static_cast<float>(dot[2][i]));
+            fixed[i] = int8_fma(upper, 65536.0f, static_cast<float>(low));
         }
         if (!correction) {
             #pragma unroll
@@ -310,10 +334,7 @@ KERNEL void batch_q8_int8_full(const u8 *weights, const u8 *digits,
                 const float activation = i % 2 == 0 ? activation0 : activation1;
                 const float weight = i < 2 ? weight0 : weight1;
                 const float combined = weight * activation;
-                if (int8_normal_finite(combined))
-                    sum[i] = int8_fma(fixed[i], combined, sum[i]);
-                else
-                    sum[i] += weight * (fixed[i] * activation);
+                sum[i] = int8_fma(fixed[i], combined, sum[i]);
             }
         } else {
             #pragma unroll

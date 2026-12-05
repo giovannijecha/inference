@@ -30,6 +30,9 @@ impl Cuda {
             .as_ref()
             .is_none_or(|scratch| scratch.capacity < capacity)
         {
+            // Ordered default-stream consumers finish before cuda frees the
+            // previous scratch, so a wider tile need not retain both arenas.
+            drop(packing.take());
             let groups = capacity / 32;
             *packing = Some(ActivationPacking {
                 capacity,
