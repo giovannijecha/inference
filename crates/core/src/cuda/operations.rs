@@ -111,10 +111,17 @@ impl Ops for Cuda {
         raw.upload_bytes(&bytes)?;
         let data = if kind == WeightType::Q8_0 {
             let padded = rows.next_multiple_of(16);
-            let packed_len = padded
-                .checked_mul(row_bytes)
+            let plane = super::scale_plane::encode_scales(&bytes, columns, rows)?;
+            let coefficient_bytes = padded
+                .checked_mul(columns)
+                .ok_or_else(|| Error::invalid("CUDA packed matrix size"))?;
+            let packed_len = coefficient_bytes
+                .checked_add(plane.len())
                 .ok_or_else(|| Error::invalid("CUDA packed matrix size"))?;
             let packed = Buffer::new(&self.context, packed_len, false)?;
+            packed
+                .view(coefficient_bytes / 4, plane.len() / 4)?
+                .upload_bytes(&plane)?;
             let tiles = padded / 16 * (columns / 32);
             let grid = [dim(tiles).div_ceil(8).min(65_535), 1, 1];
             launch!(self, PackQ8, grid, 256; raw.pointer(), packed.pointer(), dim(columns), dim(rows))?;

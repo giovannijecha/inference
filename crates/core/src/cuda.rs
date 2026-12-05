@@ -12,6 +12,7 @@ mod operations;
 mod profiling;
 mod projections;
 mod quantized;
+mod scale_plane;
 
 use std::sync::{Arc, Mutex};
 

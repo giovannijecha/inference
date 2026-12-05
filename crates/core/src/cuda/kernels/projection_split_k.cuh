@@ -20,7 +20,7 @@ KERNEL void batch_q8_int8_split_k(const u8 *weights, const u8 *digits,
     const u32 row_base = block_x() * 16;
     const u32 token_base = block_y() * 32 + pair * 8;
     const u32 blocks = columns / 32;
-    const u16 *weight_scales = q8_scales(weights, columns, rows);
+    const Q8ScalePlane weight_scales = q8_scales(weights, columns, rows);
     float sum[4] = {};
 
     for (u32 block = split; block < blocks; block += 2) {
@@ -63,8 +63,8 @@ KERNEL void batch_q8_int8_swiglu_split_k(
     const u32 row_base = block_x() * 16;
     const u32 token_base = block_y() * 32 + pair * 8;
     const u32 blocks = columns / 32;
-    const u16 *gate_scales = q8_scales(gate, columns, rows);
-    const u16 *up_scales = q8_scales(up, columns, rows);
+    const Q8ScalePlane gate_scales = q8_scales(gate, columns, rows);
+    const Q8ScalePlane up_scales = q8_scales(up, columns, rows);
     float g[4] = {}, u[4] = {};
 
     for (u32 block = split; block < blocks; block += 2) {

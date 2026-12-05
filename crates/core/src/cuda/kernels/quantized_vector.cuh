@@ -68,7 +68,7 @@ DEVICE void quantized_vector_tile(const u8 *weights, const float *input,
     const u32 within = lane % 4;
     const u32 row_base = row_group * 16;
     const u32 blocks = columns / 32;
-    const u16 *weight_scales = q8_scales(weights, columns, rows);
+    const Q8ScalePlane weight_scales = q8_scales(weights, columns, rows);
     float sum0 = 0.0f, sum1 = 0.0f;
     for (u32 block = warp; block < blocks; block += warps) {
         const u32 tile = row_group * blocks + block;
@@ -78,8 +78,8 @@ DEVICE void quantized_vector_tile(const u8 *weights, const float *input,
         if (flags[block] == 0) quantized_vector_load_b(digits, block, within, b);
         float dot[2];
         quantized_vector_dots(a, b, scales, flags, input, block, within, dot);
-        sum0 += half_value(weight_scales[tile * 16 + group]) * dot[0];
-        sum1 += half_value(weight_scales[tile * 16 + group + 8]) * dot[1];
+        sum0 += q8_scale_at(weight_scales, tile, group) * dot[0];
+        sum1 += q8_scale_at(weight_scales, tile, group + 8) * dot[1];
     }
     sum0 += shuffle_xor(sum0, 1);
     sum0 += shuffle_xor(sum0, 2);
@@ -154,13 +154,13 @@ KERNEL void project_swiglu_q8_quantized(
     const u32 row_group = block_x();
     const u32 row_base = row_group * 16;
     const u32 blocks = columns / 32;
-    const u16 *gate_scales = q8_scales(gate, columns, rows);
-    const u16 *up_scales = q8_scales(up, columns, rows);
+    const Q8ScalePlane gate_scales = q8_scales(gate, columns, rows);
+    const Q8ScalePlane up_scales = q8_scales(up, columns, rows);
     float sums[4] = {};
     for (u32 block = warp; block < blocks; block += warps) {
         const u32 tile = row_group * blocks + block;
         const u8 *panels[2] = {gate + tile * 512, up + tile * 512};
-        const u16 *weight_scales[2] = {gate_scales, up_scales};
+        const Q8ScalePlane weight_scales[2] = {gate_scales, up_scales};
         u32 b[2][2] = {};
         if (flags[block] == 0) quantized_vector_load_b(digits, block, within, b);
         #pragma unroll
@@ -169,9 +169,9 @@ KERNEL void project_swiglu_q8_quantized(
             int8_load4(panels[matrix] + lane * 16, a);
             float dot[2];
             quantized_vector_dots(a, b, scales, flags, input, block, within, dot);
-            sums[matrix * 2] += half_value(weight_scales[matrix][tile * 16 + group]) * dot[0];
+            sums[matrix * 2] += q8_scale_at(weight_scales[matrix], tile, group) * dot[0];
             sums[matrix * 2 + 1] +=
-                half_value(weight_scales[matrix][tile * 16 + group + 8]) * dot[1];
+                q8_scale_at(weight_scales[matrix], tile, group + 8) * dot[1];
         }
     }
     #pragma unroll
