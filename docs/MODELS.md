@@ -35,10 +35,12 @@ The scalar backend and the exact-order `avx2-packed` path were checked on the
 pinned artifact. The accelerated path requires x86-64 AVX2 and F16C.
 
 The native CUDA backend was checked on the pinned artifact on Windows x86-64
-with a GeForce RTX 5070 Ti Laptop GPU (compute capability 12.0). It retains
-F32 activations and KV, the original Q8_0 weights, greedy IDs, and causal
-state through the 256-token window. Select a CUDA-enabled build and
-`--device cuda`; other architecture/device combinations fail explicitly.
+and in native Linux executables under WSL, with a GeForce RTX 5070 Ti Laptop
+GPU (compute capability 12.0). It retains the original Q8_0 weights, F32 KV
+state, greedy IDs, and causal state through the 256-token window. Select a
+CUDA-enabled build and `--device cuda` for default F32 activation compute;
+`--cuda-compute q16` explicitly selects the verified fixed-point projection
+profile. Other unverified architecture/device combinations fail explicitly.
 
 ## Qwen3-0.6B
 
