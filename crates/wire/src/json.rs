@@ -2,12 +2,10 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io;
 
-use super::invalid;
-
 const MAX_DEPTH: usize = 32;
 const MAX_VALUES: usize = 1_000_000;
 
-pub(super) enum Value<'a> {
+pub enum Value<'a> {
     Object(BTreeMap<String, Self>),
     Array(Vec<Self>),
     String(String),
@@ -17,47 +15,47 @@ pub(super) enum Value<'a> {
 }
 
 impl<'a> Value<'a> {
-    pub(super) fn get(&self, key: &str) -> Option<&Self> {
+    pub fn get(&self, key: &str) -> Option<&Self> {
         match self {
             Self::Object(fields) => fields.get(key),
             _ => None,
         }
     }
 
-    pub(super) fn field(&self, key: &str) -> io::Result<&Self> {
+    pub fn field(&self, key: &str) -> io::Result<&Self> {
         self.get(key)
-            .ok_or_else(|| invalid(format!("llama-server JSON missing {key}")))
+            .ok_or_else(|| invalid(format!("JSON missing {key}")))
     }
 
-    pub(super) fn ids(&self) -> io::Result<Vec<u32>> {
+    pub fn ids(&self) -> io::Result<Vec<u32>> {
         let Self::Array(ids) = self else {
-            return Err(invalid("expected llama-server token ID array"));
+            return Err(invalid("expected token ID array"));
         };
         ids.iter()
             .map(|id| {
                 id.number()?
                     .parse()
-                    .map_err(|_| invalid("invalid llama-server token ID"))
+                    .map_err(|_| invalid("invalid token ID"))
             })
             .collect()
     }
 
-    pub(super) fn number(&self) -> io::Result<&'a str> {
+    pub fn number(&self) -> io::Result<&'a str> {
         match self {
             Self::Number(number) => Ok(number),
-            _ => Err(invalid("expected llama-server JSON number")),
+            _ => Err(invalid("expected JSON number")),
         }
     }
 
-    pub(super) fn boolean(&self) -> io::Result<bool> {
+    pub fn boolean(&self) -> io::Result<bool> {
         match self {
             Self::Bool(value) => Ok(*value),
-            _ => Err(invalid("expected llama-server JSON boolean")),
+            _ => Err(invalid("expected JSON boolean")),
         }
     }
 }
 
-pub(super) fn quote(text: &str) -> String {
+pub fn quote(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
     for c in text.chars() {
@@ -75,7 +73,7 @@ pub(super) fn quote(text: &str) -> String {
     out
 }
 
-pub(super) fn parse(text: &str) -> io::Result<Value<'_>> {
+pub fn parse(text: &str) -> io::Result<Value<'_>> {
     let mut p = Parser {
         text,
         at: 0,
@@ -128,7 +126,7 @@ impl<'a> Parser<'a> {
     fn value(&mut self, depth: usize) -> io::Result<Value<'a>> {
         self.values += 1;
         if depth > MAX_DEPTH || self.values > MAX_VALUES {
-            return Err(invalid("llama-server JSON exceeds structure limits"));
+            return Err(invalid("JSON exceeds structure limits"));
         }
         self.space();
         match self.peek() {
@@ -163,7 +161,7 @@ impl<'a> Parser<'a> {
                 self.space();
                 self.expect(b':')?;
                 if fields.insert(key, self.value(depth + 1)?).is_some() {
-                    return Err(invalid("duplicate field in llama-server JSON"));
+                    return Err(invalid("duplicate field in JSON"));
                 }
                 self.space();
                 if self.eat(b'}') {
@@ -286,5 +284,12 @@ impl<'a> Parser<'a> {
 }
 
 fn syntax() -> io::Error {
-    invalid("invalid llama-server JSON")
+    invalid("invalid JSON")
 }
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+#[cfg(test)]
+mod tests;

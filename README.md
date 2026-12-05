@@ -13,11 +13,15 @@ Early development. The verified model profile is
 [LFM3-1.7B Q8_0](docs/MODELS.md#lfm3-17b), with scalar and accelerated x86-64
 CPU execution and native NVIDIA CUDA execution. The engine provides raw text
 continuation and a shared, stateful text generation runtime, including plain
-multi-turn chat, streaming, and seeded sampling.
+multi-turn chat, streaming, and seeded sampling. A loopback HTTP service
+exposes a text-only Responses API subset and native retained sessions.
 
 Compatibility is restricted to the documented artifacts and configurations,
 not every model packaged in GGUF. The runtime and full populated 4,096-token
 context checks passed on Windows x86-64 and native Linux under WSL.
+The loopback API passed real text, streaming, session and error checks on
+both platforms; an isolated Codex CLI 0.174.0 text-only client was verified on
+Windows. See [Local API](docs/API.md) for the intentionally limited contract.
 See [Models](docs/MODELS.md) and
 [Performance](docs/PERFORMANCE.md) for verification scope.
 
@@ -91,12 +95,24 @@ respective filters, and `top-k=1` is equivalent to greedy selection.
 Greedy generation retains device-side token selection
 on CUDA; sampling uses the shared host sampler over full logits.
 
+### Serve a local model
+
+```sh
+cargo run --release --locked --offline -p inference-cli --features cuda -- serve "/path/to/LFM3-1.7B-Q8_0.gguf" --device cuda --cuda-compute q16 --context 4096 --port 8080
+```
+
+The server loads one model and listens only on `127.0.0.1`. Applications can
+send text requests to `/v1/responses` and receive JSON or server-sent events.
+Explicit native sessions keep their token history and KV state between turns.
+See [Local API](docs/API.md) for the supported contract, limitations and
+client configuration.
+
 ## Design
 
 - One shared engine, with explicit architecture and device boundaries.
 - Checked model loading, numerical formats, and session-owned state.
 - Scalar reference operations and independently verified acceleration.
-- A shared generation and conversation runtime usable by future clients.
+- CLI and local service over the same generation and conversation runtime.
 - Native Windows and Linux as first-class platform targets.
 
 See [Architecture](docs/ARCHITECTURE.md) for the implementation and public
@@ -125,8 +141,9 @@ and generation verification, and measured workloads.
 Single-file GGUF v3 with supported tensor encodings; text-only inference and
 plain conversation with the documented model profile. Context capacity is
 bounded by the verified implementation and KV budget (at most 4,096 tokens).
-Other chat templates, multimodal inputs, tool calling, model serving,
-multi-device placement, and concurrent-request batching are not implemented.
+Other chat templates, multimodal inputs, tool calling, complete provider API
+compatibility, multi-device placement, and concurrent-request batching are not
+implemented.
 
 ## License
 

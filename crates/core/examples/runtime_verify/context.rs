@@ -202,6 +202,29 @@ fn compare(reference: &[Snapshot], actual: &[Snapshot], profile: Profile) -> Ver
     Ok(())
 }
 
+fn print_input(ids: &[u32]) {
+    println!(
+        "populated_tokens={} input_fingerprint={:016x}",
+        ids.len(),
+        ids.iter()
+            .flat_map(|id| id.to_le_bytes())
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+            })
+    );
+}
+
+/// This mode emits receipts; the caller must compare them with the fixed
+/// previous platform/profile receipts. It does not claim a fresh oracle.
+pub(super) fn fingerprints(path: &Path, profiles: &[Profile]) -> VerifyResult<()> {
+    let ids = tokens(&Tokenizer::from_gguf(path)?)?;
+    print_input(&ids);
+    for &profile in profiles {
+        run_profile(path, profile, &ids)?;
+    }
+    Ok(())
+}
+
 pub(super) fn run(path: &Path, profiles: &[Profile]) -> VerifyResult<()> {
     let oracle = Profile {
         name: "scalar",
@@ -220,17 +243,7 @@ pub(super) fn run(path: &Path, profiles: &[Profile]) -> VerifyResult<()> {
         "expected pinned 4096-token context limit",
     )?;
     let ids = tokens(model.tokenizer())?;
-    println!(
-        "populated_tokens={} input_fingerprint={:016x}",
-        ids.len(),
-        {
-            ids.iter()
-                .flat_map(|id| id.to_le_bytes())
-                .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-                    (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-                })
-        }
-    );
+    print_input(&ids);
     let reference = run_loaded(model, oracle, &ids, load_ms)?;
     for &profile in profiles {
         let actual = run_profile(path, profile, &ids)?;

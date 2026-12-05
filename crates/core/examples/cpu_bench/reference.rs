@@ -11,8 +11,7 @@ use std::time::{Duration, Instant};
 
 #[path = "reference/http.rs"]
 mod http;
-#[path = "reference/json.rs"]
-mod json;
+use inference_wire::json;
 #[path = "reference/stream.rs"]
 mod stream;
 #[cfg(test)]

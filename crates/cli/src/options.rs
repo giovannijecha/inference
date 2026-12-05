@@ -14,6 +14,7 @@ use super::CliError;
 pub(super) enum Mode {
     Run,
     Chat,
+    Serve,
 }
 
 pub(super) struct Options<'a> {
@@ -21,6 +22,8 @@ pub(super) struct Options<'a> {
     pub(super) context: Option<usize>,
     pub(super) device: Device,
     pub(super) system: Option<&'a str>,
+    pub(super) port: u16,
+    pub(super) model_id: &'a str,
 }
 
 impl<'a> Options<'a> {
@@ -31,6 +34,8 @@ impl<'a> Options<'a> {
         }
         let mut context = None;
         let mut system = None;
+        let mut port = 8080;
+        let mut model_id = "lfm3-1.7b-q8_0";
         let mut kernel = None;
         let mut placement = None;
         let mut compute = None;
@@ -65,6 +70,14 @@ impl<'a> Options<'a> {
                             .to_str()
                             .ok_or(CliError::Usage("System message must be UTF-8."))?,
                     )
+                }
+                Some("--port") if mode == Mode::Serve => {
+                    port = parse(value, "Port must be an integer between 0 and 65535.")?;
+                }
+                Some("--model-id") if mode == Mode::Serve => {
+                    model_id = value
+                        .to_str()
+                        .ok_or(CliError::Usage("Model ID must be UTF-8."))?;
                 }
                 Some("--kernel") => {
                     kernel = Some(
@@ -126,6 +139,8 @@ impl<'a> Options<'a> {
             context,
             device,
             system,
+            port,
+            model_id,
         })
     }
 }

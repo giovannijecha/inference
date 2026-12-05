@@ -7,8 +7,16 @@ name = "inference-cli"
 version = "0.1.0"
 dependencies = [
  "inference-core",
+ "inference-wire",
 ]
 
 [[package]]
 name = "inference-core"
+version = "0.1.0"
+dependencies = [
+ "inference-wire",
+]
+
+[[package]]
+name = "inference-wire"
 version = "0.1.0"

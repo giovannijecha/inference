@@ -5,6 +5,8 @@
 //! cargo run --release --locked --offline -p inference-core --example runtime_verify -- <model.gguf> context avx2-packed
 //! Add `--features cuda` and explicit `cuda-f32 cuda-q16` profiles for CUDA.
 //! Context mode always computes a fresh scalar 4096-token oracle first.
+//! Context-fingerprints mode emits the same checkpoints for comparison with
+//! a sealed platform-specific receipt without rebuilding that oracle.
 
 #[path = "runtime_verify/chat.rs"]
 mod chat;
@@ -72,11 +74,11 @@ fn milliseconds(duration: Duration) -> f64 {
 fn main() -> VerifyResult<()> {
     let mut args = env::args().skip(1);
     let path = PathBuf::from(args.next().ok_or_else(|| {
-        io::Error::other("usage: runtime_verify <model.gguf> chat <profile> | long-chat <profile> | context [profiles...]\nprofiles: scalar, avx2-packed, cuda-f32, cuda-q16; context defaults to avx2-packed")
+        io::Error::other("usage: runtime_verify <model.gguf> chat <profile> | long-chat <profile> | context [profiles...] | context-fingerprints [profiles...]\nprofiles: scalar, avx2-packed, cuda-f32, cuda-q16; context defaults to avx2-packed")
     })?);
-    let mode = args
-        .next()
-        .ok_or_else(|| io::Error::other("missing chat, long-chat or context mode"))?;
+    let mode = args.next().ok_or_else(|| {
+        io::Error::other("missing chat, long-chat, context or context-fingerprints mode")
+    })?;
     match mode.as_str() {
         "chat" | "long-chat" => {
             let profile = Profile::parse(
@@ -91,7 +93,7 @@ fn main() -> VerifyResult<()> {
                 long_chat::run(&path, profile)
             }
         }
-        "context" => {
+        "context" | "context-fingerprints" => {
             let names: Vec<_> = args.collect();
             let names = if names.is_empty() {
                 vec!["avx2-packed".into()]
@@ -102,7 +104,7 @@ fn main() -> VerifyResult<()> {
             for name in names {
                 let profile = Profile::parse(&name)?;
                 require(
-                    profile.name != "scalar",
+                    mode != "context" || profile.name != "scalar",
                     "scalar is already the context oracle",
                 )?;
                 require(
@@ -111,8 +113,15 @@ fn main() -> VerifyResult<()> {
                 )?;
                 profiles.push(profile);
             }
-            context::run(&path, &profiles)
+            if mode == "context" {
+                context::run(&path, &profiles)
+            } else {
+                context::fingerprints(&path, &profiles)
+            }
         }
-        _ => Err(io::Error::other("expected chat, long-chat or context mode").into()),
+        _ => Err(io::Error::other(
+            "expected chat, long-chat, context or context-fingerprints mode",
+        )
+        .into()),
     }
 }

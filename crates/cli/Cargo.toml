@@ -16,3 +16,4 @@ cuda = ["inference-core/cuda"]
 
 [dependencies]
 inference-core = { path = "../core" }
+inference-wire = { path = "../wire" }

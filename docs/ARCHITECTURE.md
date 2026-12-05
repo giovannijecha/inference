@@ -19,12 +19,14 @@ same execution core across models, devices, and clients.
 | `crates/core/src/generation.rs` | Shared greedy/sampled token generation and streaming events. |
 | `crates/core/src/sampling.rs`, `stream.rs` | Seeded sampling and incremental UTF-8 decoding. |
 | `crates/core/src/conversation.rs` | Persistent conversation, exact transcript IDs and context accounting. |
-| `crates/cli/` | Local command-line client. |
+| `crates/wire/` | Bounded JSON parsing and loopback HTTP/SSE transport; JSON shared with the reference benchmark. |
+| `crates/cli/` | Local command-line client and service adapter over the core. |
+| `crates/cli/src/server/` | Request validation, Responses and native session contracts, retained conversations. |
 | `crates/core/examples/` | Reproducible benchmarks and trained-checkpoint verification. |
 
-The core uses Rust's standard library and original implementations. The CLI
-depends only on the core. There is no third-party inference engine in the
-native execution path.
+The workspace uses Rust's standard library and original implementations.
+Neither the core nor the wire boundary depends on the CLI or an external
+runtime. There is no third-party inference engine in the native execution path.
 
 ## Execution
 
@@ -102,6 +104,29 @@ text, including the raw decoder's replacement policy for invalid bytes.
 The library exposes these contracts, `Conversation`, `Model`, `Session`,
 `Tokenizer`, `Device` and `CpuKernel`; the CLI remains a thin client.
 
+## Local service
+
+The service binds to IPv4 loopback and owns a single loaded `Model` for its
+lifetime. The request adapter validates the bounded HTTP/JSON contract before
+using the same conversation and generation implementation as the CLI. SSE
+starts at the generation loop's prefill notification, after context and
+sampling validation. A terminal success event follows the committed closing
+frame, not merely the last streamed text chunk.
+
+Transient Responses requests supply complete plain-text history. A fresh
+conversation frames earlier user/assistant pairs and their closing controls
+in the recognized template, then evaluates the entire prefix in a single
+generation request. Text supplied by a client is encoded as text; it is not
+assumed to reproduce the original sampled token segmentation. Explicit native
+sessions instead retain exact engine-owned token IDs and reuse incremental KV
+state. The service owns at most two retained conversations, processes one
+connection at a time, and invalidates a retained session if a generation or
+its terminal delivery fails. Reset and release are explicit.
+
+The wire boundary has bounded reads and writes, no external dependencies, and
+no access to model placement or weights. The adapter never implements model
+forward execution. See [Local API](API.md) for the exact supported subset.
+
 ## Numerical policy
 
 F32 activations and state are the reference. F32 and Q8_0 weight matrices
@@ -142,7 +167,7 @@ than duplicating the complete runtime for every architecture:
 | Runtime | Sessions, placement, execution, context management, and generation. |
 | Profiles | Verified model/device capabilities and measured tuning choices. |
 | Evaluation | Deterministic oracles, quality checks, and repeatable performance workloads. |
-| Clients | CLI and future service interfaces sharing the core. |
+| Clients | CLI and local service interfaces sharing the core. |
 
 The optional `cuda` build compiles the original CUDA C++ device program to
 PTX with Clang's NVPTX backend and loads it through the system CUDA driver.

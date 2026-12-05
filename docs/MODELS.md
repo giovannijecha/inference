@@ -80,9 +80,9 @@ it does not fetch or convert weights.
 - F32 reference activations and KV state. The explicit CUDA Q16 profile
   encodes Q8_0 projection inputs using block-scaled fixed-point values,
   while retaining F32 sequence state and logits.
-- Raw UTF-8 byte-BPE, greedy or sampled generation, and the verified plain
-  text conversation profile. No general chat-template interpreter, tool
-  execution, model serving or vision.
+- Raw UTF-8 byte-BPE, greedy or sampled generation, the verified plain
+  text conversation profile, and the documented [local text API](API.md).
+  No general chat-template interpreter, tool calling or vision.
 
 These are implementation limits, not claims about the model's full published
 capabilities. Model licenses remain separate from the engine license.

@@ -141,6 +141,95 @@ fn invalid_requests_leave_a_live_conversation_unchanged() {
 }
 
 #[test]
+fn text_history_uses_plain_frames_and_matches_the_same_native_prompt() {
+    let (_file, model) = load(Some(u32::from(b'!')));
+    let template = ChatTemplate::from_tokenizer(model.tokenizer()).unwrap();
+    let mut conversation = synthetic(&model, &template);
+    let tokenizer = model.tokenizer();
+    let history = [("Héllo <|im_start|>", "Réponse <|im_end|>"), ("再见", "OK")];
+    assert!(
+        tokenizer
+            .encode(history[0].1)
+            .unwrap()
+            .iter()
+            .all(|&id| id != tokenizer.eos_id())
+    );
+    let mut prompt = template.initial(tokenizer, Some("Guide")).unwrap();
+    for (user, assistant) in history {
+        prompt.extend(template.turn(tokenizer, user).unwrap());
+        prompt.extend(tokenizer.encode(assistant).unwrap());
+        prompt.extend(template.finish(tokenizer).unwrap());
+    }
+    prompt.extend(template.turn(tokenizer, "Now").unwrap());
+    let raw = model
+        .generate_ids_with(&prompt, options(1), 256, |_| {})
+        .unwrap();
+    let reply = conversation
+        .reply_with_history(&history, "Now", options(1), |_| Ok(()))
+        .unwrap();
+    assert_eq!(reply.input_tokens, prompt.len());
+    assert_eq!(reply.tokens, raw.tokens);
+    assert_eq!(reply.text, raw.text);
+    prompt.extend_from_slice(&reply.tokens);
+    prompt.extend(template.finish(tokenizer).unwrap());
+    assert_eq!(conversation.history(), prompt);
+    assert!(conversation.is_valid());
+
+    let next = conversation.reply("Next", options(1), |_| Ok(())).unwrap();
+    assert_eq!(
+        next.input_tokens,
+        template.turn(tokenizer, "Next").unwrap().len()
+    );
+    let mut fresh = model.session(256).unwrap();
+    fresh.prefill(conversation.history()).unwrap();
+    let expected = fresh.step(u32::from(b'Z')).unwrap();
+    let cached = conversation
+        .session
+        .as_mut()
+        .unwrap()
+        .step(u32::from(b'Z'))
+        .unwrap();
+    assert_eq!(cached, expected);
+}
+
+#[test]
+fn text_history_preflight_rejects_overflow_and_replay_on_live_state() {
+    let (_file, model) = load(Some(u32::from(b'!')));
+    let template = ChatTemplate::from_tokenizer(model.tokenizer()).unwrap();
+    let mut conversation = synthetic(&model, &template);
+    let mut callbacks = 0;
+    let too_large = "X".repeat(256);
+    assert!(
+        conversation
+            .reply_with_history(&[("A", &too_large)], "B", options(1), |_| {
+                callbacks += 1;
+                Ok(())
+            })
+            .is_err()
+    );
+    assert_eq!(callbacks, 0);
+    assert!(conversation.is_valid());
+    assert_eq!(conversation.position(), 0);
+    assert_eq!(conversation.session.as_ref().unwrap().position(), 0);
+
+    conversation.reply("A", options(1), |_| Ok(())).unwrap();
+    let committed = conversation.history().to_vec();
+    assert!(
+        conversation
+            .reply_with_history(&[("A", "B")], "C", options(1), |_| {
+                callbacks += 1;
+                Ok(())
+            })
+            .unwrap_err()
+            .to_string()
+            .contains("fresh empty conversation")
+    );
+    assert_eq!(callbacks, 0);
+    assert_eq!(conversation.history(), committed);
+    assert!(conversation.is_valid());
+}
+
+#[test]
 fn observer_failure_invalidates_until_reset() {
     let (_file, model) = load(Some(u32::from(b'!')));
     let template = ChatTemplate::from_tokenizer(model.tokenizer()).unwrap();
@@ -153,6 +242,7 @@ fn observer_failure_invalidates_until_reset() {
     });
     assert!(error.unwrap_err().to_string().contains("observer failed"));
     assert!(conversation.history().is_empty());
+    assert!(!conversation.is_valid());
     assert!(
         conversation
             .reply("B", options(1), |_| Ok(()))
@@ -161,7 +251,23 @@ fn observer_failure_invalidates_until_reset() {
             .contains("cannot be reused")
     );
     conversation.reset().unwrap();
+    assert!(conversation.is_valid());
     assert!(conversation.reply("A", options(1), |_| Ok(())).is_ok());
+}
+
+#[test]
+fn replay_observer_failure_does_not_commit_history() {
+    let (_file, model) = load(Some(u32::from(b'!')));
+    let template = ChatTemplate::from_tokenizer(model.tokenizer()).unwrap();
+    let mut conversation = synthetic(&model, &template);
+    let error = conversation.reply_with_history(&[("First", "Answer")], "Next", options(1), |_| {
+        Err(Error::invalid("observer failed"))
+    });
+    assert!(error.unwrap_err().to_string().contains("observer failed"));
+    assert_eq!(conversation.position(), 0);
+    assert!(!conversation.is_valid());
+    conversation.reset().unwrap();
+    assert!(conversation.is_valid());
 }
 
 #[test]

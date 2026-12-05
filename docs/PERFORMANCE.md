@@ -263,3 +263,92 @@ prefill was 26.1 / 180.5 ms (cached / fresh), and median request time was
 frame. Each run then filled all 4,096 committed positions and passed
 rejection and reset. This is a fixed long-prefix cache-reuse workload,
 not a universal chatbot quality or latency claim.
+
+## Local API regression
+
+The local API candidate retained the preceding native numerical and
+performance gates against the pinned checkpoint. The two native paired
+campaigns were repeated against freshly rebuilt `713dad9` on the same
+Windows CPU/GPU and toolchain. All 216 observations retained identical input
+fingerprints and output IDs. The worst pooled median latency increase was
+2.36%, the worst decode-rate decrease 4.32%, and model-owned CUDA allocation
+was unchanged. The original 5% limits were unchanged.
+
+On each platform, fresh short and crossing verification produced all 92
+previously archived full-logit dumps bit for bit (23 each for scalar, packed,
+CUDA F32 and CUDA Q16), with exact winners and unchanged numerical ceilings.
+The packed and two CUDA profiles also repeated all 12 populated 4,096-token
+checkpoints each with exactly matching platform-specific fingerprints and
+winners. `runtime_verify context-fingerprints` reproduces these receipts;
+the original `context` mode remains the fresh full scalar comparison.
+
+A separate native Q16 repeat of the previous 4,096-capacity raw workload
+used nine samples per shape, eight warmups, and 20-second idle intervals.
+The generated IDs and input fingerprints matched the prior archived run.
+
+| Populated input | Median prefill ms | Median TTFT ms | Median decode tok/s |
+|---:|---:|---:|---:|
+| 1,024 | 75.27 | 75.46 | 256.82 |
+| 3,072 | 282.06 | 282.15 | 235.35 |
+| 4,032 | 403.24 | 403.32 | 233.48 |
+
+The model-owned peak was unchanged at 1,895.4 MiB for this long workload.
+
+## Local API overhead
+
+Use the pinned checkpoint and the matched direct/API benchmark:
+
+```sh
+cargo run --release --locked --offline -p inference-cli --example api_bench --features cuda -- "/path/to/LFM3-1.7B-Q8_0.gguf" --profile cuda-q16 --mode responses --context 4096 --prompt-tokens 3072 --output-tokens 64 --warmups 8 --pairs 9
+```
+
+The benchmark loads one model, executes direct and real loopback requests
+sequentially, alternates their order, and checks each matched result. It times
+from request start to the first visible UTF-8 chunk and to the final committed
+result; the API time includes TCP connection setup, request JSON and SSE.
+Model load is excluded. For `responses`, fresh conversation setup is timed
+on both paths. For `cached`, native session creation and the matching first
+turn are outside the measured follow-up. Text, usage and stop states must
+match exactly, with exact token IDs also checked for native sessions. The
+standard Responses contract does not expose token IDs.
+
+Measured on 2026-12-05 with Rust 1.95 and the hardware listed above, on
+Windows and native WSL Linux. Each shape retained nine measured pairs and
+three CPU or eight CUDA warmup pairs, with 20-second idle intervals between
+workload loads. Framed input is newly evaluated; cached refers to the
+already committed prefix. The visible rate is `(output IDs - 1)` divided by
+the interval between the first and last visible text chunks, not internal
+GPU decode timing. Values are measured medians. The TTFT delta is the median
+within-pair API-minus-direct first-visible latency.
+
+| Platform | Profile / mode | New / cached / output IDs | Request ms direct / API | Visible rate direct / API | TTFT delta ms |
+|---|---|---:|---:|---:|---:|
+| Windows | CPU packed / Responses | 78 / 0 / 8 | 2,736.3 / 2,774.4 | 13.59 / 13.45 | 37.57 |
+| Windows | CPU packed / cached | 35 / 154 / 8 | 1,824.7 / 1,831.9 | 13.43 / 13.43 | 5.55 |
+| Windows | CUDA F32 / Responses | 78 / 0 / 64 | 329.9 / 331.4 | 248.79 / 247.85 | 0.54 |
+| Windows | CUDA Q16 / Responses | 78 / 0 / 64 | 271.5 / 272.9 | 295.14 / 294.04 | 0.48 |
+| Windows | CUDA Q16 / long Responses | 3,092 / 0 / 64 | 616.1 / 618.4 | 235.68 / 234.79 | 0.71 |
+| Windows | CUDA Q16 / cached | 35 / 1,101 / 64 | 310.3 / 311.6 | 241.72 / 240.86 | 0.40 |
+| WSL Linux | CPU packed / Responses | 78 / 0 / 8 | 2,745.3 / 2,814.7 | 13.17 / 13.11 | 19.98 |
+| WSL Linux | CPU packed / cached | 35 / 154 / 8 | 1,879.9 / 1,853.8 | 13.03 / 13.03 | -38.44 |
+| WSL Linux | CUDA F32 / Responses | 78 / 0 / 64 | 333.1 / 335.0 | 245.89 / 245.39 | 0.95 |
+| WSL Linux | CUDA Q16 / Responses | 78 / 0 / 64 | 274.6 / 275.9 | 291.10 / 290.78 | 0.83 |
+| WSL Linux | CUDA Q16 / long Responses | 3,092 / 0 / 64 | 617.7 / 619.8 | 233.25 / 233.27 | 1.94 |
+| WSL Linux | CUDA Q16 / cached | 35 / 1,101 / 64 | 293.1 / 285.1 | 258.21 / 267.43 | 1.01 |
+
+All measured shapes passed deterministic parity and the predeclared 5%
+elapsed/rate bounds. Across the CUDA shapes, median request overhead was
+at most 0.57%, visible-rate decrease at most 0.38%, and measured paired
+first-visible overhead 0.40–1.94 ms. Across all shapes the largest request
+increase was 2.53% and the largest visible-rate decrease 1.04%. Negative
+paired differences reflect observed timing variability, not faster HTTP
+inference. The long Q16 Responses workload peaked at 1,895.4 MiB model-owned
+CUDA allocation; the matched cached benchmark had two live workspaces and
+peaked at 2,037.9 MiB on both platforms, not two copies of the weights.
+
+Separate real API correctness checks compared native session requests to
+direct conversations and the CLI on CPU packed, CUDA F32 and Q16, on both
+platforms. Native HTTP long sessions on both CUDA profiles retained 1,347
+tokens, evaluated only 24 new input tokens on the next turn, and filled all
+4,096 committed positions with exact direct reply IDs and explicit rejection,
+reset and release. See [Local API](API.md) for the client-facing scope.

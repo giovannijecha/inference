@@ -8,6 +8,7 @@ use std::{
     process::ExitCode,
 };
 
+use inference_cli::server::{self, Server, ServerConfig};
 use inference_core::{Model, Tokenizer};
 use options::{Mode, Options};
 
@@ -18,8 +19,9 @@ Usage:
   inference tokenize <model.gguf> <prompt>
   inference run <model.gguf> <prompt> [options]
   inference chat <model.gguf> [options] [--system TEXT]
+  inference serve <model.gguf> [options] [--port N] [--model-id ID]
 
-Options for run and chat:
+Options for run, chat and serve:
   --max-new-tokens N   Output budget per request or turn
   --context N          Session token capacity
   --temperature T      Zero selects greedy generation (default 0)
@@ -32,6 +34,8 @@ Options for run and chat:
 
 Run uses raw text, without a chat template, and writes only the continuation.
 Chat uses the verified plain text template; enter messages, /reset or /exit.
+Serve loads one text model and listens on 127.0.0.1 (default port 8080).
+It exposes a bounded text-only Responses API and explicit native sessions.
 Defaults: run 8 new tokens and context 256; chat 256 new tokens and the model's
 verified context limit. Placement defaults to scalar CPU. CUDA requires a
 CUDA-enabled build and supported device. F32 is the default CUDA compute
@@ -90,6 +94,27 @@ fn dispatch(args: &[OsString]) -> Result<(), CliError> {
                 io::stdin().lock(),
                 &mut stdout,
             )?;
+        }
+        [arg, model, options @ ..] if arg == "serve" => {
+            let opts = Options::parse(options, Mode::Serve)?;
+            let model = Model::load_on(model, opts.device)?;
+            let context = opts.context.unwrap_or_else(|| model.context_limit());
+            let mut service = Server::new(
+                &model,
+                ServerConfig {
+                    model_id: opts.model_id.to_owned(),
+                    context,
+                    generation: opts.generation,
+                },
+            )?;
+            let listener = server::bind(opts.port)?;
+            writeln!(
+                stdout,
+                "Inference ready at http://{}",
+                listener.local_addr()?
+            )?;
+            stdout.flush()?;
+            service.run(&listener)?;
         }
         _ => return Err(CliError::Usage("Unknown or incomplete arguments.")),
     }

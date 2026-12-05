@@ -13,3 +13,6 @@ cuda = []
 cuda-timing = ["cuda"]
 
 [dependencies]
+
+[dev-dependencies]
+inference-wire = { path = "../wire" }
