@@ -175,8 +175,12 @@ impl Cuda {
     ) -> Result<()> {
         let [g, u] = matrices;
         check_shape(g, input, gate, count)?;
-        check_shape(u, input, up, count)?;
-        require(g.rows == u.rows && len == count * g.rows)?;
+        require(
+            g.rows == u.rows
+                && len == count * g.rows
+                && input.len() >= count * u.columns
+                && up.len() >= u.rows,
+        )?;
         let threads = if count <= 32 { 128 } else { 256 };
         let compatible =
             g.kind == WeightType::Q8_0 && u.kind == WeightType::Q8_0 && g.columns == u.columns;
@@ -214,8 +218,24 @@ impl Cuda {
                 g.data.pointer(), u.data.pointer(), input.pointer(), gate.pointer(),
                 dim(g.columns), dim(g.rows))
         } else {
-            self.project_grouped(matrices, input, [&mut *gate, &mut *up], count)?;
-            self.swiglu(gate, up, len)
+            let capacity = up.len() / u.rows;
+            if capacity >= count {
+                self.project_grouped(matrices, input, [&mut *gate, &mut *up], count)?;
+                self.swiglu(gate, up, len)
+            } else {
+                // The arena's bounded panel holds 32 tokens. Keep every
+                // view aligned; tail tokens use the ordinary device paths.
+                let chunk = capacity / 4 * 4;
+                require(chunk > 0 && g.columns == u.columns)?;
+                for offset in (0..count).step_by(chunk) {
+                    let n = (count - offset).min(chunk);
+                    let source = input.view(offset * g.columns, n * g.columns)?;
+                    let mut result = gate.view(offset * g.rows, n * g.rows)?;
+                    self.project_grouped(matrices, &source, [&mut result, &mut *up], n)?;
+                    self.swiglu(&mut result, up, n * g.rows)?;
+                }
+                Ok(())
+            }
         }
     }
 }

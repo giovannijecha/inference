@@ -70,7 +70,9 @@ impl Buffer {
             offset: self.offset + offset * 4,
             bytes: len * 4,
             quant_encoding: self.quant_encoding.clone(),
-            norm_encoded: self.norm_encoded,
+            // A slice may start at a different token than its producer's
+            // single-vector encoding; encode it explicitly when consumed.
+            norm_encoded: false,
         })
     }
 

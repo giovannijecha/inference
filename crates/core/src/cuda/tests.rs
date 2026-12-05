@@ -241,6 +241,41 @@ fn fused_projections_match_separate_device_operations() {
 
 #[test]
 #[ignore = "requires a compute capability 12.0 CUDA device"]
+fn bounded_gate_panel_handles_nonfused_f32_tail() {
+    let d = gpu();
+    let _guard = d.enter().unwrap();
+    let (columns, rows, count) = (37, 39, 65);
+    let matrix = d
+        .matrix(
+            WeightType::F32,
+            columns,
+            rows,
+            encoded(WeightType::F32, columns, rows),
+        )
+        .unwrap();
+    let input = d.vector(values(count * columns, 17)).unwrap();
+    let len = count * rows;
+    let mut expected = d.scratch(len).unwrap();
+    let mut full_up = d.scratch(len).unwrap();
+    d.project(&matrix, &input, &mut expected, count).unwrap();
+    d.project(&matrix, &input, &mut full_up, count).unwrap();
+    d.swiglu(&mut expected, &full_up, len).unwrap();
+    let mut actual = d.scratch(len).unwrap();
+    let mut bounded = d.scratch(32 * rows).unwrap();
+    d.gated_projection(
+        [&matrix, &matrix],
+        &input,
+        &mut actual,
+        &mut bounded,
+        count,
+        len,
+    )
+    .unwrap();
+    close(&download(&actual, len), &download(&expected, len), 1e-4);
+}
+
+#[test]
+#[ignore = "requires a compute capability 12.0 CUDA device"]
 fn greedy_selection_keeps_lowest_tie_and_rejects_nonfinite_scores() {
     let d = gpu();
     let _guard = d.enter().unwrap();

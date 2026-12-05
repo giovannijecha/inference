@@ -33,7 +33,9 @@ impl Cuda {
             heads.query * count,
             heads.query_width() * count,
         ];
-        let ffn = [hidden * count, hidden * count];
+        // Fused Q8 projections never materialize the second full panel.
+        // Non-fused/F32 shapes reuse a bounded panel in token chunks.
+        let ffn = [hidden * count, hidden * count.min(32)];
         let (c, conv_end) = layout(conv);
         let (a, attention_end) = layout(attention);
         let (f, ffn_end) = layout(ffn);
