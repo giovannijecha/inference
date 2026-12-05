@@ -25,6 +25,7 @@ macro_rules! kernels {
 }
 
 kernels! {
+    PackQ8: c"pack_q8",
     Embed: c"embed",
     ProjectQ8: c"project_q8",
     ProjectF32: c"project_f32",

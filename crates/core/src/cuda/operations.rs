@@ -85,8 +85,18 @@ impl Ops for Cuda {
             .row_bytes(columns)
             .ok_or_else(|| Error::invalid("CUDA matrix width"))?;
         require(row_bytes.checked_mul(rows) == Some(bytes.len()))?;
-        let data = Buffer::new(&self.context, bytes.len(), false)?;
-        data.upload_bytes(&bytes)?;
+        let raw = Buffer::new(&self.context, bytes.len(), false)?;
+        raw.upload_bytes(&bytes)?;
+        let data = if kind == WeightType::Q8_0 {
+            let packed = Buffer::new(&self.context, bytes.len(), false)?;
+            let blocks = rows * (columns / 32);
+            let grid = [dim(blocks * 32).div_ceil(256).min(65_535), 1, 1];
+            launch!(self, PackQ8, grid, 256; raw.pointer(), packed.pointer(), dim(blocks))?;
+            self.context.synchronize()?;
+            packed
+        } else {
+            raw
+        };
         Ok(Matrix {
             data,
             kind,
@@ -157,7 +167,7 @@ impl Ops for Cuda {
         };
         launch!(self, Embed, grid(tokens.len() * width, 256), 256;
             matrix.data.pointer(), ids.pointer(), out.pointer(),
-            dim(width), dim(tokens.len()), tokens[0], kind)
+            dim(width), dim(matrix.rows), dim(tokens.len()), tokens[0], kind)
     }
 
     fn rotations(&self, frequencies: &Buffer, batch: Batch, dst: &mut Buffer) -> Result<()> {
@@ -187,7 +197,7 @@ impl Ops for Cuda {
         let rows = dim(matrix.rows);
         match (matrix.kind, count) {
             (WeightType::Q8_0, 1) => {
-                launch!(self, ProjectQ8, [rows.div_ceil(4), 1, 1], 128; w, x, y, columns, rows)
+                launch!(self, ProjectQ8, [rows.div_ceil(8), 1, 1], 256; w, x, y, columns, rows)
             }
             (WeightType::F32, 1) => {
                 launch!(self, ProjectF32, [rows.div_ceil(4), 1, 1], 128; w, x, y, columns, rows)
@@ -214,6 +224,7 @@ impl Ops for Cuda {
         let width = weights.len();
         require(
             !rows.is_empty()
+                && width <= 4096
                 && input.len() >= rows.end * width
                 && output.len() >= rows.len() * width,
         )?;
@@ -231,7 +242,12 @@ impl Ops for Cuda {
         count: usize,
     ) -> Result<()> {
         let width = weights.len();
-        require(count != 0 && input.len() >= count * width && branch.len() >= count * width)?;
+        require(
+            count != 0
+                && width <= 4096
+                && input.len() >= count * width
+                && branch.len() >= count * width,
+        )?;
         launch!(self, Residual, [dim(count), 1, 1], 256;
             input.pointer(), branch.pointer(), weights.pointer(), dim(width), epsilon)
     }
@@ -272,6 +288,7 @@ impl Ops for Cuda {
                 && end <= cache.context
                 && end <= 1024
                 && width.is_multiple_of(2)
+                && width <= 512
                 && h.kv > 0
                 && h.query.is_multiple_of(h.kv)
                 && args.q_norm.len() == width

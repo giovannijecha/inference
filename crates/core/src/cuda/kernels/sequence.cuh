@@ -25,7 +25,7 @@ KERNEL void prepare_attention(float *q, float *k, const float *v,
                                const float *q_norm, const float *k_norm,
                                const float *rotary, float *keys, float *values,
                                u32 start, u32 query, u32 kv, u32 width, float epsilon) {
-    SHARED float reduction[1];
+    SHARED float reduction[512];
     const u32 i = block_x();
     const u32 token = i / (query + kv);
     const u32 head = i % (query + kv);

@@ -4,7 +4,7 @@
 
 KERNEL void norm(const float *input, const float *weights, float *out,
                  u32 width, u32 first, float epsilon) {
-    SHARED float reduction[1];
+    SHARED float reduction[4096];
     const float *source = input + (block_x() + first) * width;
     float *dst = out + block_x() * width;
     const float scale = ordered_rms(source, width, epsilon, reduction);
@@ -14,7 +14,7 @@ KERNEL void norm(const float *input, const float *weights, float *out,
 
 KERNEL void residual(float *input, float *branch, const float *weights,
                      u32 width, float epsilon) {
-    SHARED float reduction[1];
+    SHARED float reduction[4096];
     float *src = branch + block_x() * width;
     float *dst = input + block_x() * width;
     const float scale = ordered_rms(src, width, epsilon, reduction);

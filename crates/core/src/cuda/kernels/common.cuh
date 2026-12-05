@@ -34,6 +34,12 @@ DEVICE u32 block_size() {
     return x;
 }
 
+DEVICE u32 grid_size() {
+    u32 x;
+    asm("mov.u32 %0, %%nctaid.x;" : "=r"(x));
+    return x;
+}
+
 DEVICE void barrier() {
     asm volatile("bar.sync 0;" ::: "memory");
 }
@@ -119,12 +125,17 @@ DEVICE float root(float x) {
 }
 
 DEVICE float ordered_rms(const float *source, u32 width, float epsilon, float *scratch) {
+    // Coalesced parallel loads and products leave only the dependent F32
+    // addition chain serial. Shared storage preserves the original order.
+    for (u32 i = thread_x(); i < width; i += block_size())
+        scratch[i] = source[i] * source[i];
+    barrier();
     if (thread_x() == 0) {
         float sum = 0.0f;
         // Retain the scalar oracle's F32 addition order in the scale.
-        #pragma unroll 8
+        #pragma unroll 16
         for (u32 i = 0; i < width; ++i)
-            sum += source[i] * source[i];
+            sum += scratch[i];
         scratch[0] = 1.0f / root(sum / static_cast<float>(width) + epsilon);
     }
     barrier();
@@ -142,8 +153,12 @@ DEVICE float sigmoid(float x) {
     return 1.0f / (1.0f + exponential(-x));
 }
 
-DEVICE float q8_weight(const u8 *row, u32 column) {
-    const u8 *block = row + (column / 32) * 34;
-    const u16 scale = *reinterpret_cast<const u16 *>(block);
-    return half_value(scale) * static_cast<float>(static_cast<i8>(block[2 + column % 32]));
+DEVICE const u16 *q8_scales(const u8 *weights, u32 columns, u32 rows) {
+    return reinterpret_cast<const u16 *>(weights + rows * columns);
+}
+
+DEVICE float q8_weight(const u8 *weights, u32 columns, u32 rows, u32 row, u32 column) {
+    const u16 *scales = q8_scales(weights, columns, rows);
+    const float scale = half_value(scales[row * (columns / 32) + column / 32]);
+    return scale * static_cast<float>(static_cast<i8>(weights[row * columns + column]));
 }
