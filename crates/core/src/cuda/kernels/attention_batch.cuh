@@ -2,6 +2,8 @@
 #pragma once
 #include "sequence.cuh"
 
+using AttentionVector = float __attribute__((ext_vector_type(4)));
+
 DEVICE float attention_shuffle(float value, u32 source) {
     float result;
     asm("shfl.sync.idx.b32 %0, %1, %2, 31, -1;"
@@ -27,8 +29,8 @@ KERNEL void attention_batch_width128(
     const float *gates, float *out, const u32 *cursor,
     u32 query, u32 kv, u32 width, u32 window,
     u32 capacity, u32 ring_mask, u32 count, u32 head_shift) {
-    SHARED float key_tile[16][136];
-    SHARED float value_tile[16][128];
+    alignas(16) SHARED float key_tile[16][136];
+    alignas(16) SHARED float value_tile[16][128];
     const u32 tid = thread_x();
     const u32 warp = tid / 32;
     const u32 lane = tid % 32;
@@ -62,19 +64,21 @@ KERNEL void attention_batch_width128(
     float output[4] = {};
     u32 bad = 0;
     for (u32 start = union_first; start <= last; start += 16) {
-        for (u32 item = tid; item < 16 * 128; item += block_size()) {
-            const u32 t = item / 128;
-            const u32 d = item % 128;
+        for (u32 item = tid; item < 16 * 32; item += block_size()) {
+            const u32 t = item / 32;
+            const u32 d = (item % 32) * 4;
             const u32 time = start + t;
-            float key = 0.0f, value = 0.0f;
+            AttentionVector key = {}, value = {};
             if (time <= last) {
-                key = attention_row(k, keys, time, begin, stride, kv_head,
-                                    width, window, capacity, ring_mask)[d];
-                value = attention_row(v, values, time, begin, stride, kv_head,
-                                      width, window, capacity, ring_mask)[d];
+                key = *reinterpret_cast<const AttentionVector *>(
+                    attention_row(k, keys, time, begin, stride, kv_head,
+                        width, window, capacity, ring_mask) + d);
+                value = *reinterpret_cast<const AttentionVector *>(
+                    attention_row(v, values, time, begin, stride, kv_head,
+                        width, window, capacity, ring_mask) + d);
             }
-            key_tile[t][d] = key;
-            value_tile[t][d] = value;
+            *reinterpret_cast<AttentionVector *>(key_tile[t] + d) = key;
+            *reinterpret_cast<AttentionVector *>(value_tile[t] + d) = value;
         }
         barrier();
 
@@ -121,20 +125,24 @@ KERNEL void attention_batch_width128(
             const u32 time = start + t;
             if (active && time >= first && time <= position) {
                 const float probability = attention_shuffle(p, t);
+                const AttentionVector panel = *reinterpret_cast<const AttentionVector *>(
+                    value_tile[t] + lane * 4);
                 #pragma unroll
                 for (u32 part = 0; part < 4; ++part)
-                    output[part] = f32_madd(probability, value_tile[t][lane + part * 32], output[part]);
+                    output[part] = f32_madd(probability, panel[part], output[part]);
             }
         }
         barrier();
     }
     if (active) {
         const float gate = sigmoid(gates[token * query + head]);
+        AttentionVector result;
         #pragma unroll
         for (u32 part = 0; part < 4; ++part) {
-            const u32 d = lane + part * 32;
-            out[(token * query + head) * width + d] = bad != 0
+            result[part] = bad != 0
                 ? attention_nan() : (output[part] / denominator) * gate;
         }
+        *reinterpret_cast<AttentionVector *>(
+            out + (token * query + head) * width + lane * 4) = result;
     }
 }

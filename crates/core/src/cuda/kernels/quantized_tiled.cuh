@@ -12,7 +12,7 @@ DEVICE void qtile_dot(const u32 a[4], const QuantizedFullActivation &activation,
         fixed[i] = static_cast<float>(high[i] * 256 + low[i]);
 }
 
-template<bool Check>
+template<bool Check, bool Fused = false>
 DEVICE void qtile_apply(const u8 *weight_block, const float *input,
                         const QuantizedFullActivation &activation,
                         const float weight_scale[2], const float fixed[4],
@@ -22,9 +22,13 @@ DEVICE void qtile_apply(const u8 *weight_block, const float *input,
     const u32 within = lane % 4;
     if (!Check || !activation.correction) {
         #pragma unroll
-        for (u32 i = 0; i < 4; ++i)
-            sum[i] += weight_scale[i >= 2] *
-                (fixed[i] * activation.scale[i % 2]);
+        for (u32 i = 0; i < 4; ++i) {
+            const float dot = fixed[i] * activation.scale[i % 2];
+            if (Fused && !Check)
+                sum[i] = f32_madd(weight_scale[i >= 2], dot, sum[i]);
+            else
+                sum[i] += weight_scale[i >= 2] * dot;
+        }
     } else {
         #pragma unroll
         for (u32 i = 0; i < 4; ++i) {
@@ -77,7 +81,7 @@ DEVICE void quantized_tiled32(
             for (u32 rows_tile = 0; rows_tile < 2; ++rows_tile) {
                 float fixed[4];
                 qtile_dot(a[rows_tile], activation, fixed);
-                qtile_apply<Check>(weight_block[rows_tile], input, activation,
+                qtile_apply<Check, true>(weight_block[rows_tile], input, activation,
                             weight_scale[rows_tile], fixed, columns, block,
                             token_base + tokens_tile * 8, lane,
                             sum[rows_tile][tokens_tile]);
