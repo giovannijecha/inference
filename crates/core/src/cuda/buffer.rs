@@ -5,9 +5,15 @@ use std::{mem::size_of_val, sync::Arc};
 use super::context::Context;
 use crate::{Error, Result};
 
-pub(crate) struct Buffer {
+struct Allocation {
     context: Arc<Context>,
     pointer: u64,
+    bytes: usize,
+}
+
+pub(crate) struct Buffer {
+    owner: Arc<Allocation>,
+    offset: usize,
     bytes: usize,
 }
 
@@ -24,8 +30,12 @@ impl Buffer {
             "allocate CUDA memory",
         )?;
         let buffer = Self {
-            context: Arc::clone(context),
-            pointer,
+            owner: Arc::new(Allocation {
+                context: Arc::clone(context),
+                pointer,
+                bytes,
+            }),
+            offset: 0,
             bytes,
         };
         context.account_allocation(bytes);
@@ -36,17 +46,31 @@ impl Buffer {
     }
 
     pub(super) fn pointer(&self) -> u64 {
-        self.pointer
+        self.owner.pointer + self.offset as u64
     }
 
     pub(super) fn len(&self) -> usize {
         self.bytes / 4
     }
 
+    /// A bounded F32 view of an arena. The device schedule must keep
+    /// overlapping views in disjoint phases; no host references are exposed.
+    pub(super) fn view(&self, offset: usize, len: usize) -> Result<Self> {
+        if !offset.is_multiple_of(4) || len == 0 || offset > self.len() || len > self.len() - offset
+        {
+            return Err(Error::invalid("CUDA scratch view outside aligned arena"));
+        }
+        Ok(Self {
+            owner: Arc::clone(&self.owner),
+            offset: self.offset + offset * 4,
+            bytes: len * 4,
+        })
+    }
+
     pub(super) fn clear(&self) -> Result<()> {
         // SAFETY: this is an owned allocation of exactly self.bytes bytes.
-        self.context.api.check(
-            unsafe { (self.context.api.zero)(self.pointer, 0, self.bytes) },
+        self.owner.context.api.check(
+            unsafe { (self.owner.context.api.zero)(self.pointer(), 0, self.bytes) },
             "zero CUDA memory",
         )
     }
@@ -69,8 +93,8 @@ impl Buffer {
         }
         // SAFETY: only typed live slices call this function; the synchronous
         // copy completes before their host lifetime ends.
-        self.context.api.check(
-            unsafe { (self.context.api.upload)(self.pointer, pointer, bytes) },
+        self.owner.context.api.check(
+            unsafe { (self.owner.context.api.upload)(self.pointer(), pointer, bytes) },
             "upload CUDA buffer",
         )
     }
@@ -89,14 +113,14 @@ impl Buffer {
         }
         // SAFETY: CUDA writes within a live mutable slice and synchronizes
         // prior launches before the host observes its contents.
-        self.context.api.check(
-            unsafe { (self.context.api.download)(destination, self.pointer, bytes) },
+        self.owner.context.api.check(
+            unsafe { (self.owner.context.api.download)(destination, self.pointer(), bytes) },
             "download CUDA logits",
         )
     }
 }
 
-impl Drop for Buffer {
+impl Drop for Allocation {
     fn drop(&mut self) {
         if let Ok(_guard) = self.context.enter() {
             // SAFETY: owned pointer; free waits for pending uses of it.

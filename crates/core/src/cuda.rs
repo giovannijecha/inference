@@ -1,5 +1,6 @@
 //! Explicit native CUDA placement; all model activation math stays on-device.
 
+mod arena;
 mod buffer;
 mod context;
 mod dispatch;

@@ -7,7 +7,7 @@ use super::{
 use crate::{
     Result,
     gguf::Gguf,
-    ops::{Attention as AttentionBatch, Ops, Sequence},
+    ops::{Attention as AttentionBatch, LayerScratch, Ops, Sequence},
 };
 
 pub(super) struct Convolution<D: Ops> {
@@ -90,22 +90,27 @@ impl<D: Ops> Mixer<D> {
         let batch = sequence.batch;
         match (self, memory) {
             (Self::Conv(op), State::Conv(history)) => {
-                d.project(&op.input, input, &mut work.conv_in, batch.count)?;
+                d.project(&op.input, input, &mut work.layers.conv_in, batch.count)?;
                 d.short_conv(
                     history,
                     sequence,
                     config.width,
                     &op.filter,
-                    &mut work.conv_in,
-                    &mut work.conv_out,
+                    &mut work.layers.conv_in,
+                    &mut work.layers.conv_out,
                 )?;
-                d.project(&op.output, &work.conv_out, output, batch.count)
+                d.project(&op.output, &work.layers.conv_out, output, batch.count)
             }
             (Self::Attention(op), State::Attention(cache)) => {
                 d.project_group(
                     [&op.q, &op.k, &op.v, &op.gate],
                     input,
-                    [&mut work.q, &mut work.k, &mut work.v, &mut work.gates],
+                    [
+                        &mut work.layers.q,
+                        &mut work.layers.k,
+                        &mut work.layers.v,
+                        &mut work.layers.gates,
+                    ],
                     batch.count,
                 )?;
                 let rotations = if op.sliding {
@@ -123,15 +128,15 @@ impl<D: Ops> Mixer<D> {
                         q_norm: &op.q_norm,
                         k_norm: &op.k_norm,
                         rotations,
-                        q: &mut work.q,
-                        k: &mut work.k,
-                        v: &work.v,
-                        gates: &work.gates,
-                        output: &mut work.attended,
+                        q: &mut work.layers.q,
+                        k: &mut work.layers.k,
+                        v: &work.layers.v,
+                        gates: &work.layers.gates,
+                        output: &mut work.layers.attended,
                         scores: &mut work.scores,
                     },
                 )?;
-                d.project(&op.output, &work.attended, output, batch.count)
+                d.project(&op.output, &work.layers.attended, output, batch.count)
             }
             _ => unreachable!("LFM3 state is constructed for the loaded layer order"),
         }
@@ -140,13 +145,7 @@ impl<D: Ops> Mixer<D> {
 
 /// Scratch for one causal tile; history is retained separately per layer.
 pub(super) struct Scratch<D: Ops> {
-    conv_in: D::Buffer,
-    conv_out: D::Buffer,
-    q: D::Buffer,
-    k: D::Buffer,
-    v: D::Buffer,
-    gates: D::Buffer,
-    attended: D::Buffer,
+    pub(super) layers: LayerScratch<D>,
     scores: D::Buffer,
     pub(super) global_rotations: D::Rotations,
     pub(super) sliding_rotations: D::Rotations,
@@ -154,16 +153,9 @@ pub(super) struct Scratch<D: Ops> {
 
 impl<D: Ops> Scratch<D> {
     pub(super) fn new(d: &D, config: &Config, context: usize, size: usize) -> Result<Self> {
-        let rows = |cols| d.scratch(size * cols);
         let rotary = || d.rotation_buffer(size * (config.heads.width / 2));
         Ok(Self {
-            conv_in: rows(3 * config.width)?,
-            conv_out: rows(config.width)?,
-            q: rows(config.heads.query_width())?,
-            k: rows(config.heads.kv_width())?,
-            v: rows(config.heads.kv_width())?,
-            gates: rows(config.heads.query)?,
-            attended: rows(config.heads.query_width())?,
+            layers: d.layer_scratch(config.width, config.hidden, config.heads, size)?,
             scores: d.attention_scratch(context, config.heads)?,
             global_rotations: rotary()?,
             sliding_rotations: rotary()?,

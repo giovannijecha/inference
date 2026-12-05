@@ -62,6 +62,21 @@ pub(crate) struct TileSize {
     pub(crate) partial: bool,
 }
 
+/// Scratch groups with non-overlapping lifetimes: convolution, attention,
+/// and feed-forward. A device may alias storage between groups, but never
+/// between buffers in one group or across concurrently live sessions.
+pub(crate) struct LayerScratch<D: Ops> {
+    pub(crate) conv_in: D::Buffer,
+    pub(crate) conv_out: D::Buffer,
+    pub(crate) q: D::Buffer,
+    pub(crate) k: D::Buffer,
+    pub(crate) v: D::Buffer,
+    pub(crate) gates: D::Buffer,
+    pub(crate) attended: D::Buffer,
+    pub(crate) gate: D::Buffer,
+    pub(crate) up: D::Buffer,
+}
+
 pub(crate) struct Attention<'a, D: Ops> {
     pub(crate) sequence: Sequence<'a, D>,
     pub(crate) heads: Heads,
@@ -101,6 +116,9 @@ pub(crate) trait Ops: Sized {
     fn reuse_workspace(&self) -> bool {
         false
     }
+    fn lazy_scratch(&self) -> bool {
+        false
+    }
     fn reset_conv(&self, history: &mut Self::Conv) -> Result<()>;
 
     fn matrix(
@@ -112,6 +130,26 @@ pub(crate) trait Ops: Sized {
     ) -> Result<Self::Matrix>;
     fn vector(&self, values: Vec<f32>) -> Result<Self::Vector>;
     fn scratch(&self, len: usize) -> Result<Self::Buffer>;
+    fn layer_scratch(
+        &self,
+        width: usize,
+        hidden: usize,
+        heads: Heads,
+        count: usize,
+    ) -> Result<LayerScratch<Self>> {
+        let rows = |cols| self.scratch(count * cols);
+        Ok(LayerScratch {
+            conv_in: rows(3 * width)?,
+            conv_out: rows(width)?,
+            q: rows(heads.query_width())?,
+            k: rows(heads.kv_width())?,
+            v: rows(heads.kv_width())?,
+            gates: rows(heads.query)?,
+            attended: rows(heads.query_width())?,
+            gate: rows(hidden)?,
+            up: rows(hidden)?,
+        })
+    }
     fn ids(&self, capacity: usize) -> Result<Self::Ids>;
     fn rotation_buffer(&self, pairs: usize) -> Result<Self::Rotations>;
     fn conv_state(&self, width: usize, taps: usize) -> Result<Self::Conv>;

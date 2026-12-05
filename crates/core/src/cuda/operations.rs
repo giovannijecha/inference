@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    ops::{Attention, Batch, Heads, Ops, Sequence, TileSize, WeightType},
+    ops::{Attention, Batch, Heads, LayerScratch, Ops, Sequence, TileSize, WeightType},
 };
 
 impl Cuda {
@@ -47,6 +47,10 @@ impl Ops for Cuda {
     }
 
     fn reuse_workspace(&self) -> bool {
+        true
+    }
+
+    fn lazy_scratch(&self) -> bool {
         true
     }
 
@@ -136,6 +140,16 @@ impl Ops for Cuda {
 
     fn scratch(&self, len: usize) -> Result<Buffer> {
         self.allocate(len, false)
+    }
+
+    fn layer_scratch(
+        &self,
+        width: usize,
+        hidden: usize,
+        heads: Heads,
+        count: usize,
+    ) -> Result<LayerScratch<Self>> {
+        self.layer_buffers(width, hidden, heads, count)
     }
 
     fn ids(&self, capacity: usize) -> Result<Buffer> {

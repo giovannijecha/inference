@@ -1,6 +1,6 @@
 //! Layer-major causal execution shared by prefill and single-token decode.
 
-use super::{Network, mixer};
+use super::{Network, config::Config, mixer};
 use crate::{
     Error, Result,
     ops::{Batch, Ops, Sequence, TileSize},
@@ -12,14 +12,31 @@ pub(crate) struct Workspace<D: Ops> {
     context: usize,
     tile: TileSize,
     memories: Vec<mixer::State<D>>,
+    buffers: Option<Box<WorkBuffers<D>>>,
+    logits: D::Logits,
+}
+
+struct WorkBuffers<D: Ops> {
+    capacity: usize,
     mixer: mixer::Scratch<D>,
     ids: D::Ids,
     tokens: D::Buffer,
     normalized: D::Buffer,
     branch: D::Buffer,
-    gate: D::Buffer,
-    up: D::Buffer,
-    logits: D::Logits,
+}
+
+impl<D: Ops> WorkBuffers<D> {
+    fn new(device: &D, config: &Config, context: usize, size: usize) -> Result<Self> {
+        let rows = |width| device.scratch(size * width);
+        Ok(Self {
+            capacity: size,
+            mixer: mixer::Scratch::new(device, config, context, size)?,
+            ids: device.ids(size)?,
+            tokens: rows(config.width)?,
+            normalized: rows(config.width)?,
+            branch: rows(config.width)?,
+        })
+    }
 }
 
 impl<D: Ops> Network<D> {
@@ -51,8 +68,7 @@ impl<D: Ops> Network<D> {
         }
         let config = &self.config;
         let tile = d.tile_size(context);
-        let size = tile.capacity;
-        let rows = |width| d.scratch(size * width);
+        let size = if d.lazy_scratch() { 1 } else { tile.capacity };
         let memories = self
             .layers
             .iter()
@@ -63,13 +79,7 @@ impl<D: Ops> Network<D> {
             context,
             tile,
             memories,
-            mixer: mixer::Scratch::new(d, config, context, size)?,
-            ids: d.ids(size)?,
-            tokens: rows(config.width)?,
-            normalized: rows(config.width)?,
-            branch: rows(config.width)?,
-            gate: rows(config.hidden)?,
-            up: rows(config.hidden)?,
+            buffers: Some(Box::new(WorkBuffers::new(d, config, context, size)?)),
             logits: d.logits_buffer(self.vocab)?,
         }))
     }
@@ -96,11 +106,35 @@ impl<D: Ops> Network<D> {
     ) -> Result<Option<u32>> {
         let d = &self.device;
         let _guard = d.enter()?;
+        if d.lazy_scratch() {
+            let needed = tokens.len().min(work.tile.capacity);
+            if work
+                .buffers
+                .as_ref()
+                .is_none_or(|buffers| buffers.capacity < needed)
+            {
+                // A captured graph refers to the old addresses. Release it
+                // and the old scratch before allocating a larger populated
+                // tile; persistent sequence state is not moved.
+                work.schedule = Default::default();
+                drop(work.buffers.take());
+                work.buffers = Some(Box::new(WorkBuffers::new(
+                    d,
+                    &self.config,
+                    work.context,
+                    needed,
+                )?));
+            }
+        }
         if tokens.len() == 1
             && let Some(host) = logits
         {
             let batch = Batch { start, count: 1 };
-            d.prepare_batch(batch, tokens, &mut work.ids)?;
+            d.prepare_batch(
+                batch,
+                tokens,
+                &mut work.buffers.as_mut().expect("live scratch").ids,
+            )?;
             // The schedule is kept separate from the buffers borrowed by
             // the same layer recipe during capture.
             let mut schedule = std::mem::take(&mut work.schedule);
@@ -127,7 +161,11 @@ impl<D: Ops> Network<D> {
                 count,
             };
             let input = &tokens[offset..offset + count];
-            d.prepare_batch(batch, input, &mut work.ids)?;
+            d.prepare_batch(
+                batch,
+                input,
+                &mut work.buffers.as_mut().expect("live scratch").ids,
+            )?;
             self.eval_batch(batch, input, work)?;
             last_count = count;
             offset += count;
@@ -157,47 +195,49 @@ impl<D: Ops> Network<D> {
 
     fn finish_logits(&self, work: &mut Workspace<D>, count: usize, host: &mut [f32]) -> Result<()> {
         let d = &self.device;
+        let buffers = work.buffers.as_mut().expect("live scratch");
         d.norm(
-            &work.tokens,
+            &buffers.tokens,
             count - 1..count,
             &self.output_norm,
             self.config.epsilon,
-            &mut work.normalized,
+            &mut buffers.normalized,
         )?;
-        d.logits(&self.embedding, &work.normalized, &mut work.logits, host)
+        d.logits(&self.embedding, &buffers.normalized, &mut work.logits, host)
     }
 
     fn eval_batch(&self, batch: Batch, tokens: &[u32], work: &mut Workspace<D>) -> Result<()> {
         let d = &self.device;
+        let buffers = work.buffers.as_mut().expect("live scratch");
         let epsilon = self.config.epsilon;
         let count = batch.count;
         let sequence = Sequence {
             batch,
-            ids: &work.ids,
+            ids: &buffers.ids,
         };
         d.embedding(
             &self.embedding,
             self.config.width,
             tokens,
-            &work.ids,
-            &mut work.tokens,
+            &buffers.ids,
+            &mut buffers.tokens,
         )?;
         d.rotations(
             &self.global_freqs,
             sequence,
-            &mut work.mixer.global_rotations,
+            &mut buffers.mixer.global_rotations,
         )?;
         d.rotations(
             &self.sliding_freqs,
             sequence,
-            &mut work.mixer.sliding_rotations,
+            &mut buffers.mixer.sliding_rotations,
         )?;
         d.norm(
-            &work.tokens,
+            &buffers.tokens,
             0..count,
             &self.layers[0].pre_mixer,
             epsilon,
-            &mut work.normalized,
+            &mut buffers.normalized,
         )?;
         for (index, (layer, memory)) in self.layers.iter().zip(&mut work.memories).enumerate() {
             layer.mixer.forward(
@@ -205,40 +245,45 @@ impl<D: Ops> Network<D> {
                 memory,
                 &self.config,
                 sequence,
-                &work.normalized,
-                &mut work.branch,
-                &mut work.mixer,
+                &buffers.normalized,
+                &mut buffers.branch,
+                &mut buffers.mixer,
             )?;
             d.residual_norm(
-                &mut work.tokens,
-                &mut work.branch,
+                &mut buffers.tokens,
+                &mut buffers.branch,
                 [&layer.post_mixer, &layer.pre_ffn],
                 epsilon,
                 count,
-                &mut work.normalized,
+                &mut buffers.normalized,
             )?;
             d.gated_projection(
                 [&layer.gate, &layer.up],
-                &work.normalized,
-                &mut work.gate,
-                &mut work.up,
+                &buffers.normalized,
+                &mut buffers.mixer.layers.gate,
+                &mut buffers.mixer.layers.up,
                 count,
                 count * self.config.hidden,
             )?;
-            d.project(&layer.down, &work.gate, &mut work.branch, count)?;
+            d.project(
+                &layer.down,
+                &buffers.mixer.layers.gate,
+                &mut buffers.branch,
+                count,
+            )?;
             if let Some(next) = self.layers.get(index + 1) {
                 d.residual_norm(
-                    &mut work.tokens,
-                    &mut work.branch,
+                    &mut buffers.tokens,
+                    &mut buffers.branch,
                     [&layer.post_ffn, &next.pre_mixer],
                     epsilon,
                     count,
-                    &mut work.normalized,
+                    &mut buffers.normalized,
                 )?;
             } else {
                 d.residual(
-                    &mut work.tokens,
-                    &mut work.branch,
+                    &mut buffers.tokens,
+                    &mut buffers.branch,
                     &layer.post_ffn,
                     epsilon,
                     count,
