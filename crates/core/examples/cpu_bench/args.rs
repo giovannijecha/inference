@@ -3,7 +3,7 @@
 use inference_core::{CpuKernel, CudaCompute, Device};
 use std::{ffi::OsString, io, path::PathBuf};
 
-pub(super) const USAGE: &str = "Usage: cpu_bench <model.gguf> [--device cpu|cuda|cuda:N] [--cuda-compute f32|q16] [--cpu N|all] [--context N]\n  [--workload short|sliding | --prompts N,N --new-tokens N] [--repeat N]\n  [--kernel scalar|avx2|avx2-batch|avx2-wide|vnni-precise|avx2-packed]\n  [--reference /path/to/llama-server]\nDefaults: CPU 0, context 512, short (32,128 + 8), 3 repetitions, scalar kernel.\nSliding: 256,384 + 64 at context 512. CUDA requires the cuda feature.\nEach engine runs one 5+2-token warmup; CUDA also warms each full shape.\n--cpu all leaves host process affinity unchanged for both engines.";
+pub(super) const USAGE: &str = "Usage: cpu_bench <model.gguf> [--device cpu|cuda|cuda:N] [--cuda-compute f32|q16] [--cpu N|all] [--context N]\n  [--workload short|sliding | --prompts N,N --new-tokens N] [--repeat N]\n  [--cuda-warmups N] [--kernel scalar|avx2|avx2-batch|avx2-wide|vnni-precise|avx2-packed]\n  [--reference /path/to/llama-server]\nDefaults: CPU 0, context 512, short (32,128 + 8), 3 repetitions, scalar kernel.\nSliding: 256,384 + 64 at context 512. CUDA requires the cuda feature.\nEach engine runs one 5+2-token warmup; CUDA also warms each full shape N times (default 1, range 1..=32).\n--cpu all leaves host process affinity unchanged for both engines.";
 
 pub(super) struct Args {
     pub model: PathBuf,
@@ -12,6 +12,7 @@ pub(super) struct Args {
     pub prompts: Vec<usize>,
     pub new_tokens: usize,
     pub repeat: usize,
+    pub cuda_warmups: usize,
     pub kernel: CpuKernel,
     pub cuda: Option<u32>,
     pub compute: CudaCompute,
@@ -33,6 +34,7 @@ impl Args {
             prompts: vec![32, 128],
             new_tokens: 8,
             repeat: 3,
+            cuda_warmups: 1,
             kernel: CpuKernel::Scalar,
             cuda: None,
             compute: CudaCompute::F32,
@@ -40,6 +42,7 @@ impl Args {
         };
         let mut explicit_kernel = false;
         let mut explicit_compute = false;
+        let mut explicit_warmups = false;
         let mut explicit_prompts = false;
         let mut explicit_new = false;
         let mut workload = None;
@@ -95,6 +98,13 @@ impl Args {
                     parsed.new_tokens = parse(value)?
                 }
                 Some("--repeat") => parsed.repeat = parse(value)?,
+                Some("--cuda-warmups") => {
+                    if explicit_warmups {
+                        return Err(invalid("duplicate CUDA warmup option"));
+                    }
+                    explicit_warmups = true;
+                    parsed.cuda_warmups = parse(value)?;
+                }
                 Some("--kernel") => {
                     explicit_kernel = true;
                     parsed.kernel = value.parse().map_err(invalid)?
@@ -108,6 +118,11 @@ impl Args {
         }
         if parsed.cuda.is_none() && explicit_compute {
             return Err(invalid("--cuda-compute applies only to CUDA placement"));
+        }
+        if (parsed.cuda.is_none() && explicit_warmups) || !(1..=32).contains(&parsed.cuda_warmups) {
+            return Err(invalid(
+                "--cuda-warmups requires CUDA placement and 1..=32 warmups",
+            ));
         }
         if let Some(workload) = workload {
             if explicit_prompts || explicit_new {
@@ -182,6 +197,16 @@ mod tests {
         assert_eq!(selected.device(), Device::cuda(0));
         assert_eq!(selected.prompts, [256, 384]);
         assert_eq!(selected.new_tokens, 64);
+        assert_eq!(selected.cuda_warmups, 1);
+        let warmed = parse(&["x.gguf", "--device", "cuda", "--cuda-warmups", "8"]);
+        assert_eq!(warmed.cuda_warmups, 8);
+        for invalid_args in [
+            &["x.gguf", "--cuda-warmups", "8"][..],
+            &["x.gguf", "--device", "cuda", "--cuda-warmups", "0"][..],
+            &["x.gguf", "--device", "cuda", "--cuda-warmups", "33"][..],
+        ] {
+            assert!(Args::parse(invalid_args.iter().map(OsString::from)).is_err());
+        }
         assert!(
             Args::parse(
                 ["x.gguf", "--device", "cuda", "--kernel", "scalar"]

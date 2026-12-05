@@ -32,6 +32,17 @@ fn phase_utc(name: &str) {
     );
 }
 
+fn sample_utc(engine: &str, prompt: usize, repeat: usize, edge: &str) {
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system time predates the Unix epoch");
+    eprintln!(
+        "bench_sample_utc,{engine},{prompt},{repeat},{edge},{}.{:09}",
+        time.as_secs(),
+        time.subsec_nanos()
+    );
+}
+
 struct Workload {
     text: String,
     ids: Vec<u32>,
@@ -292,17 +303,31 @@ fn main() -> Result<()> {
     println!("{HEADER}");
     let mut expected = Vec::with_capacity(workloads.len());
     for work in &workloads {
+        let mut ids = None;
         if args.cuda.is_some() {
             // Warm the fixed shape as well as the initial short sequence.
             // Both engines do this outside all recorded timing intervals.
-            let warm = model.generate_ids(&work.ids, args.new_tokens, args.context, |_| {})?;
-            if warm.tokens.len() != args.new_tokens {
-                return Err(io::Error::other("incomplete native shape warmup").into());
+            for _ in 0..args.cuda_warmups {
+                let warm = model.generate_ids(&work.ids, args.new_tokens, args.context, |_| {})?;
+                if warm.tokens.len() != args.new_tokens
+                    || ids.as_ref().is_some_and(|first| first != &warm.tokens)
+                {
+                    return Err(io::Error::other(
+                        "incomplete or non-deterministic native shape warmup",
+                    )
+                    .into());
+                }
+                ids.get_or_insert(warm.tokens);
             }
         }
-        let mut ids = None;
         for repeat in 1..=args.repeat {
+            if args.cuda.is_some() {
+                sample_utc("native", work.ids.len(), repeat, "start");
+            }
             let sample = native_sample(&args, &model, work, repeat, load_ms)?;
+            if args.cuda.is_some() {
+                sample_utc("native", work.ids.len(), repeat, "end");
+            }
             if let Some(first) = &ids {
                 if first != &sample.ids {
                     return Err(io::Error::other("non-deterministic native generation").into());
@@ -336,12 +361,17 @@ fn main() -> Result<()> {
         }
         for (work, ids) in workloads.iter().zip(expected) {
             if args.cuda.is_some() {
-                let warm = external.run(&work.ids, args.new_tokens)?;
-                if warm.prompt_tokens != work.ids.len() || warm.ids != ids {
-                    return Err(io::Error::other("reference shape warmup mismatch").into());
+                for _ in 0..args.cuda_warmups {
+                    let warm = external.run(&work.ids, args.new_tokens)?;
+                    if warm.prompt_tokens != work.ids.len() || warm.ids != ids {
+                        return Err(io::Error::other("reference shape warmup mismatch").into());
+                    }
                 }
             }
             for repeat in 1..=args.repeat {
+                if args.cuda.is_some() {
+                    sample_utc("reference", work.ids.len(), repeat, "start");
+                }
                 let tokenize = Instant::now();
                 let token_ids = external.tokenize(&work.text)?;
                 let tokenize_ms = ms(tokenize, Instant::now());
@@ -353,6 +383,9 @@ fn main() -> Result<()> {
                     .into());
                 }
                 let sample = external.run(&token_ids, args.new_tokens)?;
+                if args.cuda.is_some() {
+                    sample_utc("reference", work.ids.len(), repeat, "end");
+                }
                 if !sample.decode_ms.is_finite() || sample.decode_ms <= 0.0 {
                     return Err(io::Error::other(
                         "reference did not time distinct generated events",
