@@ -3,22 +3,9 @@
 use super::{dot, softmax};
 use crate::{Error, Result};
 
-#[derive(Clone, Copy)]
-pub(crate) struct Heads {
-    pub(crate) query: usize,
-    pub(crate) kv: usize,
-    pub(crate) width: usize,
-}
+use crate::ops::Heads;
 
 impl Heads {
-    pub(crate) fn query_width(self) -> usize {
-        self.query * self.width
-    }
-
-    pub(crate) fn kv_width(self) -> usize {
-        self.kv * self.width
-    }
-
     /// Compute attention over `first..first + scores.len()` in sequence order.
     pub(crate) fn attend(
         self,

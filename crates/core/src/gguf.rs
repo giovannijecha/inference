@@ -12,7 +12,8 @@ use std::{
 
 use crate::{
     Error, Result,
-    cpu::{self, CpuKernel, Matrix, WeightType},
+    cpu::{self, CpuKernel, Matrix},
+    ops::WeightType,
 };
 
 const MAX_FILE_BYTES: u64 = 2 << 30;
@@ -153,8 +154,17 @@ impl Gguf {
     }
 
     pub(crate) fn matrix(&mut self, name: &str, columns: usize, rows: usize) -> Result<Matrix> {
-        let (kind, bytes) = self.tensor(name, &[columns, rows], false)?;
+        let (kind, bytes) = self.matrix_data(name, columns, rows)?;
         Matrix::new(kind, columns, bytes, self.kernel)
+    }
+
+    pub(crate) fn matrix_data(
+        &mut self,
+        name: &str,
+        columns: usize,
+        rows: usize,
+    ) -> Result<(WeightType, Vec<u8>)> {
+        self.tensor(name, &[columns, rows], false)
     }
 
     pub(crate) fn floats(&mut self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {

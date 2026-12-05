@@ -7,6 +7,7 @@ mod cpu;
 pub mod cpu_timing;
 mod gguf;
 mod lfm3;
+mod ops;
 mod qwen3;
 mod runtime;
 mod tokenizer;

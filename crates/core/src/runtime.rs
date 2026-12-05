@@ -2,7 +2,9 @@
 
 use std::path::Path;
 
-use crate::{CpuKernel, Error, Result, Tokenizer, gguf::Gguf, lfm3, qwen3, tokenizer::Profile};
+use crate::{
+    CpuKernel, Error, Result, Tokenizer, cpu::Cpu, gguf::Gguf, lfm3, qwen3, tokenizer::Profile,
+};
 
 #[derive(Clone, Copy)]
 enum Architecture {
@@ -27,15 +29,13 @@ impl Architecture {
 
 enum Network {
     Qwen3(qwen3::Network),
-    Lfm3(lfm3::Network),
+    Lfm3(lfm3::Network<Cpu>),
 }
 
 /// A loaded single-file checkpoint. Sessions share its immutable weights.
 pub struct Model {
     network: Network,
     tokenizer: Tokenizer,
-    tile_size: Option<usize>,
-    partial_tiles: bool,
 }
 
 impl Model {
@@ -64,14 +64,9 @@ impl Model {
         let vocab = tokenizer.vocab_size();
         let network = match architecture {
             Architecture::Qwen3 => Network::Qwen3(qwen3::Network::load(gguf, vocab)?),
-            Architecture::Lfm3 => Network::Lfm3(lfm3::Network::load(gguf, vocab)?),
+            Architecture::Lfm3 => Network::Lfm3(lfm3::Network::load(gguf, vocab, Cpu(kernel))?),
         };
-        Ok(Self {
-            network,
-            tokenizer,
-            tile_size,
-            partial_tiles: kernel.partial_tiles(),
-        })
+        Ok(Self { network, tokenizer })
     }
 
     /// The byte-BPE tokenizer associated with the loaded weights.
@@ -91,28 +86,13 @@ impl Model {
     pub fn session(&self, context: usize) -> Result<Session<'_>> {
         let forward = match &self.network {
             Network::Qwen3(net) => Forward::Qwen3(net, Box::new(net.workspace(context)?)),
-            Network::Lfm3(net) => {
-                let size = self
-                    .tile_size
-                    .map(|size| {
-                        if self.partial_tiles {
-                            size.min(context)
-                        } else {
-                            size
-                        }
-                    })
-                    .filter(|&size| (2..=context).contains(&size));
-                Forward::Lfm3(
-                    net,
-                    Box::new(net.workspace(context, size, self.partial_tiles)?),
-                )
-            }
+            Network::Lfm3(net) => Forward::Lfm3(net, Box::new(net.workspace(context)?)),
         };
         Ok(Session {
             forward,
             position: 0,
             context,
-            failed_tile: false,
+            failed: false,
             logits: vec![0.0; self.tokenizer.vocab_size()],
         })
     }
@@ -226,24 +206,24 @@ pub struct Generation {
 
 enum Forward<'a> {
     Qwen3(&'a qwen3::Network, Box<qwen3::Workspace>),
-    Lfm3(&'a lfm3::Network, Box<lfm3::Workspace>),
+    Lfm3(&'a lfm3::Network<Cpu>, Box<lfm3::Workspace<Cpu>>),
 }
 
-/// An incremental, single-sequence CPU context.
+/// An incremental, single-sequence context.
 pub struct Session<'a> {
     forward: Forward<'a>,
     context: usize,
     position: usize,
-    failed_tile: bool,
+    failed: bool,
     logits: Vec<f32>,
 }
 
 impl Session<'_> {
     /// Appends a prefix, computing logits only after its last token.
     /// A bad input ID or capacity request does not consume any tokens. A
-    /// non-finite result in tiled mode invalidates the session's layer state.
+    /// failed evaluation invalidates the session's layer state.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
-        self.check_tile_state()?;
+        self.check_state()?;
         let (&last, rest) = tokens
             .split_last()
             .ok_or_else(|| Error::invalid("empty tokenized prompt"))?;
@@ -255,14 +235,9 @@ impl Session<'_> {
                 "token id {bad} is outside the vocabulary"
             )));
         }
-        if let Forward::Lfm3(net, work) = &mut self.forward
-            && work.tile_min().is_some_and(|size| tokens.len() >= size)
-        {
-            net.prefill_tiles(tokens, self.position, work, &mut self.logits);
-            if self.logits.iter().any(|score| !score.is_finite()) {
-                self.failed_tile = true;
-                return Err(Error::invalid("model produced non-finite logits"));
-            }
+        if let Forward::Lfm3(net, work) = &mut self.forward {
+            let result = net.evaluate(tokens, self.position, work, Some(&mut self.logits));
+            self.complete(result, true)?;
             self.position += tokens.len();
             return Ok(&self.logits);
         }
@@ -278,17 +253,17 @@ impl Session<'_> {
         Ok(&self.logits)
     }
 
-    fn check_tile_state(&self) -> Result<()> {
-        if self.failed_tile {
+    fn check_state(&self) -> Result<()> {
+        if self.failed {
             return Err(Error::invalid(
-                "session cannot be reused after a failed tiled prefill",
+                "session cannot be reused after a failed evaluation",
             ));
         }
         Ok(())
     }
 
     fn advance(&mut self, token: u32, compute_logits: bool) -> Result<()> {
-        self.check_tile_state()?;
+        self.check_state()?;
         if token as usize >= self.logits.len() {
             return Err(Error::invalid(format!(
                 "token id {token} is outside the vocabulary"
@@ -298,14 +273,29 @@ impl Session<'_> {
             return Err(Error::invalid("session context is full"));
         }
         let logits = compute_logits.then_some(self.logits.as_mut_slice());
-        match &mut self.forward {
-            Forward::Qwen3(net, work) => net.forward(token, self.position, work, logits),
-            Forward::Lfm3(net, work) => net.forward(token, self.position, work, logits),
+        let result = match &mut self.forward {
+            Forward::Qwen3(net, work) => {
+                net.forward(token, self.position, work, logits);
+                Ok(())
+            }
+            Forward::Lfm3(net, work) => {
+                net.evaluate(std::slice::from_ref(&token), self.position, work, logits)
+            }
+        };
+        self.complete(result, compute_logits)?;
+        self.position += 1;
+        Ok(())
+    }
+
+    fn complete(&mut self, result: Result<()>, check_logits: bool) -> Result<()> {
+        if let Err(error) = result {
+            self.failed = true;
+            return Err(error);
         }
-        if compute_logits && self.logits.iter().any(|score| !score.is_finite()) {
+        if check_logits && self.logits.iter().any(|score| !score.is_finite()) {
+            self.failed = true;
             return Err(Error::invalid("model produced non-finite logits"));
         }
-        self.position += 1;
         Ok(())
     }
 }

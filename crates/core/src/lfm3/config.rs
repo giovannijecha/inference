@@ -1,6 +1,6 @@
 //! Loader-side validation for the tri-hybrid LFM3 profile.
 
-use crate::{Error, Result, cpu::Heads, gguf::Gguf};
+use crate::{Error, Result, gguf::Gguf, ops::Heads};
 
 #[derive(Clone, Copy)]
 pub(super) enum LayerKind {

@@ -5,20 +5,17 @@ mod attention;
 mod avx2;
 #[cfg(target_arch = "x86_64")]
 mod avx2_packed;
+mod device;
 #[cfg(target_arch = "x86_64")]
 mod packed;
 mod short_conv;
 #[cfg(target_arch = "x86_64")]
 mod vnni;
 
-pub(crate) use attention::{Heads, KvCache};
+pub(crate) use crate::ops::{Heads, WeightType};
+pub(crate) use attention::KvCache;
+pub(crate) use device::Cpu;
 pub(crate) use short_conv::ShortConv;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum WeightType {
-    F32,
-    Q8_0,
-}
 
 /// Explicit selection of the Q8_0 CPU projection. F32 weights always use the
 /// same scalar projection; no selection adds worker threads.
@@ -117,18 +114,6 @@ const AVX2_PACKED_TILE: usize = 128;
 const Q8_VALUES: usize = 32;
 const Q8_BYTES: usize = 2 + Q8_VALUES;
 
-impl WeightType {
-    pub(crate) fn row_bytes(self, columns: usize) -> Option<usize> {
-        match self {
-            Self::F32 => columns.checked_mul(4),
-            Self::Q8_0 if columns.is_multiple_of(Q8_VALUES) => {
-                (columns / Q8_VALUES).checked_mul(Q8_BYTES)
-            }
-            _ => None,
-        }
-    }
-}
-
 pub(crate) struct Matrix {
     kind: WeightType,
     kernel: CpuKernel,
@@ -144,6 +129,17 @@ enum Storage {
 }
 
 impl Matrix {
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub(crate) fn columns(&self) -> usize {
+        match self.kind {
+            WeightType::F32 => self.row_bytes / 4,
+            WeightType::Q8_0 => self.row_bytes / Q8_BYTES * Q8_VALUES,
+        }
+    }
+
     /// Constructs a matrix whose byte length and row shape were checked on load.
     pub(crate) fn new(
         kind: WeightType,
