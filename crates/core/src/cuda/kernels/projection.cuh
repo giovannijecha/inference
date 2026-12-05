@@ -6,13 +6,14 @@ using U32x4 = u32 __attribute__((ext_vector_type(4)));
 using F32x4 = float __attribute__((ext_vector_type(4)));
 
 // Convert GGUF blocks to 16-row, 32-column fragments with aligned lane
-// words. The original half-scale plane is independently encoded losslessly
-// by the loader. Only the final row tile can contain zero padding.
+// words and the original half-scale plane. Only the final row tile can
+// contain zero padding; no coefficient or scale is changed.
 KERNEL void pack_q8(const u8 *encoded, u8 *packed, u32 columns, u32 rows) {
     const u32 blocks = columns / 32;
     const u32 groups = (rows + 15) / 16;
     const u32 lane = thread_x() % 32;
     const u32 warps = block_size() / 32;
+    u16 *scales = reinterpret_cast<u16 *>(packed + groups * 16 * columns);
     for (u32 tile = block_x() * warps + thread_x() / 32;
          tile < groups * blocks; tile += grid_size() * warps) {
         const u32 row_base = (tile / blocks) * 16;
@@ -31,14 +32,13 @@ KERNEL void pack_q8(const u8 *encoded, u8 *packed, u32 columns, u32 rows) {
             words[part] = value;
         }
         *reinterpret_cast<U32x4 *>(packed + tile * 512 + lane * 16) = words;
+        if (lane < 16) {
+            const u32 row = row_base + lane;
+            scales[tile * 16 + lane] = row < rows
+                ? *reinterpret_cast<const u16 *>(encoded + (row * blocks + block) * 34)
+                : 0;
+        }
     }
-}
-
-KERNEL void unpack_q8_scales(const u8 *weights, u16 *out, u32 columns, u32 rows) {
-    const u32 padded = (rows + 15) / 16 * 16;
-    const u32 count = padded * (columns / 32);
-    const u32 i = block_x() * block_size() + thread_x();
-    if (i < count) out[i] = q8_scale_bits_at(q8_scales(weights, columns, rows), i / 16, i % 16);
 }
 
 KERNEL void embed(const u8 *weights, const u32 *ids, float *out,

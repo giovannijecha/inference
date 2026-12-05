@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use super::{Cuda, Matrix, buffer::Buffer, dispatch::launch, scale_plane};
+use super::{Cuda, Matrix, buffer::Buffer, dispatch::launch};
 use crate::{Error, Result, ops::WeightType};
 
 const WEIGHT_BATCH_BYTES: usize = 128 << 20;
@@ -22,9 +22,7 @@ impl MatrixStorage {
 
 struct PendingMatrix {
     encoded: Vec<u8>,
-    scale_plane: Option<Vec<u8>>,
     packed_bytes: usize,
-    coefficient_bytes: usize,
     offset: usize,
     kind: WeightType,
     columns: u32,
@@ -111,30 +109,20 @@ impl Cuda {
             .ok_or_else(|| Error::invalid("CUDA matrix element count overflow"))?;
         u32::try_from(elements)
             .map_err(|_| Error::invalid("CUDA matrix indices exceed device range"))?;
-        let (scale_plane, coefficient_bytes, packed_bytes, compressed_scales) =
-            if kind == WeightType::Q8_0 {
-                let padded = rows
-                    .div_ceil(16)
-                    .checked_mul(16)
-                    .ok_or_else(|| Error::invalid("CUDA packed row count overflow"))?;
-                let coefficients = padded
-                    .checked_mul(columns)
-                    .ok_or_else(|| Error::invalid("CUDA packed coefficient size overflow"))?;
-                u32::try_from(coefficients)
-                    .map_err(|_| Error::invalid("CUDA packed coefficients exceed device range"))?;
-                let plane = scale_plane::encode_scales(&encoded, columns, rows)?;
-                let packed = coefficients
-                    .checked_add(plane.len())
-                    .ok_or_else(|| Error::invalid("CUDA packed matrix size overflow"))?;
-                let compressed = u32::from_le_bytes(
-                    plane[..4]
-                        .try_into()
-                        .expect("scale encoder writes a kind header"),
-                ) == 1;
-                (Some(plane), coefficients, packed, compressed)
-            } else {
-                (None, 0, encoded.len(), false)
-            };
+        let packed_bytes = if kind == WeightType::Q8_0 {
+            let padded = rows
+                .div_ceil(16)
+                .checked_mul(16)
+                .ok_or_else(|| Error::invalid("CUDA packed row count overflow"))?;
+            let packed = padded
+                .checked_mul(row_bytes)
+                .ok_or_else(|| Error::invalid("CUDA packed matrix size overflow"))?;
+            u32::try_from(packed)
+                .map_err(|_| Error::invalid("CUDA packed matrix exceeds device range"))?;
+            packed
+        } else {
+            encoded.len()
+        };
         if packed_bytes == 0 || !packed_bytes.is_multiple_of(4) {
             return Err(Error::invalid("CUDA packed matrix alignment"));
         }
@@ -144,13 +132,10 @@ impl Cuda {
             kind,
             columns,
             rows,
-            compressed_scales,
         };
         let pending_matrix = PendingMatrix {
             encoded,
-            scale_plane,
             packed_bytes,
-            coefficient_bytes,
             offset: 0,
             kind,
             columns: columns_u32,
@@ -194,12 +179,7 @@ impl Cuda {
         let arena = Buffer::new(&self.context, batch.bytes, false)?;
         for matrix in batch.matrices {
             let view = arena.view(matrix.offset / 4, matrix.packed_bytes / 4)?;
-            if let Some(plane) = matrix.scale_plane {
-                if matrix.kind != WeightType::Q8_0 {
-                    return Err(Error::invalid("CUDA weight batch encoding mismatch"));
-                }
-                let scales = view.view(matrix.coefficient_bytes / 4, plane.len() / 4)?;
-                scales.upload_bytes(&plane)?;
+            if matrix.kind == WeightType::Q8_0 {
                 let raw = Buffer::new(&self.context, matrix.encoded.len(), false)?;
                 raw.upload_bytes(&matrix.encoded)?;
                 let blocks = matrix.columns / 32;
@@ -212,9 +192,6 @@ impl Cuda {
                     raw.pointer(), view.pointer(), matrix.columns, matrix.rows)?;
                 self.context.synchronize()?;
             } else {
-                if matrix.kind != WeightType::F32 {
-                    return Err(Error::invalid("CUDA weight batch encoding mismatch"));
-                }
                 view.upload_bytes(&matrix.encoded)?;
             }
             matrix

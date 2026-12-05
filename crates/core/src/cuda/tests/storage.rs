@@ -1,4 +1,4 @@
-//! Device verification of lossless scale dictionaries and raw fallback.
+//! Device verification of the lossless packed Q8_0 scale plane.
 
 use super::{close, download, gpu};
 use crate::{
@@ -9,7 +9,7 @@ use crate::{
 
 #[test]
 #[ignore = "requires a compute capability 12.0 CUDA device"]
-fn high_scale_codes_and_raw_fallback_preserve_original_rows() {
+fn packed_scale_rows_preserve_original_half_values() {
     let d = gpu();
     let _guard = d.enter().unwrap();
     let columns = 32;
@@ -22,11 +22,6 @@ fn high_scale_codes_and_raw_fallback_preserve_original_rows() {
                 )
             })
             .collect();
-        let plane = super::super::scale_plane::encode_scales(&bytes, columns, rows).unwrap();
-        assert_eq!(
-            u32::from_le_bytes(plane[..4].try_into().unwrap()),
-            u32::from(rows < 1024)
-        );
         let oracle =
             CpuMatrix::new(WeightType::Q8_0, columns, bytes.clone(), CpuKernel::Scalar).unwrap();
         let matrix = d.matrix(WeightType::Q8_0, columns, rows, bytes).unwrap();

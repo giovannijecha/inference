@@ -13,8 +13,6 @@ mod operations;
 mod profiling;
 mod projections;
 mod quantized;
-mod scale_plane;
-mod scale_stage;
 mod weights;
 
 use std::sync::{Arc, Mutex};
@@ -29,7 +27,6 @@ pub(crate) struct Cuda {
     context: Arc<Context>,
     packing: Mutex<Option<Packing>>,
     compute: CudaCompute,
-    scale_scratch: Mutex<Option<Box<Buffer>>>,
     pending_weights: Mutex<Option<Box<WeightBatch>>>,
 }
 
@@ -39,7 +36,6 @@ impl Cuda {
             context: Context::open(ordinal)?,
             packing: Mutex::new(None),
             compute,
-            scale_scratch: Mutex::new(None),
             pending_weights: Mutex::new(None),
         })
     }
@@ -81,7 +77,12 @@ pub(crate) struct Matrix {
     kind: WeightType,
     columns: usize,
     rows: usize,
-    compressed_scales: bool,
+}
+
+impl Matrix {
+    fn scale_pointer(&self) -> u64 {
+        self.data.pointer() + (self.rows.next_multiple_of(16) * self.columns) as u64
+    }
 }
 
 pub(crate) struct Conv {

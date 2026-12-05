@@ -150,33 +150,15 @@ DEVICE float sigmoid(float x) {
     return 1.0f / (1.0f + exponential(-x));
 }
 
-struct Q8ScalePlane {
-    const u8 *data;
-    const u16 *dictionary;
-};
+using Q8ScalePlane = const u16 *;
 
 DEVICE Q8ScalePlane q8_scales(const u8 *weights, u32 columns, u32 rows) {
     const u32 padded_rows = (rows + 15) / 16 * 16;
-    const u8 *header = weights + padded_rows * columns;
-    const u8 *data = header + 16;
-    const u32 tiles = (padded_rows / 16) * (columns / 32);
-    const u16 *dictionary = *reinterpret_cast<const u32 *>(header) == 1
-        ? reinterpret_cast<const u16 *>(data + tiles * 20) : nullptr;
-    return Q8ScalePlane{data, dictionary};
-}
-
-DEVICE u16 q8_scale_bits_at(Q8ScalePlane plane, u32 tile, u32 row) {
-    if (plane.dictionary != nullptr) {
-        const u8 *encoded = plane.data + tile * 20;
-        const u32 high = *reinterpret_cast<const u32 *>(encoded + 16);
-        const u32 code = encoded[row] | (((high >> (row * 2)) & 3) << 8);
-        return plane.dictionary[code];
-    }
-    return reinterpret_cast<const u16 *>(plane.data)[tile * 16 + row];
+    return reinterpret_cast<const u16 *>(weights + padded_rows * columns);
 }
 
 DEVICE float q8_scale_at(Q8ScalePlane plane, u32 tile, u32 row) {
-    return half_value(q8_scale_bits_at(plane, tile, row));
+    return half_value(plane[tile * 16 + row]);
 }
 
 // One 512-byte fragment contains all 16 rows of a 32-column Q8 block.

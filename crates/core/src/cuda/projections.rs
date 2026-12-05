@@ -64,19 +64,15 @@ impl Cuda {
         let split = tokens.is_multiple_of(32)
             && (tokens == 32 || matrix.columns >= 4096 || !tokens.is_multiple_of(threads / 4));
         if rows.is_multiple_of(16) && split {
-            self.with_raw_scales([matrix], |[scales]| {
-                launch!(self, BatchQ8Int8SplitK, [rows / 16, tokens / 32, 1], 256;
-                    matrix.data.pointer(), scales, scratch.digits.pointer(), scratch.scales.pointer(),
-                    scratch.residuals.pointer(), scratch.flags.pointer(), output.pointer(),
-                    dim(matrix.columns), rows, tokens)
-            })
+            launch!(self, BatchQ8Int8SplitK, [rows / 16, tokens / 32, 1], 256;
+                matrix.data.pointer(), matrix.scale_pointer(), scratch.digits.pointer(), scratch.scales.pointer(),
+                scratch.residuals.pointer(), scratch.flags.pointer(), output.pointer(),
+                dim(matrix.columns), rows, tokens)
         } else if rows.is_multiple_of(16) && tokens.is_multiple_of(threads / 4) {
-            self.with_raw_scales([matrix], |[scales]| {
-                launch!(self, BatchQ8Int8Full, grid, threads;
-                    matrix.data.pointer(), scales, scratch.digits.pointer(), scratch.scales.pointer(),
-                    scratch.residuals.pointer(), scratch.flags.pointer(), output.pointer(),
-                    dim(matrix.columns), rows, tokens)
-            })
+            launch!(self, BatchQ8Int8Full, grid, threads;
+                matrix.data.pointer(), matrix.scale_pointer(), scratch.digits.pointer(), scratch.scales.pointer(),
+                scratch.residuals.pointer(), scratch.flags.pointer(), output.pointer(),
+                dim(matrix.columns), rows, tokens)
         } else {
             launch!(self, BatchQ8Int8, grid, threads;
                 matrix.data.pointer(), scratch.digits.pointer(), scratch.scales.pointer(),
@@ -192,22 +188,18 @@ impl Cuda {
             && (count == 32 || g.columns >= 4096 || !count.is_multiple_of(threads / 4));
         if compatible && g.rows.is_multiple_of(16) && split {
             return self.with_packing(input, g.columns, count, |scratch| {
-                self.with_raw_scales([g, u], |[gs, us]| {
-                    launch!(self, BatchQ8Int8SwiGluSplitK, [dim(g.rows / 16), dim(count / 32), 1], 256;
-                        g.data.pointer(), u.data.pointer(), gs, us, scratch.digits.pointer(), scratch.scales.pointer(),
-                        scratch.residuals.pointer(), scratch.flags.pointer(), gate.pointer(),
-                        dim(g.columns), dim(g.rows), dim(count))
-                })
+                launch!(self, BatchQ8Int8SwiGluSplitK, [dim(g.rows / 16), dim(count / 32), 1], 256;
+                    g.data.pointer(), u.data.pointer(), g.scale_pointer(), u.scale_pointer(), scratch.digits.pointer(), scratch.scales.pointer(),
+                    scratch.residuals.pointer(), scratch.flags.pointer(), gate.pointer(),
+                    dim(g.columns), dim(g.rows), dim(count))
             });
         }
         if compatible && g.rows.is_multiple_of(16) && count.is_multiple_of(threads / 4) {
             return self.with_packing(input, g.columns, count, |scratch| {
-                self.with_raw_scales([g, u], |[gs, us]| {
-                    launch!(self, BatchQ8Int8SwiGlu, [dim(g.rows / 16), dim(count / (threads / 4)), 1], dim(threads);
-                        g.data.pointer(), u.data.pointer(), gs, us, scratch.digits.pointer(), scratch.scales.pointer(),
-                        scratch.residuals.pointer(), scratch.flags.pointer(), gate.pointer(),
-                        dim(g.columns), dim(g.rows), dim(count))
-                })
+                launch!(self, BatchQ8Int8SwiGlu, [dim(g.rows / 16), dim(count / (threads / 4)), 1], dim(threads);
+                    g.data.pointer(), u.data.pointer(), g.scale_pointer(), u.scale_pointer(), scratch.digits.pointer(), scratch.scales.pointer(),
+                    scratch.residuals.pointer(), scratch.flags.pointer(), gate.pointer(),
+                    dim(g.columns), dim(g.rows), dim(count))
             });
         }
         if count == 1
