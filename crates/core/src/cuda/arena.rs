@@ -37,7 +37,12 @@ impl Cuda {
         let (c, conv_end) = layout(conv);
         let (a, attention_end) = layout(attention);
         let (f, ffn_end) = layout(ffn);
-        let arena = self.allocate(conv_end.max(attention_end).max(ffn_end), false)?;
+        let arena = self
+            .allocate(conv_end.max(attention_end).max(ffn_end), false)?
+            .with_quant_encoding(
+                width.max(hidden).max(heads.query_width()),
+                self.quant_planes(),
+            )?;
         Ok(LayerScratch {
             conv_in: arena.view(c[0], conv[0])?,
             conv_out: arena.view(c[1], conv[1])?,

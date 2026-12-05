@@ -3,7 +3,7 @@
 #[path = "cpu_bench/os.rs"]
 mod os;
 
-use inference_core::{CpuKernel, Device, Model};
+use inference_core::{CpuKernel, CudaCompute, Device, Model};
 use std::{env, fs, io, path::Path};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -17,6 +17,11 @@ const SHORT_BASELINE_MAX: f32 = 4.088_878_6e-5;
 // Predeclared CUDA full-logit limit with unchanged F32 state/activations.
 // Parallel F32 reductions need not preserve scalar addition order.
 const CUDA_TOLERANCE: f32 = 1e-4;
+// The explicit two-component activation profile is approximate. Full logits
+// and tile invariance have independent bounds; the reference-gap checker also
+// requires both max and mean error no worse than the pinned external engine.
+const Q8X2_LOGIT_TOLERANCE: f32 = 1e-2;
+const Q8X2_TILE_TOLERANCE: f32 = 5e-3;
 
 struct Oracle<'a> {
     root: &'a Path,
@@ -25,7 +30,7 @@ struct Oracle<'a> {
 
 impl Oracle<'_> {
     fn cuda(&self) -> bool {
-        self.kernel == "cuda"
+        self.kernel == "cuda" || self.kernel.starts_with("cuda-")
     }
 
     fn path(&self, kernel: &str, label: &str) -> std::path::PathBuf {
@@ -55,7 +60,15 @@ impl Oracle<'_> {
             if control.iter().any(|score| !score.is_finite())
                 || id != winner(&control)
                 || if self.cuda() {
-                    error > CUDA_TOLERANCE
+                    // The explicit approximate profiles produce full logits
+                    // for a separate, independently measured quality gate.
+                    // The strict F32 CUDA limit remains unchanged.
+                    error
+                        > if self.kernel == "cuda" {
+                            CUDA_TOLERANCE
+                        } else {
+                            Q8X2_LOGIT_TOLERANCE
+                        }
                 } else {
                     (label.starts_with("window-") && error >= TOLERANCE)
                         || (label.starts_with("short-") && error > SHORT_BASELINE_MAX)
@@ -90,17 +103,25 @@ impl Oracle<'_> {
     fn check_crossing(&self, label: &str, before: &[u8]) -> Result<()> {
         let after = fs::read(self.path(self.kernel, label))?;
         let same = if self.cuda() {
+            let error = before
+                .chunks_exact(4)
+                .zip(after.chunks_exact(4))
+                .map(|(a, b)| {
+                    let (a, b) = (
+                        f32::from_le_bytes(a.try_into().unwrap()),
+                        f32::from_le_bytes(b.try_into().unwrap()),
+                    );
+                    (a - b).abs()
+                })
+                .fold(0.0_f32, f32::max);
+            println!("{label}: crossing max_abs={error:.8e}");
             before.len() == after.len()
-                && before
-                    .chunks_exact(4)
-                    .zip(after.chunks_exact(4))
-                    .all(|(a, b)| {
-                        let (a, b) = (
-                            f32::from_le_bytes(a.try_into().unwrap()),
-                            f32::from_le_bytes(b.try_into().unwrap()),
-                        );
-                        (a - b).abs() <= CUDA_TOLERANCE
-                    })
+                && error
+                    <= if self.kernel == "cuda" {
+                        CUDA_TOLERANCE
+                    } else {
+                        Q8X2_TILE_TOLERANCE
+                    }
         } else {
             before == after
         };
@@ -205,7 +226,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let [model, kernel, root] = args.as_slice() else {
         return Err(io::Error::other(
-            "usage: cpu_verify <LFM3.gguf> <cpu-kernel|cuda> <oracle-dir>",
+            "usage: cpu_verify <LFM3.gguf> <cpu-kernel|cuda|cuda-q8x2> <oracle-dir>",
         )
         .into());
     };
@@ -213,7 +234,16 @@ fn main() -> Result<()> {
         .to_str()
         .ok_or_else(|| io::Error::other("kernel must be UTF-8"))?;
     let selection = if kernel == "cuda" {
-        Device::Cuda(0)
+        Device::cuda(0)
+    } else if let Some(name) = kernel.strip_prefix("cuda-") {
+        let compute: CudaCompute = name.parse().map_err(io::Error::other)?;
+        if compute == CudaCompute::F32 {
+            return Err(io::Error::other("use cuda for the strict F32 gate").into());
+        }
+        Device::Cuda {
+            ordinal: 0,
+            compute,
+        }
     } else {
         Device::Cpu(kernel.parse::<CpuKernel>().map_err(io::Error::other)?)
     };

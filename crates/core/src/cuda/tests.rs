@@ -8,7 +8,7 @@ use crate::{
 };
 
 fn gpu() -> Cuda {
-    Cuda::open(0).expect("verified CUDA device")
+    Cuda::open(0, crate::CudaCompute::F32).expect("verified CUDA device")
 }
 
 fn cursor(device: &Cuda, batch: Batch) -> Buffer {
@@ -377,4 +377,5 @@ fn normalization_residual_activation_and_rotary_match_scalar() {
     close(&download(&rotations, expected.len()), &expected, 1e-6);
 }
 
+mod quantized;
 mod sequence;

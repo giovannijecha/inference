@@ -11,30 +11,52 @@ mod operations;
 #[cfg(feature = "cuda-timing")]
 mod profiling;
 mod projections;
+mod quantized;
 
 use std::sync::{Arc, Mutex};
 
 use buffer::Buffer;
 use context::Context;
 
-use crate::{DeviceMemory, Result, ops::WeightType};
+use crate::{CudaCompute, DeviceMemory, Result, ops::WeightType};
 
 pub(crate) struct Cuda {
     context: Arc<Context>,
-    packing: Mutex<Option<ActivationPacking>>,
+    packing: Mutex<Option<Packing>>,
+    compute: CudaCompute,
 }
 
 impl Cuda {
-    pub(crate) fn open(ordinal: u32) -> Result<Self> {
+    pub(crate) fn open(ordinal: u32, compute: CudaCompute) -> Result<Self> {
         Ok(Self {
             context: Context::open(ordinal)?,
             packing: Mutex::new(None),
+            compute,
         })
     }
 
     pub(crate) fn memory(&self) -> Result<DeviceMemory> {
         self.context.memory()
     }
+
+    fn quant_planes(&self) -> usize {
+        match self.compute {
+            CudaCompute::F32 => 0,
+            CudaCompute::Q8x2 => 2,
+        }
+    }
+}
+
+enum Packing {
+    Strict(ActivationPacking),
+    Quantized(QuantPacking),
+}
+
+struct QuantPacking {
+    capacity: usize,
+    digits: Buffer,
+    scales: Buffer,
+    flags: Buffer,
 }
 
 struct ActivationPacking {

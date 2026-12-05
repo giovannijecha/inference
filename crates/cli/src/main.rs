@@ -5,7 +5,7 @@ use std::{
     process::ExitCode,
 };
 
-use inference_core::{CpuKernel, Device, Model, Tokenizer};
+use inference_core::{CpuKernel, CudaCompute, Device, Model, Tokenizer};
 
 const DEFAULT_NEW_TOKENS: usize = 8;
 const DEFAULT_CONTEXT: usize = 256;
@@ -17,10 +17,12 @@ Usage:
   inference tokenize <model.gguf> <prompt>
   inference run <model.gguf> <prompt> [--max-new-tokens N] [--context N]
     [--device cpu|cuda[:index]]
+    [--cuda-compute f32|q8x2]
     [--kernel scalar|avx2|avx2-batch|avx2-wide|vnni-precise|avx2-packed]
 
 Run a supported GGUF v3 model on the selected device (scalar CPU by default).
 CUDA requires a CUDA-enabled build and a supported LFM3 checkpoint/device.
+CUDA defaults to full F32 activations; q8x2 explicitly uses two scaled INT8 components for Q8_0 projection inputs.
 Prompts are raw text, without a chat template. Run writes only the continuation.
 Defaults: 8 new tokens, context of 256 (or the model's limit, if lower).";
 
@@ -81,6 +83,7 @@ fn run_options(options: &[OsString]) -> Result<(usize, Option<usize>, Device), C
     let mut context = None;
     let mut kernel = None;
     let mut placement = None;
+    let mut compute = None;
     let mut pairs = options.chunks_exact(2);
     for pair in &mut pairs {
         if pair[0] == "--kernel" {
@@ -98,14 +101,25 @@ fn run_options(options: &[OsString]) -> Result<(usize, Option<usize>, Device), C
             let name = pair[1].to_str().unwrap_or("");
             let selected = match name {
                 "cpu" => Device::Cpu(CpuKernel::Scalar),
-                "cuda" => Device::Cuda(0),
+                "cuda" => Device::cuda(0),
                 _ => name
                     .strip_prefix("cuda:")
                     .and_then(|value| value.parse().ok())
-                    .map(Device::Cuda)
+                    .map(Device::cuda)
                     .ok_or(CliError::Usage("Device must be cpu or cuda[:index]."))?,
             };
             if placement.replace(selected).is_some() {
+                return Err(CliError::Usage("Duplicate run option."));
+            }
+            continue;
+        }
+        if pair[0] == "--cuda-compute" {
+            let value: CudaCompute = pair[1]
+                .to_str()
+                .unwrap_or("")
+                .parse()
+                .map_err(CliError::Usage)?;
+            if compute.replace(value).is_some() {
                 return Err(CliError::Usage("Duplicate run option."));
             }
             continue;
@@ -128,13 +142,21 @@ fn run_options(options: &[OsString]) -> Result<(usize, Option<usize>, Device), C
         return Err(CliError::Usage("Missing value for run option."));
     }
     let device = match placement {
-        Some(Device::Cuda(ordinal)) => {
+        Some(Device::Cuda { ordinal, .. }) => {
             if kernel.is_some() {
                 return Err(CliError::Usage("--kernel is only valid on the CPU."));
             }
-            Device::Cuda(ordinal)
+            Device::Cuda {
+                ordinal,
+                compute: compute.unwrap_or_default(),
+            }
         }
-        _ => Device::Cpu(kernel.unwrap_or_default()),
+        _ => {
+            if compute.is_some() {
+                return Err(CliError::Usage("--cuda-compute is only valid on CUDA."));
+            }
+            Device::Cpu(kernel.unwrap_or_default())
+        }
     };
     Ok((new_tokens.unwrap_or(DEFAULT_NEW_TOKENS), context, device))
 }

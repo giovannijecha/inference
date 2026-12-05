@@ -15,6 +15,8 @@ pub(crate) struct Buffer {
     owner: Arc<Allocation>,
     offset: usize,
     bytes: usize,
+    // Opt-in vector encoding is bound to this workspace's captured schedule.
+    quant_encoding: Option<Arc<Allocation>>,
 }
 
 impl Buffer {
@@ -37,6 +39,7 @@ impl Buffer {
             }),
             offset: 0,
             bytes,
+            quant_encoding: None,
         };
         context.account_allocation(bytes);
         if zero {
@@ -64,7 +67,31 @@ impl Buffer {
             owner: Arc::clone(&self.owner),
             offset: self.offset + offset * 4,
             bytes: len * 4,
+            quant_encoding: self.quant_encoding.clone(),
         })
+    }
+
+    pub(super) fn with_quant_encoding(mut self, width: usize, planes: usize) -> Result<Self> {
+        if planes == 0 {
+            return Ok(self);
+        }
+        let bytes = width
+            .div_ceil(32)
+            .checked_mul(36 * planes + 4)
+            .ok_or_else(|| Error::invalid("CUDA quantized vector capacity overflow"))?;
+        self.quant_encoding = Some(Self::new(&self.owner.context, bytes, false)?.owner);
+        Ok(self)
+    }
+
+    pub(super) fn quant_encoding(&self, width: usize, planes: usize) -> Option<[u64; 3]> {
+        let allocation = self.quant_encoding.as_ref()?;
+        let blocks = width / 32;
+        if !width.is_multiple_of(32) || blocks.checked_mul(36 * planes + 4)? > allocation.bytes {
+            return None;
+        }
+        let digits = allocation.pointer;
+        let scales = digits + (width * planes) as u64;
+        Some([digits, scales, scales + (blocks * planes * 4) as u64])
     }
 
     pub(super) fn clear(&self) -> Result<()> {

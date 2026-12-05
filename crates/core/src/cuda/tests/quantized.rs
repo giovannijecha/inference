@@ -1,0 +1,211 @@
+//! Independent scalar calculation for the declared two-component profile.
+
+use super::{close, download, encoded, values};
+use crate::{
+    CudaCompute,
+    cuda::Cuda,
+    ops::{Ops, WeightType},
+};
+
+struct Plane {
+    scale: f32,
+    digits: [i32; 32],
+}
+
+fn plane(values: &[f32]) -> Option<Plane> {
+    let maximum = values.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+    if maximum == 0.0 {
+        return Some(Plane {
+            scale: 0.0,
+            digits: [0; 32],
+        });
+    }
+    let scale = maximum / 127.0;
+    let inverse = 1.0 / scale;
+    if !scale.is_normal() || !inverse.is_normal() {
+        return None;
+    }
+    Some(Plane {
+        scale,
+        digits: std::array::from_fn(|i| {
+            (values[i] * inverse).round_ties_even().clamp(-127.0, 127.0) as i32
+        }),
+    })
+}
+
+fn components(values: &[f32]) -> Option<[Plane; 2]> {
+    if values.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let maximum = values.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+    if maximum != 0.0 {
+        let exponent = ((maximum.to_bits() >> 23) & 255) as i32 - 127;
+        if !(-90..=90).contains(&exponent) {
+            return None;
+        }
+    }
+    let first = plane(values)?;
+    let residual: [f32; 32] =
+        std::array::from_fn(|i| values[i] - first.digits[i] as f32 * first.scale);
+    let second = plane(&residual)?;
+    Some([first, second])
+}
+
+fn scalar(bytes: &[u8], input: &[f32], columns: usize, rows: usize) -> Vec<f32> {
+    let blocks = columns / 32;
+    input
+        .chunks_exact(columns)
+        .flat_map(|token| {
+            (0..rows).map(move |row| {
+                let mut sum = 0.0;
+                for (block, values) in token.chunks_exact(32).enumerate() {
+                    let raw = &bytes[(row * blocks + block) * 34..][..34];
+                    let scale = match u16::from_le_bytes([raw[0], raw[1]]) {
+                        0x3000 => 0.125,
+                        0x3400 => 0.25,
+                        0x2c00 => 0.0625,
+                        0x3c00 => 1.0,
+                        _ => unreachable!("test scale"),
+                    };
+                    let dot = if let Some([first, second]) = components(values) {
+                        let dot = |p: Plane| {
+                            let integer: i32 = raw[2..]
+                                .iter()
+                                .zip(p.digits)
+                                .map(|(&w, x)| w as i8 as i32 * x)
+                                .sum();
+                            integer as f32 * p.scale
+                        };
+                        dot(first) + dot(second)
+                    } else {
+                        raw[2..]
+                            .iter()
+                            .zip(values)
+                            .map(|(&w, &x)| w as i8 as f32 * x)
+                            .sum()
+                    };
+                    sum += scale * dot;
+                }
+                sum
+            })
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "requires a compute capability 12.0 CUDA device"]
+fn two_component_projection_matches_declared_scalar_arithmetic() {
+    let d = Cuda::open(0, CudaCompute::Q8x2).unwrap();
+    let _guard = d.enter().unwrap();
+    let columns = 96;
+    for rows in [39, 64] {
+        let bytes = encoded(WeightType::Q8_0, columns, rows);
+        let matrix = d
+            .matrix(WeightType::Q8_0, columns, rows, bytes.clone())
+            .unwrap();
+        for count in [1, 2, 7, 32, 33, 65, 128] {
+            let mut source = values(count * columns, count);
+            source[..32].fill(0.0);
+            source[32..64].fill(1e-35); // explicitly flagged F32 block
+            let input = d.projection_input(columns, count).unwrap();
+            input.upload_f32(&source).unwrap();
+            let mut output = d.scratch(count * rows).unwrap();
+            d.project(&matrix, &input, &mut output, count).unwrap();
+            close(
+                &download(&output, count * rows),
+                &scalar(&bytes, &source, columns, rows),
+                5e-5,
+            );
+            let mut gate = d.scratch(count * rows).unwrap();
+            let mut up = d.scratch(count * rows).unwrap();
+            d.project(&matrix, &input, &mut up, count).unwrap();
+            d.swiglu(&mut output, &up, count * rows).unwrap();
+            d.gated_projection(
+                [&matrix, &matrix],
+                &input,
+                &mut gate,
+                &mut up,
+                count,
+                count * rows,
+            )
+            .unwrap();
+            close(
+                &download(&gate, count * rows),
+                &download(&output, count * rows),
+                0.0,
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a compute capability 12.0 CUDA device"]
+fn two_component_exceptional_blocks_keep_f32_and_nonfinite_inputs() {
+    let d = Cuda::open(0, CudaCompute::Q8x2).unwrap();
+    let _guard = d.enter().unwrap();
+    let columns = 32;
+    let rows = 16;
+    let bytes: Vec<_> = (0..rows)
+        .flat_map(|row| {
+            0x3c00_u16
+                .to_le_bytes()
+                .into_iter()
+                .chain((0..columns).map(move |column| u8::from(column == row)))
+        })
+        .collect();
+    let matrix = d
+        .matrix(WeightType::Q8_0, columns, rows, bytes.clone())
+        .unwrap();
+    for count in [1, 32] {
+        let mut source = vec![0.0; count * columns];
+        for row in source.chunks_exact_mut(columns) {
+            row[..4].copy_from_slice(&[f32::MAX, 1e-30, -f32::from_bits(1), 1.0]);
+        }
+        let input = d.projection_input(columns, count).unwrap();
+        input.upload_f32(&source).unwrap();
+        let mut output = d.scratch(count * rows).unwrap();
+        d.project(&matrix, &input, &mut output, count).unwrap();
+        close(
+            &download(&output, count * rows),
+            &scalar(&bytes, &source, columns, rows),
+            0.0,
+        );
+        source[0] = f32::NAN;
+        input.upload_f32(&source).unwrap();
+        d.project(&matrix, &input, &mut output, count).unwrap();
+        assert!(download(&output, rows).iter().all(|x| !x.is_finite()));
+    }
+}
+
+#[test]
+#[ignore = "requires a compute capability 12.0 CUDA device"]
+fn two_component_group_reuses_only_the_current_vector() {
+    let d = Cuda::open(0, CudaCompute::Q8x2).unwrap();
+    let _guard = d.enter().unwrap();
+    let columns = 96;
+    let matrices = [39, 7, 19, 27].map(|rows| {
+        d.matrix(
+            WeightType::Q8_0,
+            columns,
+            rows,
+            encoded(WeightType::Q8_0, columns, rows),
+        )
+        .unwrap()
+    });
+    for count in [1, 9, 32] {
+        let input = d.projection_input(columns, count).unwrap();
+        input.upload_f32(&values(count * columns, 13)).unwrap();
+        let mut outputs = matrices
+            .each_ref()
+            .map(|m| d.scratch(count * m.rows).unwrap());
+        let [a, b, c, e] = &mut outputs;
+        d.project_group(matrices.each_ref(), &input, [a, b, c, e], count)
+            .unwrap();
+        for (matrix, actual) in matrices.iter().zip(&outputs) {
+            let len = count * matrix.rows;
+            let mut expected = d.scratch(len).unwrap();
+            d.project(matrix, &input, &mut expected, count).unwrap();
+            close(&download(actual, len), &download(&expected, len), 0.0);
+        }
+    }
+}

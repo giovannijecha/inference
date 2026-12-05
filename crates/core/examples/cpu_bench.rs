@@ -8,7 +8,7 @@ mod os;
 #[path = "cpu_bench/reference.rs"]
 mod reference;
 
-use inference_core::{CpuKernel, Device, DeviceMemory, GenerationEvent, Model};
+use inference_core::{CpuKernel, CudaCompute, Device, DeviceMemory, GenerationEvent, Model};
 use std::{
     env, io,
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -235,7 +235,11 @@ fn native_sample<'a>(
             Device::Cpu(CpuKernel::Avx2Wide) => "native-avx2-wide".to_owned(),
             Device::Cpu(CpuKernel::VnniPrecise) => "native-vnni-precise".to_owned(),
             Device::Cpu(CpuKernel::Avx2Packed) => "native-avx2-packed".to_owned(),
-            Device::Cuda(ordinal) => format!("native-cuda{ordinal}"),
+            Device::Cuda {
+                ordinal,
+                compute: CudaCompute::F32,
+            } => format!("native-cuda{ordinal}"),
+            Device::Cuda { ordinal, compute } => format!("native-cuda{ordinal}-{}", compute.name()),
         },
         repeat,
         cpu: args.cpu,
@@ -361,7 +365,7 @@ fn main() -> Result<()> {
                 Sample {
                     engine: match args.device() {
                         Device::Cpu(_) => "llama.cpp-b12973".to_owned(),
-                        Device::Cuda(ordinal) => format!("llama.cpp-b12973-cuda{ordinal}"),
+                        Device::Cuda { ordinal, .. } => format!("llama.cpp-b12973-cuda{ordinal}"),
                     },
                     repeat,
                     cpu: args.cpu,

@@ -1,0 +1,143 @@
+//! Opt-in dynamically quantized Q8_0 projections; sequence state stays F32.
+
+use super::{
+    Cuda, Matrix, Packing, QuantPacking,
+    buffer::Buffer,
+    dispatch::{dim, launch},
+};
+use crate::{Error, Result};
+
+impl Cuda {
+    fn with_quantized(
+        &self,
+        input: &Buffer,
+        columns: usize,
+        count: usize,
+        consume: impl FnOnce([u64; 3]) -> Result<()>,
+    ) -> Result<()> {
+        let planes = self.quant_planes();
+        let prepare = |[digits, scales, flags]: [u64; 3]| {
+            let items = count * (columns / 32);
+            launch!(self, PackQuantized, [dim(items).div_ceil(4), 1, 1], 128;
+                input.pointer(), digits, scales, flags, dim(columns), dim(count))?;
+            consume([digits, scales, flags])
+        };
+        if count == 1 {
+            let encoding = input.quant_encoding(columns, planes).ok_or_else(|| {
+                Error::device("quantized decode requires workspace-owned vector encoding")
+            })?;
+            return prepare(encoding);
+        }
+        // Default-stream ordering and the lock protect batch encoding until
+        // all its consumers are enqueued; graphs use per-session space.
+        let capacity = count.next_multiple_of(8) * columns;
+        let mut packing = self
+            .packing
+            .lock()
+            .map_err(|_| Error::device("CUDA quantized packing lock"))?;
+        if !matches!(packing.as_ref(), Some(Packing::Quantized(scratch)) if scratch.capacity >= capacity)
+        {
+            drop(packing.take());
+            let groups = capacity / 32;
+            *packing = Some(Packing::Quantized(QuantPacking {
+                capacity,
+                digits: Buffer::new(&self.context, capacity * planes, false)?,
+                scales: self.allocate(groups * planes, false)?,
+                flags: self.allocate(groups, false)?,
+            }));
+        }
+        let Some(Packing::Quantized(scratch)) = packing.as_ref() else {
+            unreachable!("quantized packing")
+        };
+        prepare([
+            scratch.digits.pointer(),
+            scratch.scales.pointer(),
+            scratch.flags.pointer(),
+        ])
+    }
+
+    fn quantized_packed(
+        &self,
+        matrix: &Matrix,
+        input: &Buffer,
+        output: &mut Buffer,
+        count: usize,
+        [digits, scales, flags]: [u64; 3],
+    ) -> Result<()> {
+        let rows = dim(matrix.rows);
+        let columns = dim(matrix.columns);
+        if count == 1 {
+            launch!(self, ProjectQuantized, [rows.div_ceil(16), 1, 1], 256;
+                matrix.data.pointer(), input.pointer(), digits, scales, flags,
+                output.pointer(), columns, rows)
+        } else {
+            let threads = if count <= 32 { 128 } else { 256 };
+            launch!(self, BatchQuantized, [rows.div_ceil(16), dim(count).div_ceil(threads / 4), 1], threads;
+                matrix.data.pointer(), input.pointer(), digits, scales, flags,
+                output.pointer(), columns, rows, dim(count))
+        }
+    }
+
+    pub(super) fn quantized_matrix(
+        &self,
+        matrix: &Matrix,
+        input: &Buffer,
+        output: &mut Buffer,
+        count: usize,
+    ) -> Result<()> {
+        self.with_quantized(input, matrix.columns, count, |encoding| {
+            self.quantized_packed(matrix, input, output, count, encoding)
+        })
+    }
+
+    pub(super) fn quantized_group<const N: usize>(
+        &self,
+        matrices: [&Matrix; N],
+        input: &Buffer,
+        outputs: [&mut Buffer; N],
+        count: usize,
+    ) -> Result<()> {
+        let columns = matrices[0].columns;
+        self.with_quantized(input, columns, count, |encoding| {
+            if count == 1 && N == 4 {
+                let [digits, scales, flags] = encoding;
+                let w = matrices.map(|m| m.data.pointer());
+                let r = matrices.map(|m| dim(m.rows));
+                let y = outputs.map(|output| output.pointer());
+                let blocks = r.iter().map(|&rows| rows.div_ceil(16)).sum();
+                launch!(self, ProjectQuantizedGroup4, [blocks, 1, 1], 256;
+                    w[0], w[1], w[2], w[3], input.pointer(), digits, scales, flags,
+                    y[0], y[1], y[2], y[3], dim(columns), r[0], r[1], r[2], r[3])
+            } else {
+                for (matrix, output) in matrices.into_iter().zip(outputs) {
+                    self.quantized_packed(matrix, input, output, count, encoding)?;
+                }
+                Ok(())
+            }
+        })
+    }
+
+    pub(super) fn quantized_gated(
+        &self,
+        gate: &Matrix,
+        up: &Matrix,
+        input: &Buffer,
+        output: &mut Buffer,
+        count: usize,
+    ) -> Result<()> {
+        let rows = dim(gate.rows);
+        let columns = dim(gate.columns);
+        self.with_quantized(input, gate.columns, count, |[digits, scales, flags]| {
+            if count == 1 {
+                launch!(self, ProjectQuantizedSwiGlu, [rows.div_ceil(16), 1, 1], 256;
+                    gate.data.pointer(), up.data.pointer(), input.pointer(), digits, scales, flags,
+                    output.pointer(), columns, rows)
+            } else {
+                let threads = if count <= 32 { 128 } else { 256 };
+                launch!(self, BatchQuantizedSwiGlu, [rows.div_ceil(16), dim(count).div_ceil(threads / 4), 1], threads;
+                    gate.data.pointer(), up.data.pointer(), input.pointer(), digits, scales, flags,
+                    output.pointer(), columns, rows, dim(count))
+            }
+        })
+    }
+}

@@ -1,9 +1,57 @@
 //! Opt-in CUDA gates over the generated LFM3 checkpoints.
 
 use super::{Checkpoint, Encoding, FileFixture, VOCAB, common, inference};
-use inference_core::{CpuKernel, Device, Model};
+use inference_core::{CpuKernel, CudaCompute, Device, Model};
 
 const MAX_LOGIT_ERROR: f32 = 3e-5;
+
+#[test]
+#[ignore = "requires an explicitly selected CUDA GPU"]
+fn cuda_q8x2_sessions_keep_causal_state_across_tiles_and_reuse() {
+    let file = FileFixture::write(&common::lfm3::checkpoint(Encoding::Q8, [0, 2, 2]).bytes());
+    let gpu = Model::load_on(
+        file.path(),
+        Device::Cuda {
+            ordinal: 0,
+            compute: CudaCompute::Q8x2,
+        },
+    )
+    .unwrap();
+    let prefix = b"ABCADEFBACDEAFBCADBEACDFBECD".map(u32::from);
+    let mut steps = gpu.session(32).unwrap();
+    let mut split = gpu.session(32).unwrap();
+    let mut full = gpu.session(32).unwrap();
+    let expected: Vec<_> = prefix
+        .iter()
+        .map(|&id| steps.step(id).unwrap().to_vec())
+        .collect();
+    let compare_tiles = |a: &[f32], b: &[f32]| {
+        assert_eq!(a.len(), b.len());
+        assert_eq!(winner(a), winner(b));
+        assert!(
+            a.iter()
+                .zip(b)
+                .all(|(&x, &y)| x.is_finite() && y.is_finite() && (x - y).abs() <= 5e-3)
+        );
+    };
+    let mut start = 0;
+    for end in [1, 5, 14, 22, 25, prefix.len()] {
+        compare_tiles(
+            &expected[end - 1],
+            split.prefill(&prefix[start..end]).unwrap(),
+        );
+        start = end;
+    }
+    compare_tiles(expected.last().unwrap(), full.prefill(&prefix).unwrap());
+    let next = steps.step(u32::from(b'A')).unwrap().to_vec();
+    compare_tiles(&next, split.step(u32::from(b'A')).unwrap());
+    compare_tiles(&next, full.step(u32::from(b'A')).unwrap());
+    drop((steps, split, full));
+    let a = gpu.generate_ids(&prefix[..5], 4, 9, |_| {}).unwrap().tokens;
+    let _ = gpu.generate_ids(&prefix[6..11], 4, 9, |_| {}).unwrap();
+    let b = gpu.generate_ids(&prefix[..5], 4, 9, |_| {}).unwrap().tokens;
+    assert_eq!(a, b);
+}
 
 fn winner(scores: &[f32]) -> usize {
     let mut best = 0;
@@ -41,7 +89,7 @@ fn cuda_lfm3_matches_scalar_for_f32_and_q8_stateful_paths() {
     for encoding in [Encoding::F32, Encoding::Q8] {
         let file = FileFixture::write(&common::lfm3::checkpoint(encoding, [0, 2, 2]).bytes());
         let cpu = Model::load_on(file.path(), Device::Cpu(CpuKernel::Scalar)).unwrap();
-        let gpu = Model::load_on(file.path(), Device::Cuda(0)).unwrap();
+        let gpu = Model::load_on(file.path(), Device::cuda(0)).unwrap();
         let mut cpu_steps = cpu.session(32).unwrap();
         let mut gpu_steps = gpu.session(32).unwrap();
         let mut cpu_split = cpu.session(32).unwrap();
@@ -110,7 +158,7 @@ fn cuda_lfm3_matches_scalar_for_f32_and_q8_stateful_paths() {
 #[ignore = "requires an explicitly selected CUDA GPU"]
 fn cuda_rejected_input_preserves_session_and_failed_evaluation_poisoning() {
     let file = FileFixture::write(&common::lfm3::checkpoint(Encoding::Q8, [0, 2, 2]).bytes());
-    let gpu = Model::load_on(file.path(), Device::Cuda(0)).unwrap();
+    let gpu = Model::load_on(file.path(), Device::cuda(0)).unwrap();
     let mut session = gpu.session(3).unwrap();
     assert!(session.prefill(&[65, VOCAB as u32]).is_err());
     assert!(session.prefill(&[65, 66, 67, 68]).is_err());
@@ -137,7 +185,7 @@ fn cuda_rejected_input_preserves_session_and_failed_evaluation_poisoning() {
     let offset = usize::from(b'A') * embedding.shape[0] as usize * 4;
     embedding.bytes[offset..offset + 4].copy_from_slice(&f32::NAN.to_le_bytes());
     let damaged_file = FileFixture::write(&damaged.bytes());
-    let damaged_gpu = Model::load_on(damaged_file.path(), Device::Cuda(0)).unwrap();
+    let damaged_gpu = Model::load_on(damaged_file.path(), Device::cuda(0)).unwrap();
     assert!(
         damaged_gpu
             .generate_ids(&[65, 66], 1, 4, |_| {})
@@ -165,7 +213,7 @@ fn cuda_rejected_input_preserves_session_and_failed_evaluation_poisoning() {
 #[test]
 fn cuda_rejects_unverified_qwen3_before_opening_a_device() {
     let file = FileFixture::write(&Checkpoint::new(Encoding::Q8, None).bytes());
-    let error = Model::load_on(file.path(), Device::Cuda(0)).err().unwrap();
+    let error = Model::load_on(file.path(), Device::cuda(0)).err().unwrap();
     assert!(
         error
             .to_string()

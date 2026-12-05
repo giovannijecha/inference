@@ -58,7 +58,7 @@ impl Model {
     /// error. Device selection is never an implicit fallback.
     pub fn load_on(path: impl AsRef<Path>, device: Device) -> Result<Self> {
         #[cfg(not(feature = "cuda"))]
-        if matches!(device, Device::Cuda(_)) {
+        if matches!(device, Device::Cuda { .. }) {
             return Err(Error::unsupported("this build has no CUDA feature"));
         }
         let mut gguf = Gguf::open(path.as_ref())?;
@@ -77,12 +77,12 @@ impl Model {
                 }
                 gguf.set_kernel(kernel);
             }
-            Device::Cuda(_) if !matches!(architecture, Architecture::Lfm3) => {
+            Device::Cuda { .. } if !matches!(architecture, Architecture::Lfm3) => {
                 return Err(Error::unsupported(
                     "CUDA execution is only verified for LFM3",
                 ));
             }
-            Device::Cuda(_) => (),
+            Device::Cuda { .. } => (),
         }
         let tokenizer = read_tokenizer(&mut gguf, architecture)?;
         let vocab = tokenizer.vocab_size();
@@ -94,9 +94,9 @@ impl Model {
                 Network::Lfm3(lfm3::Network::load(gguf, vocab, Cpu(kernel))?)
             }
             #[cfg(feature = "cuda")]
-            (Architecture::Lfm3, Device::Cuda(ordinal)) => {
-                Network::CudaLfm3(lfm3::Network::load(gguf, vocab, Cuda::open(ordinal)?)?)
-            }
+            (Architecture::Lfm3, Device::Cuda { ordinal, compute }) => Network::CudaLfm3(
+                lfm3::Network::load(gguf, vocab, Cuda::open(ordinal, compute)?)?,
+            ),
             _ => return Err(Error::unsupported("selected model/device combination")),
         };
         Ok(Self { network, tokenizer })

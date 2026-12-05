@@ -33,7 +33,7 @@ impl<D: Ops> WorkBuffers<D> {
             mixer: mixer::Scratch::new(device, config, context, size)?,
             ids: device.ids(size)?,
             tokens: rows(config.width)?,
-            normalized: rows(config.width)?,
+            normalized: device.projection_input(config.width, size)?,
             branch: rows(config.width)?,
         })
     }

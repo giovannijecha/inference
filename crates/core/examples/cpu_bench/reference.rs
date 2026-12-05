@@ -125,7 +125,7 @@ fn server_command(
         Device::Cpu(_) => {
             command.args(["-lm", "none", "--device", "none", "-ngl", "0"]);
         }
-        Device::Cuda(ordinal) => {
+        Device::Cuda { ordinal, .. } => {
             command.args(["-lv", "4", "-b", "512", "-ub", "512", "-lm", "none"]);
             command.args([
                 "--device",
@@ -144,7 +144,7 @@ fn server_command(
         Device::Cpu(_) => {
             command.args(["-fa", "off", "--no-repack"]);
         }
-        Device::Cuda(_) => {
+        Device::Cuda { .. } => {
             command.args(["-fa", "on"]);
         }
     }

@@ -72,7 +72,7 @@ fn launcher_uses_full_cuda_placement_and_f32_kv() {
         512,
         49152,
         &scratch.0,
-        Device::Cuda(0),
+        Device::cuda(0),
     );
     let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
     let pair = |flag, value| args.windows(2).any(|items| items == [flag, value]);

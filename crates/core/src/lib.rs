@@ -25,11 +25,51 @@ use std::{fmt, io};
 /// Version shared by all client interfaces.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Explicit placement. CUDA never falls back to a CPU kernel.
+/// Arithmetic used by Q8_0 projections on CUDA. Sequence state and logits
+/// remain F32 in every profile. Reduced-precision profiles are opt-in.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CudaCompute {
+    #[default]
+    F32,
+    Q8x2,
+}
+
+impl CudaCompute {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::Q8x2 => "q8x2",
+        }
+    }
+}
+
+impl std::str::FromStr for CudaCompute {
+    type Err = &'static str;
+
+    fn from_str(name: &str) -> std::result::Result<Self, Self::Err> {
+        match name {
+            "f32" => Ok(Self::F32),
+            "q8x2" => Ok(Self::Q8x2),
+            _ => Err("CUDA compute must be f32 or q8x2"),
+        }
+    }
+}
+
+/// Explicit placement and arithmetic. CUDA never falls back to a CPU kernel.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Device {
     Cpu(CpuKernel),
-    Cuda(u32),
+    Cuda { ordinal: u32, compute: CudaCompute },
+}
+
+impl Device {
+    /// CUDA with the full F32 activation profile.
+    pub const fn cuda(ordinal: u32) -> Self {
+        Self::Cuda {
+            ordinal,
+            compute: CudaCompute::F32,
+        }
+    }
 }
 
 impl Default for Device {

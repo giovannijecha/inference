@@ -1,7 +1,7 @@
 //! Matrices, shared input preparation and projection dispatch on CUDA.
 
 use super::{
-    ActivationPacking, Cuda, Matrix,
+    ActivationPacking, Cuda, Matrix, Packing,
     buffer::Buffer,
     dispatch::{dim, launch, require},
 };
@@ -26,23 +26,23 @@ impl Cuda {
             .packing
             .lock()
             .map_err(|_| Error::device("CUDA packing lock"))?;
-        if packing
-            .as_ref()
-            .is_none_or(|scratch| scratch.capacity < capacity)
+        if !matches!(packing.as_ref(), Some(Packing::Strict(scratch)) if scratch.capacity >= capacity)
         {
             // Ordered default-stream consumers finish before cuda frees the
             // previous scratch, so a wider tile need not retain both arenas.
             drop(packing.take());
             let groups = capacity / 32;
-            *packing = Some(ActivationPacking {
+            *packing = Some(Packing::Strict(ActivationPacking {
                 capacity,
                 digits: Buffer::new(&self.context, capacity * 5, false)?,
                 scales: self.allocate(groups, false)?,
                 residuals: self.allocate(capacity, false)?,
                 flags: self.allocate(groups, false)?,
-            });
+            }));
         }
-        let scratch = packing.as_ref().expect("activation scratch");
+        let Some(Packing::Strict(scratch)) = packing.as_ref() else {
+            unreachable!("strict activation scratch")
+        };
         let tiles = count.div_ceil(8) * (columns / 32);
         launch!(self, PackActivations, [dim(tiles).div_ceil(8), 1, 1], 256;
             input.pointer(), scratch.digits.pointer(), scratch.scales.pointer(),
@@ -89,6 +89,9 @@ impl Cuda {
         count: usize,
     ) -> Result<()> {
         check_shape(matrix, input, output, count)?;
+        if matrix.kind == WeightType::Q8_0 && self.quant_planes() != 0 {
+            return self.quantized_matrix(matrix, input, output, count);
+        }
         let w = matrix.data.pointer();
         let x = input.pointer();
         let y = output.pointer();
@@ -132,7 +135,9 @@ impl Cuda {
         let compatible = matrices
             .iter()
             .all(|m| m.kind == WeightType::Q8_0 && m.columns == columns);
-        if compatible && count >= 8 {
+        if compatible && self.quant_planes() != 0 {
+            self.quantized_group(matrices, input, outputs, count)
+        } else if compatible && count >= 8 {
             self.with_packing(input, columns, count, |scratch| {
                 for (matrix, output) in matrices.into_iter().zip(outputs) {
                     self.packed_projection(matrix, output, count, scratch)?;
@@ -171,6 +176,9 @@ impl Cuda {
         let threads = if count <= 32 { 128 } else { 256 };
         let compatible =
             g.kind == WeightType::Q8_0 && u.kind == WeightType::Q8_0 && g.columns == u.columns;
+        if compatible && self.quant_planes() != 0 {
+            return self.quantized_gated(g, u, input, gate, count);
+        }
         let split = count.is_multiple_of(32)
             && (count == 32 || g.columns >= 4096 || !count.is_multiple_of(threads / 4));
         if compatible && g.rows.is_multiple_of(16) && split {

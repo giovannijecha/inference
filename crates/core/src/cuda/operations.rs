@@ -41,7 +41,7 @@ impl Ops for Cuda {
 
     fn tile_size(&self, context: usize) -> TileSize {
         TileSize {
-            capacity: 128.min(context),
+            capacity: (if self.quant_planes() == 0 { 128 } else { 256 }).min(context),
             partial: true,
         }
     }
@@ -139,6 +139,11 @@ impl Ops for Cuda {
 
     fn scratch(&self, len: usize) -> Result<Buffer> {
         self.allocate(len, false)
+    }
+
+    fn projection_input(&self, width: usize, count: usize) -> Result<Buffer> {
+        self.scratch(width * count)?
+            .with_quant_encoding(width, self.quant_planes())
     }
 
     fn layer_scratch(

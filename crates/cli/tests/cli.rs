@@ -73,7 +73,7 @@ fn cuda_rejects_a_cpu_kernel_option() {
 fn cuda_without_the_feature_fails_before_model_open() {
     use inference_core::Device;
 
-    let error = Model::load_on("not-opened.gguf", Device::Cuda(0))
+    let error = Model::load_on("not-opened.gguf", Device::cuda(0))
         .err()
         .unwrap();
     assert!(error.to_string().contains("no CUDA feature"));

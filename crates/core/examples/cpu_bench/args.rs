@@ -1,9 +1,9 @@
 //! Fixed-workload comparison settings.
 
-use inference_core::{CpuKernel, Device};
+use inference_core::{CpuKernel, CudaCompute, Device};
 use std::{ffi::OsString, io, path::PathBuf};
 
-pub(super) const USAGE: &str = "Usage: cpu_bench <model.gguf> [--device cpu|cuda|cuda:N] [--cpu N|all] [--context N]\n  [--workload short|sliding | --prompts N,N --new-tokens N] [--repeat N]\n  [--kernel scalar|avx2|avx2-batch|avx2-wide|vnni-precise|avx2-packed]\n  [--reference /path/to/llama-server]\nDefaults: CPU 0, context 512, short (32,128 + 8), 3 repetitions, scalar kernel.\nSliding: 256,384 + 64 at context 512. CUDA requires the cuda feature.\nEach engine runs one 5+2-token warmup; CUDA also warms each full shape.\n--cpu all leaves host process affinity unchanged for both engines.";
+pub(super) const USAGE: &str = "Usage: cpu_bench <model.gguf> [--device cpu|cuda|cuda:N] [--cuda-compute f32|q8x2] [--cpu N|all] [--context N]\n  [--workload short|sliding | --prompts N,N --new-tokens N] [--repeat N]\n  [--kernel scalar|avx2|avx2-batch|avx2-wide|vnni-precise|avx2-packed]\n  [--reference /path/to/llama-server]\nDefaults: CPU 0, context 512, short (32,128 + 8), 3 repetitions, scalar kernel.\nSliding: 256,384 + 64 at context 512. CUDA requires the cuda feature.\nEach engine runs one 5+2-token warmup; CUDA also warms each full shape.\n--cpu all leaves host process affinity unchanged for both engines.";
 
 pub(super) struct Args {
     pub model: PathBuf,
@@ -14,6 +14,7 @@ pub(super) struct Args {
     pub repeat: usize,
     pub kernel: CpuKernel,
     pub cuda: Option<u32>,
+    pub compute: CudaCompute,
     pub reference: Option<PathBuf>,
 }
 
@@ -34,9 +35,11 @@ impl Args {
             repeat: 3,
             kernel: CpuKernel::Scalar,
             cuda: None,
+            compute: CudaCompute::F32,
             reference: None,
         };
         let mut explicit_kernel = false;
+        let mut explicit_compute = false;
         let mut explicit_prompts = false;
         let mut explicit_new = false;
         let mut workload = None;
@@ -75,6 +78,13 @@ impl Args {
                         Some(parse(value)?)
                     }
                 }
+                Some("--cuda-compute") => {
+                    if explicit_compute {
+                        return Err(invalid("duplicate CUDA compute option"));
+                    }
+                    explicit_compute = true;
+                    parsed.compute = value.parse().map_err(invalid)?;
+                }
                 Some("--context") => parsed.context = parse(value)?,
                 Some("--prompts") => {
                     explicit_prompts = true;
@@ -95,6 +105,9 @@ impl Args {
         }
         if parsed.cuda.is_some() && explicit_kernel {
             return Err(invalid("--kernel applies only to CPU placement"));
+        }
+        if parsed.cuda.is_none() && explicit_compute {
+            return Err(invalid("--cuda-compute applies only to CUDA placement"));
         }
         if let Some(workload) = workload {
             if explicit_prompts || explicit_new {
@@ -128,7 +141,11 @@ impl Args {
     }
 
     pub(super) fn device(&self) -> Device {
-        self.cuda.map_or(Device::Cpu(self.kernel), Device::Cuda)
+        self.cuda
+            .map_or(Device::Cpu(self.kernel), |ordinal| Device::Cuda {
+                ordinal,
+                compute: self.compute,
+            })
     }
 }
 
@@ -162,7 +179,7 @@ mod tests {
                 .unwrap()
         };
         let selected = parse(&["x.gguf", "--device", "cuda", "--workload", "sliding"]);
-        assert_eq!(selected.device(), Device::Cuda(0));
+        assert_eq!(selected.device(), Device::cuda(0));
         assert_eq!(selected.prompts, [256, 384]);
         assert_eq!(selected.new_tokens, 64);
         assert!(

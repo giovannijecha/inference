@@ -130,6 +130,9 @@ pub(crate) trait Ops: Sized {
     ) -> Result<Self::Matrix>;
     fn vector(&self, values: Vec<f32>) -> Result<Self::Vector>;
     fn scratch(&self, len: usize) -> Result<Self::Buffer>;
+    fn projection_input(&self, width: usize, count: usize) -> Result<Self::Buffer> {
+        self.scratch(width * count)
+    }
     fn layer_scratch(
         &self,
         width: usize,
