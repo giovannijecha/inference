@@ -63,14 +63,20 @@ fn grouped_attention_and_window_match_scalar_across_appends() {
     let d_freqs = d.vector(frequencies.clone()).unwrap();
     let short = &[1, 3, 7, 1, 5][..];
     let long = &[128, 128, 1, 3, 1][..];
+    let crossing = &[1, 299, 1, 3, 1][..];
     for (context, window, counts) in [
         (24, None, short),
         (24, Some(4), short),
         (300, None, long),
         (300, Some(256), long),
+        (512, Some(256), crossing),
     ] {
         let mut cache = c.kv_state(context, h).unwrap();
-        let mut d_cache = d.kv_state(context, h).unwrap();
+        let mut d_cache = d.kv_state_window(context, h, window).unwrap();
+        let capacity = window.map_or(context, |size| context.min(size));
+        let stride = h.kv_width();
+        let mut expected_keys = vec![0.0; context * stride];
+        let mut expected_values = vec![0.0; context * stride];
         let mut start = 0;
         for &count in counts {
             let batch = Batch { start, count };
@@ -136,10 +142,31 @@ fn grouped_attention_and_window_match_scalar_across_appends() {
             close(&download(&d_q, q.len()), &q, 2e-6);
             close(&download(&d_k, k.len()), &k, 2e-6);
             close(&download(&d_out, out.len()), &out, 2e-6);
-            let old = start * h.kv_width();
-            let end = (start + count) * h.kv_width();
-            close(&download(&d_cache.keys, end)[old..], &k, 2e-6);
-            close(&download(&d_cache.values, end)[old..], &v, 0.0);
+            let old = start * stride;
+            let end = (start + count) * stride;
+            expected_keys[old..end].copy_from_slice(&k);
+            expected_values[old..end].copy_from_slice(&v);
+            let keys = download(&d_cache.keys, capacity * stride);
+            let stored_values = download(&d_cache.values, capacity * stride);
+            for position in (start + count).saturating_sub(capacity)..start + count {
+                let slot = if window.is_some() {
+                    position % capacity
+                } else {
+                    position
+                };
+                let source = position * stride;
+                let target = slot * stride;
+                close(
+                    &keys[target..target + stride],
+                    &expected_keys[source..source + stride],
+                    2e-6,
+                );
+                close(
+                    &stored_values[target..target + stride],
+                    &expected_values[source..source + stride],
+                    0.0,
+                );
+            }
             start += count;
         }
     }

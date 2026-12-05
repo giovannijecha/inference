@@ -61,6 +61,7 @@ pub(crate) struct Kv {
     keys: Buffer,
     values: Buffer,
     context: usize,
+    capacity: usize,
 }
 
 pub(crate) struct Logits {

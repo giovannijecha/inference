@@ -313,6 +313,11 @@ fn main() -> Result<()> {
     drop(model);
     phase_utc("native_end");
     if let Some(executable) = &args.reference {
+        if args.cuda.is_some() {
+            // Let the whole-device sampler observe an unloaded baseline.
+            // This idle gap is outside every request and load measurement.
+            std::thread::sleep(std::time::Duration::from_millis(750));
+        }
         phase_utc("reference_start");
         let external =
             reference::Reference::start(executable, &args.model, args.context, args.device())?;

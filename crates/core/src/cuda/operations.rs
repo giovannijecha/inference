@@ -168,11 +168,18 @@ impl Ops for Cuda {
     }
 
     fn kv_state(&self, context: usize, heads: Heads) -> Result<Kv> {
-        let len = context * heads.kv_width();
+        self.kv_state_window(context, heads, None)
+    }
+
+    fn kv_state_window(&self, context: usize, heads: Heads, window: Option<usize>) -> Result<Kv> {
+        require(context > 0 && window != Some(0))?;
+        let capacity = window.map_or(context, |size| context.min(size));
+        let len = capacity * heads.kv_width();
         Ok(Kv {
             keys: self.allocate(len, false)?,
             values: self.allocate(len, false)?,
             context,
+            capacity,
         })
     }
 
@@ -381,30 +388,49 @@ impl Ops for Cuda {
                 && args.k.len() >= h.kv_width() * batch.count
                 && args.v.len() >= h.kv_width() * batch.count
                 && args.gates.len() >= h.query * batch.count
-                && cache.keys.len() >= h.kv_width() * cache.context
-                && cache.values.len() >= h.kv_width() * cache.context,
+                && cache.capacity > 0
+                && cache.capacity
+                    == args
+                        .window
+                        .map_or(cache.context, |size| cache.context.min(size))
+                && cache.keys.len() >= h.kv_width() * cache.capacity
+                && cache.values.len() >= h.kv_width() * cache.capacity,
         )?;
+        let ring_mask = if cache.capacity.is_power_of_two() {
+            dim(cache.capacity - 1)
+        } else {
+            u32::MAX
+        };
         launch!(self, PrepareAttention, [dim(batch.count * (h.query + h.kv)), 1, 1], 128;
             args.q.pointer(), args.k.pointer(), args.v.pointer(), args.q_norm.pointer(),
             args.k_norm.pointer(), args.rotations.pointer(), cache.keys.pointer(),
             cache.values.pointer(), args.sequence.ids.pointer(), dim(h.query), dim(h.kv), dim(width),
-            args.epsilon)?;
+            args.epsilon, dim(cache.capacity), dim(batch.count), dim(args.window.unwrap_or(0)),
+            ring_mask)?;
         if batch.count == 1 && cache.context >= 128 {
-            let chunks = cache.context.div_ceil(64);
+            let chunks = cache.capacity.div_ceil(64);
             require(args.scores.len() >= h.query * chunks * (width + 2))?;
             launch!(self, AttentionPartial, [dim(h.query * chunks), 1, 1], 128;
                 args.q.pointer(), cache.keys.pointer(), cache.values.pointer(), args.scores.pointer(),
                 args.sequence.ids.pointer(), dim(h.query), dim(h.kv), dim(width),
-                dim(args.window.unwrap_or(0)), dim(chunks))?;
+                dim(args.window.unwrap_or(0)), dim(cache.capacity), ring_mask, dim(chunks))?;
             launch!(self, AttentionMerge, [dim(h.query), 1, 1], 128;
                 args.scores.pointer(), args.gates.pointer(), args.output.pointer(),
-                dim(width), dim(chunks))
+                dim(width), dim(chunks))?;
         } else {
             launch!(self, Attention, [dim(batch.count * h.query), 1, 1], 128;
-                args.q.pointer(), cache.keys.pointer(), cache.values.pointer(), args.gates.pointer(),
+                args.q.pointer(), args.k.pointer(), args.v.pointer(), cache.keys.pointer(),
+                cache.values.pointer(), args.gates.pointer(),
                 args.output.pointer(), args.sequence.ids.pointer(), dim(h.query), dim(h.kv),
-                dim(width), dim(args.window.unwrap_or(0)))
+                dim(width), dim(args.window.unwrap_or(0)), dim(cache.capacity), ring_mask)?;
         }
+        if args.window.is_some() && batch.count > 1 {
+            launch!(self, CommitAttention, [dim(batch.count.min(cache.capacity) * h.kv), 1, 1], 128;
+                args.k.pointer(), args.v.pointer(), cache.keys.pointer(), cache.values.pointer(),
+                args.sequence.ids.pointer(), dim(h.kv), dim(width), dim(cache.capacity),
+                dim(batch.count), ring_mask)?;
+        }
+        Ok(())
     }
 
     fn logits(

@@ -72,7 +72,11 @@ impl<D: Ops> Mixer<D> {
     pub(super) fn state(&self, d: &D, config: &Config, context: usize) -> Result<State<D>> {
         Ok(match self {
             Self::Conv(_) => State::Conv(d.conv_state(config.width, config.taps)?),
-            Self::Attention(_) => State::Attention(d.kv_state(context, config.heads)?),
+            Self::Attention(op) => State::Attention(d.kv_state_window(
+                context,
+                config.heads,
+                op.sliding.then_some(config.window),
+            )?),
         })
     }
 

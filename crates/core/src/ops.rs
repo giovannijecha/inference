@@ -154,6 +154,14 @@ pub(crate) trait Ops: Sized {
     fn rotation_buffer(&self, pairs: usize) -> Result<Self::Rotations>;
     fn conv_state(&self, width: usize, taps: usize) -> Result<Self::Conv>;
     fn kv_state(&self, context: usize, heads: Heads) -> Result<Self::Kv>;
+    fn kv_state_window(
+        &self,
+        context: usize,
+        heads: Heads,
+        _window: Option<usize>,
+    ) -> Result<Self::Kv> {
+        self.kv_state(context, heads)
+    }
     fn attention_scratch(&self, context: usize, _heads: Heads) -> Result<Self::Buffer> {
         self.scratch(context)
     }

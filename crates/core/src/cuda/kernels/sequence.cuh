@@ -66,10 +66,15 @@ KERNEL void short_conv_commit(float *history, float *packed, u32 width,
     }
 }
 
+DEVICE u32 attention_slot(u32 time, u32 capacity, u32 ring_mask) {
+    return ring_mask != 0xffffffffu ? time & ring_mask : time % capacity;
+}
+
 KERNEL void prepare_attention(float *q, float *k, const float *v,
                                const float *q_norm, const float *k_norm,
                                const float *rotary, float *keys, float *values,
-                               const u32 *cursor, u32 query, u32 kv, u32 width, float epsilon) {
+                               const u32 *cursor, u32 query, u32 kv, u32 width, float epsilon,
+                               u32 capacity, u32 count, u32 window, u32 ring_mask) {
     SHARED float reduction[512];
     const u32 i = block_x();
     const u32 token = i / (query + kv);
@@ -91,8 +96,14 @@ KERNEL void prepare_attention(float *q, float *k, const float *v,
         const float right = b * c + a * s;
         row[j] = left;
         row[other] = right;
-        if (key) {
-            const u32 cache = cursor[0] * kv * width + offset;
+        // A multi-token sliding tile must retain historical slots until all
+        // its queries finish. Its normalized K rows remain in batch scratch.
+        // A single decode token may overwrite the one position just evicted.
+        if (key && (window == 0 || count == 1)) {
+            const u32 position = cursor[0] + token;
+            const u32 slot = window == 0 ? position
+                                         : attention_slot(position, capacity, ring_mask);
+            const u32 cache = (slot * kv + head - query) * width;
             keys[cache + j] = left;
             keys[cache + other] = right;
             values[cache + j] = v[offset + j];
@@ -101,9 +112,20 @@ KERNEL void prepare_attention(float *q, float *k, const float *v,
     }
 }
 
-KERNEL void attention(const float *q, const float *keys, const float *values,
+DEVICE const float *attention_row(const float *batch, const float *history,
+                                  u32 time, u32 begin, u32 stride, u32 kv_head,
+                                  u32 width, u32 window, u32 capacity, u32 ring_mask) {
+    if (window != 0 && time >= begin)
+        return batch + (time - begin) * stride + kv_head * width;
+    const u32 slot = window == 0 ? time : attention_slot(time, capacity, ring_mask);
+    return history + slot * stride + kv_head * width;
+}
+
+KERNEL void attention(const float *q, const float *k, const float *v,
+                      const float *keys, const float *values,
                       const float *gates, float *out, const u32 *cursor,
-                      u32 query, u32 kv, u32 width, u32 window) {
+                      u32 query, u32 kv, u32 width, u32 window,
+                      u32 capacity, u32 ring_mask) {
     SHARED float scores[1024];
     SHARED float reduction[32];
     const u32 i = block_x();
@@ -119,7 +141,8 @@ KERNEL void attention(const float *q, const float *keys, const float *values,
     const float *row = q + i * width;
     const float scale = 1.0f / root(static_cast<float>(width));
     for (u32 t = warp; t < length; t += block_size() / 32) {
-        const float *key = keys + (first + t) * stride + kv_head * width;
+        const float *key = attention_row(k, keys, first + t, cursor[0],
+                                         stride, kv_head, width, window, capacity, ring_mask);
         float dot = 0.0f;
         for (u32 d = lane; d < width; d += 32)
             dot += row[d] * key[d];
@@ -145,7 +168,9 @@ KERNEL void attention(const float *q, const float *keys, const float *values,
     for (u32 d = thread_x(); d < width; d += block_size()) {
         float sum = 0.0f;
         for (u32 t = 0; t < length; ++t)
-            sum += scores[t] * values[(first + t) * stride + kv_head * width + d];
+            sum += scores[t] * attention_row(v, values, first + t, cursor[0],
+                                              stride, kv_head, width, window,
+                                              capacity, ring_mask)[d];
         out[i * width + d] = sum * gate;
     }
 }
@@ -155,7 +180,8 @@ KERNEL void attention(const float *q, const float *keys, const float *values,
 // is read, and the chunk grid is stable across captured decode positions.
 KERNEL void attention_partial(const float *q, const float *keys, const float *values,
                               float *partials, const u32 *cursor,
-                              u32 query, u32 kv, u32 width, u32 window, u32 chunks) {
+                              u32 query, u32 kv, u32 width, u32 window,
+                              u32 capacity, u32 ring_mask, u32 chunks) {
     SHARED float scores[64];
     SHARED float reduction[32];
     const u32 head = block_x() / chunks;
@@ -181,7 +207,10 @@ KERNEL void attention_partial(const float *q, const float *keys, const float *va
     const float *row = q + head * width;
     const float scale = 1.0f / root(static_cast<float>(width));
     for (u32 t = warp; t < length; t += block_size() / 32) {
-        const float *key = keys + (start + t) * stride + kv_head * width;
+        const u32 time = start + t;
+        const u32 slot = window == 0 ? time
+                                     : attention_slot(time, capacity, ring_mask);
+        const float *key = keys + slot * stride + kv_head * width;
         float dot = 0.0f;
         for (u32 d = lane; d < width; d += 32)
             dot += row[d] * key[d];
@@ -204,8 +233,27 @@ KERNEL void attention_partial(const float *q, const float *keys, const float *va
     for (u32 d = thread_x(); d < width; d += block_size()) {
         float sum = 0.0f;
         for (u32 t = 0; t < length; ++t)
-            sum += scores[t] * values[(start + t) * stride + kv_head * width + d];
+            sum += scores[t] * values[(window == 0 ? start + t
+                : attention_slot(start + t, capacity, ring_mask)) * stride
+                + kv_head * width + d];
         partial[2 + d] = sum;
+    }
+}
+
+// Only the final live positions of a sliding tile are committed. This keeps
+// every slot unique even when the tile contains more tokens than the window.
+KERNEL void commit_attention(const float *k, const float *v,
+                             float *keys, float *values, const u32 *cursor,
+                             u32 kv, u32 width, u32 capacity, u32 count, u32 ring_mask) {
+    const u32 retained = count < capacity ? count : capacity;
+    const u32 token = count - retained + block_x() / kv;
+    const u32 head = block_x() % kv;
+    const u32 source = (token * kv + head) * width;
+    const u32 slot = attention_slot(cursor[0] + token, capacity, ring_mask);
+    const u32 target = (slot * kv + head) * width;
+    for (u32 d = thread_x(); d < width; d += block_size()) {
+        keys[target + d] = k[source + d];
+        values[target + d] = v[source + d];
     }
 }
 

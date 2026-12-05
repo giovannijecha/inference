@@ -63,6 +63,7 @@ kernels! {
     Attention: c"attention",
     AttentionPartial: c"attention_partial",
     AttentionMerge: c"attention_merge",
+    CommitAttention: c"commit_attention",
     SelectPartial: c"select_partial",
     SelectFinal: c"select_final",
 }
