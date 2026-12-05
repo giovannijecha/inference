@@ -65,8 +65,7 @@ DEVICE void quantized_tiled32(
             const u32 tile = (row_group + rows_tile) * blocks + block;
             weight_block[rows_tile] = weights + tile * 512;
             int8_load4(weight_block[rows_tile] + lane * 16, a[rows_tile]);
-            weight_scale[rows_tile][0] = half_value(weight_scales[tile * 16 + group]);
-            weight_scale[rows_tile][1] = half_value(weight_scales[tile * 16 + group + 8]);
+            q8_scale_pair(weight_scales, tile, group, weight_scale[rows_tile]);
         }
         #pragma unroll
         for (u32 tokens_tile = 0; tokens_tile < 2; ++tokens_tile) {
@@ -119,10 +118,8 @@ DEVICE void quantized_tiled16(
         const u8 *weight_block = weights + tile * 512;
         u32 a[4];
         int8_load4(weight_block + lane * 16, a);
-        const float weight_scale[2] = {
-            half_value(weight_scales[tile * 16 + group]),
-            half_value(weight_scales[tile * 16 + group + 8]),
-        };
+        float weight_scale[2];
+        q8_scale_pair(weight_scales, tile, group, weight_scale);
         #pragma unroll
         for (u32 tokens_tile = 0; tokens_tile < 2; ++tokens_tile) {
             QuantizedFullActivation activation;
@@ -170,14 +167,9 @@ DEVICE void quantized_swiglu_tiled(
         u32 gate_a[4], up_a[4];
         int8_load4(gate_block + lane * 16, gate_a);
         int8_load4(up_block + lane * 16, up_a);
-        const float gate_scale[2] = {
-            half_value(gate_scales[tile * 16 + group]),
-            half_value(gate_scales[tile * 16 + group + 8]),
-        };
-        const float up_scale[2] = {
-            half_value(up_scales[tile * 16 + group]),
-            half_value(up_scales[tile * 16 + group + 8]),
-        };
+        float gate_scale[2], up_scale[2];
+        q8_scale_pair(gate_scales, tile, group, gate_scale);
+        q8_scale_pair(up_scales, tile, group, up_scale);
         #pragma unroll
         for (u32 tokens_tile = 0; tokens_tile < 2; ++tokens_tile) {
             QuantizedFullActivation activation;

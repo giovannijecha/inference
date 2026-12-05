@@ -147,11 +147,12 @@ DEVICE void quantized_full_activation(const u8 *digits, const float *scales,
     activation.b[1][0] = words[2];
     activation.b[1][1] = words[3];
     const u32 item = tile * 8 + (lane % 4) * 2;
-    activation.scale[0] = scales[item];
-    activation.scale[1] = scales[item + 1];
+    u32 scale_words[2];
+    int8_load2(reinterpret_cast<const u8 *>(scales + item), scale_words);
+    activation.scale[0] = int8_float(scale_words[0]);
+    activation.scale[1] = int8_float(scale_words[1]);
     if (Check) {
-        activation.flag[0] = flags[item];
-        activation.flag[1] = flags[item + 1];
+        int8_load2(reinterpret_cast<const u8 *>(flags + item), activation.flag);
         activation.correction = int8_warp_any(activation.flag[0] != 0 ||
                                               activation.flag[1] != 0);
     }
@@ -172,6 +173,8 @@ DEVICE void quantized_full_accumulate(const u8 *weights, const u16 *weight_scale
     int8_mma_raw<true>(a, activation.b[1], dots[1]);
     const u32 group = lane / 4;
     const u32 within = lane % 4;
+    float scale[2];
+    q8_scale_pair(weight_scales, tile, group, scale);
     #pragma unroll
     for (u32 i = 0; i < 4; ++i) {
         const u32 within_row = group + (i >= 2 ? 8 : 0);
@@ -182,7 +185,7 @@ DEVICE void quantized_full_accumulate(const u8 *weights, const u16 *weight_scale
             dot = quantized_exact_block(weight_block, input, columns,
                                         token, block, within_row);
         }
-        sum[i] += half_value(weight_scales[tile * 16 + within_row]) * dot;
+        sum[i] += scale[i >= 2] * dot;
     }
 }
 

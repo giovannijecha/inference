@@ -37,8 +37,10 @@ KERNEL void project_swiglu_q8_quantized_gate_partition(
         float dot[2];
         quantized_vector_dots(a, b, scales, flags, input,
                               block, within, dot);
-        sum0 += q8_scale_at(weight_scales, tile, group) * dot[0];
-        sum1 += q8_scale_at(weight_scales, tile, group + 8) * dot[1];
+        float weight_scale[2];
+        q8_scale_pair(weight_scales, tile, group, weight_scale);
+        sum0 += weight_scale[0] * dot[0];
+        sum1 += weight_scale[1] * dot[1];
     }
     sum0 += shuffle_xor(sum0, 1);
     sum0 += shuffle_xor(sum0, 2);

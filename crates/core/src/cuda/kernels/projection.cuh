@@ -34,7 +34,7 @@ KERNEL void pack_q8(const u8 *encoded, u8 *packed, u32 columns, u32 rows) {
         *reinterpret_cast<U32x4 *>(packed + tile * 512 + lane * 16) = words;
         if (lane < 16) {
             const u32 row = row_base + lane;
-            scales[tile * 16 + lane] = row < rows
+            scales[tile * 16 + (lane % 8) * 2 + lane / 8] = row < rows
                 ? *reinterpret_cast<const u16 *>(encoded + (row * blocks + block) * 34)
                 : 0;
         }
@@ -83,8 +83,10 @@ DEVICE void project_q8_tile(const u8 *weights, const float *input, float *out,
         const F32x4 a = x[0], c = x[4];
         const float dot0 = dot_four(q[0], a) + dot_four(q[2], c);
         const float dot1 = dot_four(q[1], a) + dot_four(q[3], c);
-        sum0 += q8_scale_at(scales, tile, group) * dot0;
-        sum1 += q8_scale_at(scales, tile, group + 8) * dot1;
+        float scale[2];
+        q8_scale_pair(scales, tile, group, scale);
+        sum0 += scale[0] * dot0;
+        sum1 += scale[1] * dot1;
     }
     sum0 += shuffle_xor(sum0, 1);
     sum0 += shuffle_xor(sum0, 2);
@@ -158,10 +160,13 @@ KERNEL void project_swiglu_q8(const u8 *gate, const u8 *up, const float *input,
         const U32x4 u = *reinterpret_cast<const U32x4 *>(up + tile * 512 + lane * 16);
         const F32x4 *x = reinterpret_cast<const F32x4 *>(input + b * 32 + within * 4);
         const F32x4 a = x[0], c = x[4];
-        sums[0] += q8_scale_at(gs, tile, group) * (dot_four(g[0], a) + dot_four(g[2], c));
-        sums[1] += q8_scale_at(gs, tile, group + 8) * (dot_four(g[1], a) + dot_four(g[3], c));
-        sums[2] += q8_scale_at(us, tile, group) * (dot_four(u[0], a) + dot_four(u[2], c));
-        sums[3] += q8_scale_at(us, tile, group + 8) * (dot_four(u[1], a) + dot_four(u[3], c));
+        float gate_scale[2], up_scale[2];
+        q8_scale_pair(gs, tile, group, gate_scale);
+        q8_scale_pair(us, tile, group, up_scale);
+        sums[0] += gate_scale[0] * (dot_four(g[0], a) + dot_four(g[2], c));
+        sums[1] += gate_scale[1] * (dot_four(g[1], a) + dot_four(g[3], c));
+        sums[2] += up_scale[0] * (dot_four(u[0], a) + dot_four(u[2], c));
+        sums[3] += up_scale[1] * (dot_four(u[1], a) + dot_four(u[3], c));
     }
     #pragma unroll
     for (u32 i = 0; i < 4; ++i) {

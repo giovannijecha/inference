@@ -306,8 +306,8 @@ DEVICE void int8_accumulate_block(const u8 *weights, const u16 *weight_scales,
     const u32 group = lane / 4;
     const u32 within = lane % 4;
     const u8 *weight_block = weights + weight_tile * 512;
-    const float weight0 = half_value(weight_scales[weight_tile * 16 + group]);
-    const float weight1 = half_value(weight_scales[weight_tile * 16 + group + 8]);
+    float weight_scale[2];
+    q8_scale_pair(weight_scales, weight_tile, group, weight_scale);
     u32 a[4];
     int8_load4(weight_block + lane * 16, a);
     int dot[5][4] = {};
@@ -329,7 +329,7 @@ DEVICE void int8_accumulate_block(const u8 *weights, const u16 *weight_scales,
     if (!activation.correction) {
         #pragma unroll
         for (u32 i = 0; i < 4; ++i) {
-            const float weight = i < 2 ? weight0 : weight1;
+            const float weight = weight_scale[i >= 2];
             sum[i] = int8_fma(fixed[i], weight * activation.scale[i % 2], sum[i]);
         }
     } else {
@@ -352,7 +352,7 @@ DEVICE void int8_accumulate_block(const u8 *weights, const u16 *weight_scales,
                 }
                 value += extra;
             }
-            sum[i] += (i < 2 ? weight0 : weight1) * value;
+            sum[i] += weight_scale[i >= 2] * value;
         }
     }
 }

@@ -158,7 +158,15 @@ DEVICE Q8ScalePlane q8_scales(const u8 *weights, u32 columns, u32 rows) {
 }
 
 DEVICE float q8_scale_at(Q8ScalePlane plane, u32 tile, u32 row) {
-    return half_value(plane[tile * 16 + row]);
+    return half_value(plane[tile * 16 + (row % 8) * 2 + row / 8]);
+}
+
+// A fragment lane consumes rows group and group+8 together. Keep their
+// original half bits adjacent so one aligned word supplies both scales.
+DEVICE void q8_scale_pair(Q8ScalePlane plane, u32 tile, u32 group, float scale[2]) {
+    const u32 bits = *reinterpret_cast<const u32 *>(plane + tile * 16 + group * 2);
+    scale[0] = half_value(static_cast<u16>(bits));
+    scale[1] = half_value(static_cast<u16>(bits >> 16));
 }
 
 // One 512-byte fragment contains all 16 rows of a 32-column Q8 block.
