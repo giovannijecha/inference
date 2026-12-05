@@ -80,6 +80,7 @@ fn shared_attention_panels_respect_causal_tails_and_wrapped_history() {
         &[
             (96, None, &[1, 33, 49, 1]),
             (96, Some(31), &[1, 33, 49, 1]),
+            (300, None, &[1, 129, 129, 1]),
             (512, Some(256), &[1, 299, 37, 1]),
         ],
     );

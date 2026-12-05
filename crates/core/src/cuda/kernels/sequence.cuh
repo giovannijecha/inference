@@ -184,12 +184,14 @@ KERNEL void attention(const float *q, const float *k, const float *v,
 // Decode at a populated position can distribute each query over independent
 // causal chunks. The merge uses their log-sum-exp statistics; no future KV
 // is read, and the chunk grid is stable across captured decode positions.
-KERNEL void attention_partial(const float *q, const float *keys, const float *values,
+template<bool Wide>
+DEVICE void attention_partial_impl(const float *q, const float *keys, const float *values,
                               float *partials, const u32 *cursor,
                               u32 query, u32 kv, u32 width, u32 window,
                               u32 capacity, u32 ring_mask, u32 chunks) {
     SHARED float scores[64];
     SHARED float reduction[32];
+    SHARED float value_partial[Wide ? 256 : 1];
     const u32 head = block_x() / chunks;
     const u32 chunk = block_x() % chunks;
     const u32 position = cursor[0];
@@ -212,14 +214,26 @@ KERNEL void attention_partial(const float *q, const float *keys, const float *va
     const u32 warp = thread_x() / 32;
     const float *row = q + head * width;
     const float scale = 1.0f / root(static_cast<float>(width));
+    float query_values[4];
+    if (Wide) {
+        #pragma unroll
+        for (u32 part = 0; part < 4; ++part)
+            query_values[part] = row[lane + part * 32];
+    }
     for (u32 t = warp; t < length; t += block_size() / 32) {
         const u32 time = start + t;
         const u32 slot = window == 0 ? time
                                      : attention_slot(time, capacity, ring_mask);
         const float *key = keys + slot * stride + kv_head * width;
         float dot = 0.0f;
-        for (u32 d = lane; d < width; d += 32)
-            dot += row[d] * key[d];
+        if (Wide) {
+            #pragma unroll
+            for (u32 part = 0; part < 4; ++part)
+                dot += query_values[part] * key[lane + part * 32];
+        } else {
+            for (u32 d = lane; d < width; d += 32)
+                dot += row[d] * key[d];
+        }
         dot = warp_sum(dot);
         if (lane == 0) scores[t] = dot * scale;
     }
@@ -236,14 +250,50 @@ KERNEL void attention_partial(const float *q, const float *keys, const float *va
         partial[0] = maximum;
         partial[1] = total;
     }
-    for (u32 d = thread_x(); d < width; d += block_size()) {
+    if (Wide) {
+        // Two groups of 128 threads accumulate alternating positions.
+        // Increment the live ring slot rather than dividing for each value.
+        const u32 d = thread_x() % 128;
+        const u32 split = thread_x() / 128;
+        u32 slot = window == 0 ? start + split
+            : attention_slot(start + split, capacity, ring_mask);
         float sum = 0.0f;
-        for (u32 t = 0; t < length; ++t)
-            sum += scores[t] * values[(window == 0 ? start + t
-                : attention_slot(start + t, capacity, ring_mask)) * stride
-                + kv_head * width + d];
-        partial[2 + d] = sum;
+        for (u32 t = split; t < length; t += 2) {
+            sum += scores[t] * values[slot * stride + kv_head * width + d];
+            slot += 2;
+            if (window != 0 && slot >= capacity) slot -= capacity;
+        }
+        value_partial[thread_x()] = sum;
+        barrier();
+        if (thread_x() < 128)
+            partial[2 + d] = value_partial[d] + value_partial[128 + d];
+    } else {
+        for (u32 d = thread_x(); d < width; d += block_size()) {
+            float sum = 0.0f;
+            for (u32 t = 0; t < length; ++t)
+                sum += scores[t] * values[(window == 0 ? start + t
+                    : attention_slot(start + t, capacity, ring_mask)) * stride
+                    + kv_head * width + d];
+            partial[2 + d] = sum;
+        }
     }
+}
+
+KERNEL void attention_partial(const float *q, const float *keys, const float *values,
+                              float *partials, const u32 *cursor,
+                              u32 query, u32 kv, u32 width, u32 window,
+                              u32 capacity, u32 ring_mask, u32 chunks) {
+    attention_partial_impl<false>(q, keys, values, partials, cursor,
+                                  query, kv, width, window, capacity, ring_mask, chunks);
+}
+
+// Width 128, 256 threads; same chunk and scratch layout as the generic path.
+KERNEL void attention_partial128(const float *q, const float *keys, const float *values,
+                                float *partials, const u32 *cursor,
+                                u32 query, u32 kv, u32 width, u32 window,
+                                u32 capacity, u32 ring_mask, u32 chunks) {
+    attention_partial_impl<true>(q, keys, values, partials, cursor,
+                                 query, kv, width, window, capacity, ring_mask, chunks);
 }
 
 // Only the final live positions of a sliding tile are committed. This keeps
@@ -269,20 +319,15 @@ KERNEL void attention_merge(const float *partials, const float *gates, float *ou
     SHARED float denominator;
     const u32 head = block_x();
     const float *base = partials + head * chunks * (width + 2);
-    if (thread_x() == 0) {
-        float maximum = negative_infinity();
-        for (u32 c = 0; c < chunks; ++c) {
-            const float *p = base + c * (width + 2);
-            maximum = maximum > p[0] ? maximum : p[0];
-        }
-        float total = 0.0f;
-        for (u32 c = 0; c < chunks; ++c) {
-            const float *p = base + c * (width + 2);
-            const float factor = p[1] == 0.0f ? 0.0f : exponential(p[0] - maximum);
-            weights[c] = factor;
-            total += factor * p[1];
-        }
-        denominator = total;
+    if (thread_x() < 32) {
+        const u32 c = thread_x();
+        const float *p = base + (c < chunks ? c : 0) * (width + 2);
+        const float maximum = warp_max(c < chunks ? p[0] : negative_infinity());
+        const float total = c < chunks ? p[1] : 0.0f;
+        const float factor = total == 0.0f ? 0.0f : exponential(p[0] - maximum);
+        if (c < chunks) weights[c] = factor;
+        const float combined = warp_sum(factor * total);
+        if (c == 0) denominator = combined;
     }
     barrier();
     const float gate = sigmoid(gates[head]);

@@ -384,10 +384,17 @@ impl Ops for Cuda {
         if batch.count == 1 && cache.context >= 128 {
             let chunks = cache.capacity.div_ceil(64);
             require(args.scores.len() >= h.query * chunks * (width + 2))?;
-            launch!(self, AttentionPartial, [dim(h.query * chunks), 1, 1], 128;
-                args.q.pointer(), cache.keys.pointer(), cache.values.pointer(), args.scores.pointer(),
-                args.sequence.ids.pointer(), dim(h.query), dim(h.kv), dim(width),
-                dim(args.window.unwrap_or(0)), dim(cache.capacity), ring_mask, dim(chunks))?;
+            if width == 128 {
+                launch!(self, AttentionPartial128, [dim(h.query * chunks), 1, 1], 256;
+                    args.q.pointer(), cache.keys.pointer(), cache.values.pointer(), args.scores.pointer(),
+                    args.sequence.ids.pointer(), dim(h.query), dim(h.kv), dim(width),
+                    dim(args.window.unwrap_or(0)), dim(cache.capacity), ring_mask, dim(chunks))?;
+            } else {
+                launch!(self, AttentionPartial, [dim(h.query * chunks), 1, 1], 128;
+                    args.q.pointer(), cache.keys.pointer(), cache.values.pointer(), args.scores.pointer(),
+                    args.sequence.ids.pointer(), dim(h.query), dim(h.kv), dim(width),
+                    dim(args.window.unwrap_or(0)), dim(cache.capacity), ring_mask, dim(chunks))?;
+            }
             launch!(self, AttentionMerge, [dim(h.query), 1, 1], 128;
                 args.scores.pointer(), args.gates.pointer(), args.output.pointer(),
                 dim(width), dim(chunks), digits, scales, flags)?;

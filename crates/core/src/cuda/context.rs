@@ -84,6 +84,7 @@ kernels! {
     Attention: c"attention",
     AttentionBatch128: c"attention_batch_width128",
     AttentionPartial: c"attention_partial",
+    AttentionPartial128: c"attention_partial128",
     AttentionMerge: c"attention_merge",
     CommitAttention: c"commit_attention",
     SelectPartial: c"select_partial",
