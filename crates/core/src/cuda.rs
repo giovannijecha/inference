@@ -42,7 +42,7 @@ impl Cuda {
     fn quant_planes(&self) -> usize {
         match self.compute {
             CudaCompute::F32 => 0,
-            CudaCompute::Q8x2 => 2,
+            CudaCompute::Q16 => 2,
         }
     }
 }

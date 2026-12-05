@@ -20,8 +20,8 @@ const CUDA_TOLERANCE: f32 = 1e-4;
 // The explicit two-component activation profile is approximate. Full logits
 // and tile invariance have independent bounds; the reference-gap checker also
 // requires both max and mean error no worse than the pinned external engine.
-const Q8X2_LOGIT_TOLERANCE: f32 = 1e-2;
-const Q8X2_TILE_TOLERANCE: f32 = 5e-3;
+const Q16_LOGIT_TOLERANCE: f32 = 1e-2;
+const Q16_TILE_TOLERANCE: f32 = 5e-3;
 
 struct Oracle<'a> {
     root: &'a Path,
@@ -67,7 +67,7 @@ impl Oracle<'_> {
                         > if self.kernel == "cuda" {
                             CUDA_TOLERANCE
                         } else {
-                            Q8X2_LOGIT_TOLERANCE
+                            Q16_LOGIT_TOLERANCE
                         }
                 } else {
                     (label.starts_with("window-") && error >= TOLERANCE)
@@ -120,7 +120,7 @@ impl Oracle<'_> {
                     <= if self.kernel == "cuda" {
                         CUDA_TOLERANCE
                     } else {
-                        Q8X2_TILE_TOLERANCE
+                        Q16_TILE_TOLERANCE
                     }
         } else {
             before == after
@@ -226,7 +226,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let [model, kernel, root] = args.as_slice() else {
         return Err(io::Error::other(
-            "usage: cpu_verify <LFM3.gguf> <cpu-kernel|cuda|cuda-q8x2> <oracle-dir>",
+            "usage: cpu_verify <LFM3.gguf> <cpu-kernel|cuda|cuda-q16> <oracle-dir>",
         )
         .into());
     };

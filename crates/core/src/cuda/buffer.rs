@@ -77,7 +77,7 @@ impl Buffer {
         }
         let bytes = width
             .div_ceil(32)
-            .checked_mul(36 * planes + 4)
+            .checked_mul(32 * planes + 8)
             .ok_or_else(|| Error::invalid("CUDA quantized vector capacity overflow"))?;
         self.quant_encoding = Some(Self::new(&self.owner.context, bytes, false)?.owner);
         Ok(self)
@@ -86,12 +86,12 @@ impl Buffer {
     pub(super) fn quant_encoding(&self, width: usize, planes: usize) -> Option<[u64; 3]> {
         let allocation = self.quant_encoding.as_ref()?;
         let blocks = width / 32;
-        if !width.is_multiple_of(32) || blocks.checked_mul(36 * planes + 4)? > allocation.bytes {
+        if !width.is_multiple_of(32) || blocks.checked_mul(32 * planes + 8)? > allocation.bytes {
             return None;
         }
         let digits = allocation.pointer;
         let scales = digits + (width * planes) as u64;
-        Some([digits, scales, scales + (blocks * planes * 4) as u64])
+        Some([digits, scales, scales + (blocks * 4) as u64])
     }
 
     pub(super) fn clear(&self) -> Result<()> {

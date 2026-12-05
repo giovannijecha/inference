@@ -1,4 +1,4 @@
-// Q8x2 single-token projection over original Q8_0 weight fragments.
+// Q16 single-token projection over original Q8_0 weight fragments.
 #pragma once
 #include "quantized_projection.cuh"
 
@@ -51,10 +51,8 @@ DEVICE void quantized_vector_dots(const u32 a[4], const u32 b[2][2],
         dot[1][plane] = quantized_dp4a(a[1], b[plane][0],
                                        quantized_dp4a(a[3], b[plane][1], 0));
     }
-    result[0] = static_cast<float>(dot[0][0]) * scales[block * 2]
-        + static_cast<float>(dot[0][1]) * scales[block * 2 + 1];
-    result[1] = static_cast<float>(dot[1][0]) * scales[block * 2]
-        + static_cast<float>(dot[1][1]) * scales[block * 2 + 1];
+    result[0] = static_cast<float>(dot[0][1] * 256 + dot[0][0]) * scales[block];
+    result[1] = static_cast<float>(dot[1][1] * 256 + dot[1][0]) * scales[block];
 }
 
 DEVICE void quantized_vector_tile(const u8 *weights, const float *input,

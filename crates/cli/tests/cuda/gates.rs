@@ -7,13 +7,13 @@ const MAX_LOGIT_ERROR: f32 = 3e-5;
 
 #[test]
 #[ignore = "requires an explicitly selected CUDA GPU"]
-fn cuda_q8x2_sessions_keep_causal_state_across_tiles_and_reuse() {
+fn cuda_q16_sessions_keep_causal_state_across_tiles_and_reuse() {
     let file = FileFixture::write(&common::lfm3::checkpoint(Encoding::Q8, [0, 2, 2]).bytes());
     let gpu = Model::load_on(
         file.path(),
         Device::Cuda {
             ordinal: 0,
-            compute: CudaCompute::Q8x2,
+            compute: CudaCompute::Q16,
         },
     )
     .unwrap();

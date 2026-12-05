@@ -17,7 +17,12 @@ impl Cuda {
     ) -> Result<()> {
         let planes = self.quant_planes();
         let prepare = |[digits, scales, flags]: [u64; 3]| {
-            let items = count * (columns / 32);
+            let tokens = if count == 1 {
+                1
+            } else {
+                count.next_multiple_of(8)
+            };
+            let items = tokens * (columns / 32);
             launch!(self, PackQuantized, [dim(items).div_ceil(4), 1, 1], 128;
                 input.pointer(), digits, scales, flags, dim(columns), dim(count))?;
             consume([digits, scales, flags])
@@ -42,7 +47,7 @@ impl Cuda {
             *packing = Some(Packing::Quantized(QuantPacking {
                 capacity,
                 digits: Buffer::new(&self.context, capacity * planes, false)?,
-                scales: self.allocate(groups * planes, false)?,
+                scales: self.allocate(groups, false)?,
                 flags: self.allocate(groups, false)?,
             }));
         }
@@ -72,9 +77,16 @@ impl Cuda {
                 output.pointer(), columns, rows)
         } else {
             let threads = if count <= 32 { 128 } else { 256 };
-            launch!(self, BatchQuantized, [rows.div_ceil(16), dim(count).div_ceil(threads / 4), 1], threads;
-                matrix.data.pointer(), input.pointer(), digits, scales, flags,
-                output.pointer(), columns, rows, dim(count))
+            let grid = [rows.div_ceil(16), dim(count).div_ceil(threads / 4), 1];
+            if rows.is_multiple_of(16) && dim(count).is_multiple_of(threads / 4) {
+                launch!(self, BatchQuantizedFull, grid, threads;
+                    matrix.data.pointer(), input.pointer(), digits, scales, flags,
+                    output.pointer(), columns, rows, dim(count))
+            } else {
+                launch!(self, BatchQuantized, grid, threads;
+                    matrix.data.pointer(), input.pointer(), digits, scales, flags,
+                    output.pointer(), columns, rows, dim(count))
+            }
         }
     }
 
@@ -134,9 +146,16 @@ impl Cuda {
                     output.pointer(), columns, rows)
             } else {
                 let threads = if count <= 32 { 128 } else { 256 };
-                launch!(self, BatchQuantizedSwiGlu, [rows.div_ceil(16), dim(count).div_ceil(threads / 4), 1], threads;
-                    gate.data.pointer(), up.data.pointer(), input.pointer(), digits, scales, flags,
-                    output.pointer(), columns, rows, dim(count))
+                let grid = [rows.div_ceil(16), dim(count).div_ceil(threads / 4), 1];
+                if rows.is_multiple_of(16) && dim(count).is_multiple_of(threads / 4) {
+                    launch!(self, BatchQuantizedSwiGluFull, grid, threads;
+                        gate.data.pointer(), up.data.pointer(), input.pointer(), digits, scales, flags,
+                        output.pointer(), columns, rows, dim(count))
+                } else {
+                    launch!(self, BatchQuantizedSwiGlu, grid, threads;
+                        gate.data.pointer(), up.data.pointer(), input.pointer(), digits, scales, flags,
+                        output.pointer(), columns, rows, dim(count))
+                }
             }
         })
     }

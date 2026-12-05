@@ -31,14 +31,15 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub enum CudaCompute {
     #[default]
     F32,
-    Q8x2,
+    /// Dynamic 16-bit activation values, encoded as two signed INT8 planes.
+    Q16,
 }
 
 impl CudaCompute {
     pub const fn name(self) -> &'static str {
         match self {
             Self::F32 => "f32",
-            Self::Q8x2 => "q8x2",
+            Self::Q16 => "q16",
         }
     }
 }
@@ -49,8 +50,8 @@ impl std::str::FromStr for CudaCompute {
     fn from_str(name: &str) -> std::result::Result<Self, Self::Err> {
         match name {
             "f32" => Ok(Self::F32),
-            "q8x2" => Ok(Self::Q8x2),
-            _ => Err("CUDA compute must be f32 or q8x2"),
+            "q16" => Ok(Self::Q16),
+            _ => Err("CUDA compute must be f32 or q16"),
         }
     }
 }

@@ -1,4 +1,4 @@
-//! Independent scalar calculation for the declared two-component profile.
+//! Independent scalar calculation for the declared 16-bit activation profile.
 
 use super::{close, download, encoded, values};
 use crate::{
@@ -7,48 +7,39 @@ use crate::{
     ops::{Ops, WeightType},
 };
 
-struct Plane {
+struct FixedBlock {
     scale: f32,
     digits: [i32; 32],
 }
 
-fn plane(values: &[f32]) -> Option<Plane> {
-    let maximum = values.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
-    if maximum == 0.0 {
-        return Some(Plane {
-            scale: 0.0,
-            digits: [0; 32],
-        });
-    }
-    let scale = maximum / 127.0;
-    let inverse = 1.0 / scale;
-    if !scale.is_normal() || !inverse.is_normal() {
-        return None;
-    }
-    Some(Plane {
-        scale,
-        digits: std::array::from_fn(|i| {
-            (values[i] * inverse).round_ties_even().clamp(-127.0, 127.0) as i32
-        }),
-    })
-}
-
-fn components(values: &[f32]) -> Option<[Plane; 2]> {
+fn fixed_block(values: &[f32]) -> Option<FixedBlock> {
     if values.iter().any(|v| !v.is_finite()) {
         return None;
     }
     let maximum = values.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
-    if maximum != 0.0 {
-        let exponent = ((maximum.to_bits() >> 23) & 255) as i32 - 127;
-        if !(-90..=90).contains(&exponent) {
-            return None;
-        }
+    if maximum == 0.0 {
+        return Some(FixedBlock {
+            scale: 0.0,
+            digits: [0; 32],
+        });
     }
-    let first = plane(values)?;
-    let residual: [f32; 32] =
-        std::array::from_fn(|i| values[i] - first.digits[i] as f32 * first.scale);
-    let second = plane(&residual)?;
-    Some([first, second])
+    let exponent = ((maximum.to_bits() >> 23) & 255) as i32 - 127;
+    if !(-90..=90).contains(&exponent) {
+        return None;
+    }
+    let scale = maximum / 32639.0;
+    let inverse = 1.0 / scale;
+    if !scale.is_normal() || !inverse.is_normal() {
+        return None;
+    }
+    Some(FixedBlock {
+        scale,
+        digits: std::array::from_fn(|i| {
+            (values[i] * inverse)
+                .round_ties_even()
+                .clamp(-32639.0, 32639.0) as i32
+        }),
+    })
 }
 
 fn scalar(bytes: &[u8], input: &[f32], columns: usize, rows: usize) -> Vec<f32> {
@@ -67,16 +58,13 @@ fn scalar(bytes: &[u8], input: &[f32], columns: usize, rows: usize) -> Vec<f32> 
                         0x3c00 => 1.0,
                         _ => unreachable!("test scale"),
                     };
-                    let dot = if let Some([first, second]) = components(values) {
-                        let dot = |p: Plane| {
-                            let integer: i32 = raw[2..]
-                                .iter()
-                                .zip(p.digits)
-                                .map(|(&w, x)| w as i8 as i32 * x)
-                                .sum();
-                            integer as f32 * p.scale
-                        };
-                        dot(first) + dot(second)
+                    let dot = if let Some(p) = fixed_block(values) {
+                        let integer: i32 = raw[2..]
+                            .iter()
+                            .zip(p.digits)
+                            .map(|(&w, x)| w as i8 as i32 * x)
+                            .sum();
+                        integer as f32 * p.scale
                     } else {
                         raw[2..]
                             .iter()
@@ -95,7 +83,7 @@ fn scalar(bytes: &[u8], input: &[f32], columns: usize, rows: usize) -> Vec<f32> 
 #[test]
 #[ignore = "requires a compute capability 12.0 CUDA device"]
 fn two_component_projection_matches_declared_scalar_arithmetic() {
-    let d = Cuda::open(0, CudaCompute::Q8x2).unwrap();
+    let d = Cuda::open(0, CudaCompute::Q16).unwrap();
     let _guard = d.enter().unwrap();
     let columns = 96;
     for rows in [39, 64] {
@@ -141,7 +129,7 @@ fn two_component_projection_matches_declared_scalar_arithmetic() {
 #[test]
 #[ignore = "requires a compute capability 12.0 CUDA device"]
 fn two_component_exceptional_blocks_keep_f32_and_nonfinite_inputs() {
-    let d = Cuda::open(0, CudaCompute::Q8x2).unwrap();
+    let d = Cuda::open(0, CudaCompute::Q16).unwrap();
     let _guard = d.enter().unwrap();
     let columns = 32;
     let rows = 16;
@@ -180,7 +168,7 @@ fn two_component_exceptional_blocks_keep_f32_and_nonfinite_inputs() {
 #[test]
 #[ignore = "requires a compute capability 12.0 CUDA device"]
 fn two_component_group_reuses_only_the_current_vector() {
-    let d = Cuda::open(0, CudaCompute::Q8x2).unwrap();
+    let d = Cuda::open(0, CudaCompute::Q16).unwrap();
     let _guard = d.enter().unwrap();
     let columns = 96;
     let matrices = [39, 7, 19, 27].map(|rows| {

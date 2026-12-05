@@ -17,12 +17,12 @@ Usage:
   inference tokenize <model.gguf> <prompt>
   inference run <model.gguf> <prompt> [--max-new-tokens N] [--context N]
     [--device cpu|cuda[:index]]
-    [--cuda-compute f32|q8x2]
+    [--cuda-compute f32|q16]
     [--kernel scalar|avx2|avx2-batch|avx2-wide|vnni-precise|avx2-packed]
 
 Run a supported GGUF v3 model on the selected device (scalar CPU by default).
 CUDA requires a CUDA-enabled build and a supported LFM3 checkpoint/device.
-CUDA defaults to full F32 activations; q8x2 explicitly uses two scaled INT8 components for Q8_0 projection inputs.
+CUDA defaults to full F32 activations; q16 explicitly uses scaled 16-bit fixed-point Q8_0 projection inputs.
 Prompts are raw text, without a chat template. Run writes only the continuation.
 Defaults: 8 new tokens, context of 256 (or the model's limit, if lower).";
 
