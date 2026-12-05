@@ -4,12 +4,15 @@
 
 DEVICE void qtile_dot(const u32 a[4], const QuantizedFullActivation &activation,
                       float fixed[4]) {
-    int low[4] = {}, high[4] = {};
-    int8_mma_raw<true>(a, activation.b[0], low);
-    int8_mma_raw<true>(a, activation.b[1], high);
+    int dot[4] = {};
+    int8_mma_raw<true>(a, activation.b[1], dot);
     #pragma unroll
-    for (u32 i = 0; i < 4; ++i)
-        fixed[i] = static_cast<float>(high[i] * 256 + low[i]);
+    for (u32 i = 0; i < 4; ++i) dot[i] *= 256;
+    // Accumulate the low plane into the shifted high dot directly. The
+    // complete 32-coefficient Q16 block dot fits in signed I32.
+    int8_mma_raw<true>(a, activation.b[0], dot);
+    #pragma unroll
+    for (u32 i = 0; i < 4; ++i) fixed[i] = static_cast<float>(dot[i]);
 }
 
 template<bool Check, bool Fused = false>

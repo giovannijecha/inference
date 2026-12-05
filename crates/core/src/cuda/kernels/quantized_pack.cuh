@@ -99,9 +99,11 @@ DEVICE void qpack_finish_token_flags(u32 unsafe, u32 blocks, u32 padded,
     const u32 warp = thread_x() / 32;
     if (thread_x() % 32 == 0) exceptional[warp] = unsafe;
     barrier();
-    if (thread_x() == 0) {
-        for (u32 w = 0; w < block_size() / 32; ++w) unsafe |= exceptional[w];
-        flags[padded * blocks + token] = unsafe;
+    if (warp == 0) {
+        const u32 lane = thread_x() % 32;
+        const u32 aggregate = qpack_warp_or(
+            lane < block_size() / 32 ? exceptional[lane] : 0);
+        if (lane == 0) flags[padded * blocks + token] = aggregate;
     }
 }
 
@@ -143,7 +145,7 @@ KERNEL void pack_quantized_activations(const float *input, u8 *digits,
 KERNEL void pack_quantized_tokens(const float *input, u8 *digits,
                                  float *scales, u32 *flags,
                                  u32 columns, u32 count) {
-    SHARED u32 exceptional[8];
+    SHARED u32 exceptional[32];
     const u32 padded = (count + 7) / 8 * 8;
     const u32 blocks = columns / 32;
     const u32 token = block_x();

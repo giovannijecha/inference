@@ -23,7 +23,8 @@ impl Cuda {
                 count.next_multiple_of(8)
             };
             if count >= 64 {
-                return launch!(self, PackQuantizedTokens, [dim(tokens), 1, 1], 256;
+                let threads = if columns >= 4096 { 512 } else { 256 };
+                return launch!(self, PackQuantizedTokens, [dim(tokens), 1, 1], threads;
                     input.pointer(), digits, scales, flags, dim(columns), dim(count));
             }
             let items = tokens * (columns / 32);
@@ -109,7 +110,16 @@ impl Cuda {
                     matrix.data.pointer(), matrix.scale_pointer(), input.pointer(), digits, scales, flags,
                     output.pointer(), columns, rows, dim(count))
             } else if rows.is_multiple_of(32) && count.is_multiple_of(64) {
-                launch!(self, BatchQuantizedTiled32, [rows / 32, dim(count / 64), 1], 128;
+                // Wide output and long K shapes prefer different warp counts
+                // on the measured device; all launches cover complete tiles.
+                let threads = if count >= 256 && columns <= 2048 && rows >= 4096 {
+                    64
+                } else if columns >= 4096 && rows <= 4096 && count.is_multiple_of(96) {
+                    192
+                } else {
+                    128
+                };
+                launch!(self, BatchQuantizedTiled32, [rows / 32, dim(count) / (threads / 2), 1], threads;
                     matrix.data.pointer(), matrix.scale_pointer(), input.pointer(), digits, scales, flags,
                     output.pointer(), columns, rows, dim(count))
             } else if rows.is_multiple_of(16) && count.is_multiple_of(64) {

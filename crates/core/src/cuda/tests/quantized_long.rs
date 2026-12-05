@@ -17,7 +17,7 @@ fn long_q16_reductions_preserve_declared_block_arithmetic() {
         let matrix = d
             .matrix(WeightType::Q8_0, columns, rows, bytes.clone())
             .unwrap();
-        for count in [1, 64] {
+        for count in [1, 64, 192] {
             let mut source: Vec<_> = values(columns * count, count)
                 .into_iter()
                 .map(|v| v * 0.0625)
@@ -75,4 +75,36 @@ fn long_vector_certification_checks_every_assigned_block() {
             .iter()
             .all(|value| (value - expected).abs() < 1e-6 * expected)
     );
+}
+
+#[test]
+#[ignore = "requires a compute capability 12.0 CUDA device"]
+fn tiled_q16_reconstructs_extreme_signed_plane_dots_in_i32() {
+    let d = Cuda::open(0, CudaCompute::Q16).unwrap();
+    let _guard = d.enter().unwrap();
+    let columns = 32;
+    for (rows, count) in [(32, 128), (4096, 256)] {
+        let bytes: Vec<_> = (0..rows)
+            .flat_map(|row| {
+                0x3c00_u16.to_le_bytes().into_iter().chain(
+                    (0..columns)
+                        .map(move |column| [-128_i8, 127, -127, 64, 0][(row + column) % 5] as u8),
+                )
+            })
+            .collect();
+        let matrix = d
+            .matrix(WeightType::Q8_0, columns, rows, bytes.clone())
+            .unwrap();
+        let source: Vec<_> = (0..count * columns)
+            .map(|i| [32639.0, -32639.0, 128.0, -129.0, 32511.0, -32511.0][i % 6])
+            .collect();
+        let input = d.projection_input(columns, count).unwrap();
+        input.upload_f32(&source).unwrap();
+        let mut output = d.scratch(count * rows).unwrap();
+        d.project(&matrix, &input, &mut output, count).unwrap();
+        assert_eq!(
+            download(&output, count * rows),
+            scalar(&bytes, &source, columns, rows)
+        );
+    }
 }
