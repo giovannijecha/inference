@@ -62,6 +62,10 @@ driver_functions! {
     graph_exec_destroy: "cuGraphExecDestroy", (Handle);
     module_load: "cuModuleLoadData", (*mut Handle, *const c_void);
     function: "cuModuleGetFunction", (*mut Handle, Handle, *const c_char);
+    #[cfg(feature = "cuda-timing")]
+    function_attribute: "cuFuncGetAttribute", (*mut i32, i32, Handle);
+    #[cfg(feature = "cuda-timing")]
+    context_limit: "cuCtxGetLimit", (*mut usize, i32);
     alloc: "cuMemAlloc_v2", (*mut Pointer, usize);
     free: "cuMemFree_v2", (Pointer);
     zero: "cuMemsetD8_v2", (Pointer, u8, usize);

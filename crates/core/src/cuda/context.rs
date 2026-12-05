@@ -50,6 +50,7 @@ kernels! {
     PackActivations: c"pack_activations",
     BatchQ8Int8: c"batch_q8_int8",
     BatchQ8Int8Full: c"batch_q8_int8_full",
+    BatchQ8Int8SwiGlu: c"batch_q8_int8_swiglu",
     BatchF32: c"batch_f32",
     Norm: c"norm",
     Residual: c"residual",
@@ -119,7 +120,11 @@ impl Context {
             #[cfg(feature = "cuda-timing")]
             profile: Default::default(),
         };
+        #[cfg(feature = "cuda-timing")]
+        context.report_context("before_program")?;
         context.load_program()?;
+        #[cfg(feature = "cuda-timing")]
+        context.report_context("after_program")?;
         context.pop()?;
         Ok(Arc::new(context))
     }
@@ -140,8 +145,51 @@ impl Context {
                     &format!("load CUDA kernel {}", name.to_string_lossy()),
                 )?;
                 self.functions.push(handle as usize);
+                #[cfg(feature = "cuda-timing")]
+                self.report_kernel(handle, name)?;
             }
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda-timing")]
+    fn report_kernel(&self, handle: *mut c_void, name: &CStr) -> Result<()> {
+        // CUDA function attributes: maximum threads, static shared memory,
+        // local memory per thread, and hardware-allocated registers.
+        let mut values = [0; 4];
+        for (value, attribute) in values.iter_mut().zip([0, 1, 3, 4]) {
+            // SAFETY: module function belongs to the current context.
+            self.api.check(
+                unsafe { (self.api.function_attribute)(value, attribute, handle) },
+                "query CUDA kernel resources",
+            )?;
+        }
+        eprintln!(
+            "cuda_kernel name={} max_threads={} shared_bytes={} local_bytes={} registers={}",
+            name.to_string_lossy(),
+            values[0],
+            values[1],
+            values[2],
+            values[3]
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda-timing")]
+    fn report_context(&self, phase: &str) -> Result<()> {
+        let (mut free, mut total, mut stack) = (0, 0, 0);
+        // SAFETY: the context is current; outputs are live size_t values.
+        unsafe {
+            self.api.check(
+                (self.api.memory_info)(&mut free, &mut total),
+                "query CUDA memory",
+            )?;
+            self.api.check(
+                (self.api.context_limit)(&mut stack, 0),
+                "query CUDA stack limit",
+            )?;
+        }
+        eprintln!("cuda_context phase={phase} free={free} total={total} stack={stack}");
         Ok(())
     }
 

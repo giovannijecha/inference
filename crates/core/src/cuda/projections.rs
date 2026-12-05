@@ -161,6 +161,20 @@ impl Cuda {
         check_shape(g, input, gate, count)?;
         check_shape(u, input, up, count)?;
         require(g.rows == u.rows && len == count * g.rows)?;
+        let threads = if count <= 32 { 128 } else { 256 };
+        if g.kind == WeightType::Q8_0
+            && u.kind == WeightType::Q8_0
+            && g.columns == u.columns
+            && g.rows.is_multiple_of(16)
+            && count.is_multiple_of(threads / 4)
+        {
+            return self.with_packing(input, g.columns, count, |scratch| {
+                launch!(self, BatchQ8Int8SwiGlu, [dim(g.rows / 16), dim(count / (threads / 4)), 1], dim(threads);
+                    g.data.pointer(), u.data.pointer(), scratch.digits.pointer(), scratch.scales.pointer(),
+                    scratch.residuals.pointer(), scratch.flags.pointer(), gate.pointer(),
+                    dim(g.columns), dim(g.rows), dim(count))
+            });
+        }
         if count == 1
             && g.kind == WeightType::Q8_0
             && u.kind == WeightType::Q8_0

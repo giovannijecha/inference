@@ -278,6 +278,85 @@ DEVICE void int8_mma_raw(const u32 a[4], const u32 b[2], int d[4]) {
     }
 }
 
+struct Int8Activation {
+    float scale[2];
+    u32 mask[2];
+    bool correction;
+    u32 digits[5][2];
+};
+
+DEVICE void int8_activation_block(const u8 *digits, const float *scales,
+                                 const u32 *flags, u32 tile, u32 lane,
+                                 Int8Activation &activation) {
+    const u32 item = tile * 8 + (lane % 4) * 2;
+    activation.scale[0] = scales[item];
+    activation.scale[1] = scales[item + 1];
+    activation.mask[0] = flags[item];
+    activation.mask[1] = flags[item + 1];
+    activation.correction = int8_warp_any(activation.mask[0] != 0 || activation.mask[1] != 0
+        || !int8_scale_product_safe(activation.scale[0])
+        || !int8_scale_product_safe(activation.scale[1]));
+    int8_load_planes(digits + tile * 1280, lane, activation.digits);
+}
+
+DEVICE void int8_accumulate_block(const u8 *weights, const u16 *weight_scales,
+                                 const float *residuals, const Int8Activation &activation,
+                                 u32 weight_tile, u32 columns, u32 block, u32 token_base,
+                                 u32 lane, float sum[4]) {
+    const u32 group = lane / 4;
+    const u32 within = lane % 4;
+    const u8 *weight_block = weights + weight_tile * 512;
+    const float weight0 = half_value(weight_scales[weight_tile * 16 + group]);
+    const float weight1 = half_value(weight_scales[weight_tile * 16 + group + 8]);
+    u32 a[4];
+    int8_load4(weight_block + lane * 16, a);
+    int dot[5][4] = {};
+    int8_mma_raw<true>(a, activation.digits[4], dot[4]);
+    #pragma unroll
+    for (u32 plane = 0; plane < 4; ++plane)
+        int8_mma_raw<false>(a, activation.digits[plane], dot[plane]);
+    float fixed[4];
+    #pragma unroll
+    for (u32 i = 0; i < 4; ++i) {
+        // Two adjacent plane dots combine exactly in signed I32;
+        // even 32*128*255*257 is below 2^29. Convert each pair once.
+        const int high = dot[4][i] * 256 + dot[3][i];
+        const int low = dot[1][i] * 256 + dot[0][i];
+        const float upper = int8_fma(static_cast<float>(high), 256.0f,
+                                     static_cast<float>(dot[2][i]));
+        fixed[i] = int8_fma(upper, 65536.0f, static_cast<float>(low));
+    }
+    if (!activation.correction) {
+        #pragma unroll
+        for (u32 i = 0; i < 4; ++i) {
+            const float weight = i < 2 ? weight0 : weight1;
+            sum[i] = int8_fma(fixed[i], weight * activation.scale[i % 2], sum[i]);
+        }
+    } else {
+        #pragma unroll
+        for (u32 i = 0; i < 4; ++i) {
+            const u32 within_row = group + (i >= 2 ? 8 : 0);
+            const u32 index = token_base + within * 2 + i % 2;
+            u32 mask = activation.mask[i % 2];
+            float value = fixed[i] * activation.scale[i % 2];
+            if (mask != 0) {
+                float extra = 0.0f;
+                while (mask != 0) {
+                    const u32 k = __builtin_ctz(mask);
+                    mask &= mask - 1;
+                    const u32 weight_lane = (within_row % 8) * 4 + (k % 16) / 4;
+                    const u32 word = (within_row >= 8 ? 1 : 0) + (k >= 16 ? 2 : 0);
+                    const float encoded = static_cast<float>(static_cast<i8>(
+                        weight_block[weight_lane * 16 + word * 4 + k % 4]));
+                    extra += encoded * residuals[index * columns + block * 32 + k];
+                }
+                value += extra;
+            }
+            sum[i] += (i < 2 ? weight0 : weight1) * value;
+        }
+    }
+}
+
 // Select only when rows are a multiple of 16 and count a multiple of
 // threads/4. The generic kernel handles every other shape.
 KERNEL void batch_q8_int8_full(const u8 *weights, const u8 *digits,
@@ -285,85 +364,58 @@ KERNEL void batch_q8_int8_full(const u8 *weights, const u8 *digits,
                                const u32 *flags, float *out,
                                u32 columns, u32 rows, u32 count) {
     const u32 lane = thread_x() % 32;
-    const u32 warp = thread_x() / 32;
     const u32 group = lane / 4;
     const u32 within = lane % 4;
     const u32 row_base = block_x() * 16;
-    const u32 token_base = block_y() * (block_size() / 4) + warp * 8;
+    const u32 token_base = block_y() * (block_size() / 4) + thread_x() / 32 * 8;
     const u32 blocks = columns / 32;
     const u16 *weight_scales = q8_scales(weights, columns, rows);
     float sum[4] = {};
 
     for (u32 block = 0; block < blocks; ++block) {
-        const u32 weight_tile = block_x() * blocks + block;
-        const u8 *weight_block = weights + weight_tile * 512;
-        const u32 activation_tile = token_base / 8 * blocks + block;
-        const u32 item = activation_tile * 8 + within * 2;
-        const float activation0 = activation_scales[item];
-        const float activation1 = activation_scales[item + 1];
-        const u32 mask0 = flags[item];
-        const u32 mask1 = flags[item + 1];
-        const bool correction = int8_warp_any(mask0 != 0 || mask1 != 0
-            || !int8_scale_product_safe(activation0) || !int8_scale_product_safe(activation1));
-        const float weight0 = half_value(weight_scales[weight_tile * 16 + group]);
-        const float weight1 = half_value(weight_scales[weight_tile * 16 + group + 8]);
-
-        u32 a[4], b[5][2];
-        int8_load4(weight_block + lane * 16, a);
-        int8_load_planes(digits + activation_tile * 1280, lane, b);
-        int dot[5][4] = {};
-        int8_mma_raw<true>(a, b[4], dot[4]);
-        #pragma unroll
-        for (u32 plane = 0; plane < 4; ++plane)
-            int8_mma_raw<false>(a, b[plane], dot[plane]);
-
-        float fixed[4];
-        #pragma unroll
-        for (u32 i = 0; i < 4; ++i) {
-            // Two adjacent plane dots combine exactly in signed I32;
-            // even 32*128*255*257 is below 2^29. Convert each pair once.
-            const int high = dot[4][i] * 256 + dot[3][i];
-            const int low = dot[1][i] * 256 + dot[0][i];
-            const float upper = int8_fma(static_cast<float>(high), 256.0f,
-                                         static_cast<float>(dot[2][i]));
-            fixed[i] = int8_fma(upper, 65536.0f, static_cast<float>(low));
-        }
-        if (!correction) {
-            #pragma unroll
-            for (u32 i = 0; i < 4; ++i) {
-                const float activation = i % 2 == 0 ? activation0 : activation1;
-                const float weight = i < 2 ? weight0 : weight1;
-                const float combined = weight * activation;
-                sum[i] = int8_fma(fixed[i], combined, sum[i]);
-            }
-        } else {
-            #pragma unroll
-            for (u32 i = 0; i < 4; ++i) {
-                const u32 within_row = group + (i >= 2 ? 8 : 0);
-                const u32 index = token_base + within * 2 + i % 2;
-                u32 mask = i % 2 == 0 ? mask0 : mask1;
-                float value = fixed[i] * (i % 2 == 0 ? activation0 : activation1);
-                if (mask != 0) {
-                    float extra = 0.0f;
-                    while (mask != 0) {
-                        const u32 k = __builtin_ctz(mask);
-                        mask &= mask - 1;
-                        const u32 weight_lane = (within_row % 8) * 4 + (k % 16) / 4;
-                        const u32 word = (within_row >= 8 ? 1 : 0) + (k >= 16 ? 2 : 0);
-                        const float encoded = static_cast<float>(static_cast<i8>(
-                            weight_block[weight_lane * 16 + word * 4 + k % 4]));
-                        extra += encoded * residuals[index * columns + block * 32 + k];
-                    }
-                    value += extra;
-                }
-                sum[i] += (i < 2 ? weight0 : weight1) * value;
-            }
-        }
+        Int8Activation activation;
+        int8_activation_block(digits, activation_scales, flags,
+                              token_base / 8 * blocks + block, lane, activation);
+        int8_accumulate_block(weights, weight_scales, residuals, activation,
+                             block_x() * blocks + block, columns, block, token_base, lane, sum);
     }
     #pragma unroll
     for (u32 i = 0; i < 4; ++i) {
         const u32 row = row_base + group + (i >= 2 ? 8 : 0);
         const u32 index = token_base + within * 2 + i % 2;
         out[index * rows + row] = sum[i];
+    }
+}
+
+// Two independent full projections reuse every activation digit load.
+// Gating occurs only after both complete F32 dot products are available.
+KERNEL void batch_q8_int8_swiglu(const u8 *gate, const u8 *up, const u8 *digits,
+                                const float *activation_scales, const float *residuals,
+                                const u32 *flags, float *out,
+                                u32 columns, u32 rows, u32 count) {
+    const u32 lane = thread_x() % 32;
+    const u32 group = lane / 4;
+    const u32 within = lane % 4;
+    const u32 row_base = block_x() * 16;
+    const u32 token_base = block_y() * (block_size() / 4) + thread_x() / 32 * 8;
+    const u32 blocks = columns / 32;
+    const u16 *gate_scales = q8_scales(gate, columns, rows);
+    const u16 *up_scales = q8_scales(up, columns, rows);
+    float g[4] = {}, u[4] = {};
+    for (u32 block = 0; block < blocks; ++block) {
+        Int8Activation activation;
+        int8_activation_block(digits, activation_scales, flags,
+                              token_base / 8 * blocks + block, lane, activation);
+        const u32 tile = block_x() * blocks + block;
+        int8_accumulate_block(gate, gate_scales, residuals, activation,
+                             tile, columns, block, token_base, lane, g);
+        int8_accumulate_block(up, up_scales, residuals, activation,
+                             tile, columns, block, token_base, lane, u);
+    }
+    #pragma unroll
+    for (u32 i = 0; i < 4; ++i) {
+        const u32 row = row_base + group + (i >= 2 ? 8 : 0);
+        const u32 index = token_base + within * 2 + i % 2;
+        out[index * rows + row] = (g[i] / (1.0f + exponential(-g[i]))) * u[i];
     }
 }

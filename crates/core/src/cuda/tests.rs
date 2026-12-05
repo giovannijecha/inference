@@ -172,6 +172,24 @@ fn aligned_tiles_match_the_scalar_projection() {
         }
         d.project(&matrix, &input, &mut output, count).unwrap();
         close(&download(&output, expected.len()), &expected, 5e-5);
+        let mut gate = d.scratch(expected.len()).unwrap();
+        let mut up = d.scratch(expected.len()).unwrap();
+        d.project(&matrix, &input, &mut up, count).unwrap();
+        d.swiglu(&mut output, &up, expected.len()).unwrap();
+        d.gated_projection(
+            [&matrix, &matrix],
+            &input,
+            &mut gate,
+            &mut up,
+            count,
+            expected.len(),
+        )
+        .unwrap();
+        close(
+            &download(&gate, expected.len()),
+            &download(&output, expected.len()),
+            0.0,
+        );
     }
 }
 
