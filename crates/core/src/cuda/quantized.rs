@@ -22,6 +22,10 @@ impl Cuda {
             } else {
                 count.next_multiple_of(8)
             };
+            if count >= 64 {
+                return launch!(self, PackQuantizedTokens, [dim(tokens), 1, 1], 256;
+                    input.pointer(), digits, scales, flags, dim(columns), dim(count));
+            }
             let items = tokens * (columns / 32);
             launch!(self, PackQuantized, [dim(items).div_ceil(4), 1, 1], 128;
                 input.pointer(), digits, scales, flags, dim(columns), dim(count))
@@ -50,7 +54,9 @@ impl Cuda {
                 capacity,
                 digits: Buffer::new(&self.context, capacity * planes, false)?,
                 scales: self.allocate(groups, false)?,
-                flags: self.allocate(groups, false)?,
+                // One aggregate flag per token fits in a second plane even
+                // for the minimum matrix width of 32 values.
+                flags: self.allocate(groups * 2, false)?,
             }));
         }
         let Some(Packing::Quantized(scratch)) = packing.as_ref() else {

@@ -54,6 +54,7 @@ kernels! {
     BatchQ8Int8SplitK: c"batch_q8_int8_split_k",
     BatchQ8Int8SwiGluSplitK: c"batch_q8_int8_swiglu_split_k",
     PackQuantized: c"pack_quantized_activations",
+    PackQuantizedTokens: c"pack_quantized_tokens",
     BatchQuantized: c"batch_q8_quantized",
     BatchQuantizedFull: c"batch_q8_quantized_full",
     BatchQuantizedTiled16: c"batch_q8_quantized_tiled16",

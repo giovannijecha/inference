@@ -136,6 +136,7 @@ struct QuantizedFullActivation {
     bool correction;
 };
 
+template<bool Check = true>
 DEVICE void quantized_full_activation(const u8 *digits, const float *scales,
                                       const u32 *flags, u32 tile, u32 lane,
                                       QuantizedFullActivation &activation) {
@@ -148,10 +149,12 @@ DEVICE void quantized_full_activation(const u8 *digits, const float *scales,
     const u32 item = tile * 8 + (lane % 4) * 2;
     activation.scale[0] = scales[item];
     activation.scale[1] = scales[item + 1];
-    activation.flag[0] = flags[item];
-    activation.flag[1] = flags[item + 1];
-    activation.correction = int8_warp_any(activation.flag[0] != 0 ||
-                                           activation.flag[1] != 0);
+    if (Check) {
+        activation.flag[0] = flags[item];
+        activation.flag[1] = flags[item + 1];
+        activation.correction = int8_warp_any(activation.flag[0] != 0 ||
+                                              activation.flag[1] != 0);
+    }
 }
 
 DEVICE void quantized_full_accumulate(const u8 *weights, const u16 *weight_scales,

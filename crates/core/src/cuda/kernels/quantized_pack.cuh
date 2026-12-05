@@ -93,6 +93,20 @@ DEVICE void qpack_store_vector(float value, u32 index, u8 *digits, float *scales
     }
 }
 
+DEVICE void qpack_store_batch(const Q16Code &code, u32 token, u32 block,
+                              u32 blocks, u32 lane, u8 *digits,
+                              float *scales, u32 *flags) {
+    const u32 tile = token / 8 * blocks + block;
+    const u32 target_lane = token % 8 * 4 + lane % 16 / 4;
+    const u32 byte = (lane >= 16 ? 4 : 0) + lane % 4;
+    digits[tile * 512 + target_lane * 16 + byte] = code.low;
+    digits[tile * 512 + target_lane * 16 + 8 + byte] = code.high;
+    if (lane == 0) {
+        scales[tile * 8 + token % 8] = code.scale;
+        flags[tile * 8 + token % 8] = code.unsafe;
+    }
+}
+
 // Launch 128 or 256 threads. For count=1, grid.x=ceil(blocks/warps), digits
 // are row-major low32/high32 and scales/flags have blocks entries. Otherwise
 // grid.x=ceil(count.next_multiple_of(8)*blocks/warps); digits are
@@ -109,33 +123,47 @@ KERNEL void pack_quantized_activations(const float *input, u8 *digits,
     const u32 token = item / blocks;
     const u32 block = item % blocks;
     if (token >= count) {
-        const u32 tile = (token / 8 * blocks + block) * 512;
-        const u32 target_lane = token % 8 * 4 + lane % 16 / 4;
-        const u32 byte = (lane >= 16 ? 4 : 0) + lane % 4;
-        digits[tile + target_lane * 16 + byte] = 0;
-        digits[tile + target_lane * 16 + 8 + byte] = 0;
-        if (lane == 0) {
-            const u32 output = (token / 8 * blocks + block) * 8 + token % 8;
-            scales[output] = 0.0f;
-            flags[output] = 0;
-        }
+        qpack_store_batch(Q16Code{}, token, block, blocks, lane, digits, scales, flags);
         return;
     }
     const Q16Code code = qpack_vector_value(input[token * columns + block * 32 + lane]);
     if (count == 1) {
         digits[block * 64 + lane] = code.low;
         digits[block * 64 + 32 + lane] = code.high;
+        if (lane == 0) {
+            scales[block] = code.scale;
+            flags[block] = code.unsafe;
+        }
     } else {
-        const u32 tile = (token / 8 * blocks + block) * 512;
-        const u32 target_lane = token % 8 * 4 + lane % 16 / 4;
-        const u32 byte = (lane >= 16 ? 4 : 0) + lane % 4;
-        digits[tile + target_lane * 16 + byte] = code.low;
-        digits[tile + target_lane * 16 + 8 + byte] = code.high;
+        qpack_store_batch(code, token, block, blocks, lane, digits, scales, flags);
     }
-    if (lane == 0) {
-        const u32 output = count == 1 ? block
-            : (token / 8 * blocks + block) * 8 + token % 8;
-        scales[output] = code.scale;
-        flags[output] = code.unsafe;
+}
+
+// One CTA encodes a token and publishes whether any of its blocks require
+// the original-F32 correction. The flag tail follows all per-block flags.
+// Aligned tiled consumers can select their branch once, before the K loop.
+KERNEL void pack_quantized_tokens(const float *input, u8 *digits,
+                                 float *scales, u32 *flags,
+                                 u32 columns, u32 count) {
+    SHARED u32 exceptional[8];
+    const u32 padded = (count + 7) / 8 * 8;
+    const u32 blocks = columns / 32;
+    const u32 token = block_x();
+    const u32 lane = thread_x() % 32;
+    const u32 warp = thread_x() / 32;
+    const u32 warps = block_size() / 32;
+    u32 unsafe = 0;
+    for (u32 block = warp; block < blocks; block += warps) {
+        const Q16Code code = token < count
+            ? qpack_vector_value(input[token * columns + block * 32 + lane])
+            : Q16Code{};
+        qpack_store_batch(code, token, block, blocks, lane, digits, scales, flags);
+        unsafe |= code.unsafe;
+    }
+    if (lane == 0) exceptional[warp] = unsafe;
+    barrier();
+    if (thread_x() == 0) {
+        for (u32 w = 0; w < warps; ++w) unsafe |= exceptional[w];
+        flags[padded * blocks + token] = unsafe;
     }
 }

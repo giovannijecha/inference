@@ -12,6 +12,7 @@ DEVICE void qtile_dot(const u32 a[4], const QuantizedFullActivation &activation,
         fixed[i] = static_cast<float>(high[i] * 256 + low[i]);
 }
 
+template<bool Check>
 DEVICE void qtile_apply(const u8 *weight_block, const float *input,
                         const QuantizedFullActivation &activation,
                         const float weight_scale[2], const float fixed[4],
@@ -19,7 +20,7 @@ DEVICE void qtile_apply(const u8 *weight_block, const float *input,
                         u32 lane, float sum[4]) {
     const u32 group = lane / 4;
     const u32 within = lane % 4;
-    if (!activation.correction) {
+    if (!Check || !activation.correction) {
         #pragma unroll
         for (u32 i = 0; i < 4; ++i)
             sum[i] += weight_scale[i >= 2] *
@@ -41,7 +42,8 @@ DEVICE void qtile_apply(const u8 *weight_block, const float *input,
 // Every warp computes 32 rows x 16 tokens (two A groups x two B groups).
 // Select only when rows%32==0 and count%(threads/2)==0. Launch 128 or 256
 // threads, grid (rows/32, count/(threads/2), 1).
-KERNEL void batch_q8_quantized_tiled(
+template<bool Check>
+DEVICE void quantized_tiled32(
     const u8 *weights, const u16 *weight_scales, const float *input, const u8 *digits,
     const float *activation_scales, const u32 *flags, float *out,
     u32 columns, u32 rows, u32 count) {
@@ -70,13 +72,13 @@ KERNEL void batch_q8_quantized_tiled(
         for (u32 tokens_tile = 0; tokens_tile < 2; ++tokens_tile) {
             QuantizedFullActivation activation;
             const u32 tile = (token_base / 8 + tokens_tile) * blocks + block;
-            quantized_full_activation(digits, activation_scales, flags,
+            quantized_full_activation<Check>(digits, activation_scales, flags,
                                       tile, lane, activation);
             #pragma unroll
             for (u32 rows_tile = 0; rows_tile < 2; ++rows_tile) {
                 float fixed[4];
                 qtile_dot(a[rows_tile], activation, fixed);
-                qtile_apply(weight_block[rows_tile], input, activation,
+                qtile_apply<Check>(weight_block[rows_tile], input, activation,
                             weight_scale[rows_tile], fixed, columns, block,
                             token_base + tokens_tile * 8, lane,
                             sum[rows_tile][tokens_tile]);
@@ -99,7 +101,8 @@ KERNEL void batch_q8_quantized_tiled(
 
 // Lower-register comparison: one A group x two B groups per warp. Select
 // rows%16==0 and count%(threads/2)==0, grid (rows/16,count/(threads/2),1).
-KERNEL void batch_q8_quantized_tiled16(
+template<bool Check>
+DEVICE void quantized_tiled16(
     const u8 *weights, const u16 *weight_scales, const float *input, const u8 *digits,
     const float *activation_scales, const u32 *flags, float *out,
     u32 columns, u32 rows, u32 count) {
@@ -123,11 +126,11 @@ KERNEL void batch_q8_quantized_tiled16(
         #pragma unroll
         for (u32 tokens_tile = 0; tokens_tile < 2; ++tokens_tile) {
             QuantizedFullActivation activation;
-            quantized_full_activation(digits, activation_scales, flags,
+            quantized_full_activation<Check>(digits, activation_scales, flags,
                 (token_base / 8 + tokens_tile) * blocks + block, lane, activation);
             float fixed[4];
             qtile_dot(a, activation, fixed);
-            qtile_apply(weight_block, input, activation, weight_scale, fixed,
+            qtile_apply<Check>(weight_block, input, activation, weight_scale, fixed,
                         columns, block, token_base + tokens_tile * 8, lane,
                         sum[tokens_tile]);
         }
@@ -146,7 +149,8 @@ KERNEL void batch_q8_quantized_tiled16(
 // Fused gate/up over 16 rows x 16 tokens/warp, reusing two B fragments for
 // both matrices. Select rows%16==0 and count%(threads/2)==0; launch 128 or
 // 256 threads, grid (rows/16, count/(threads/2), 1).
-KERNEL void batch_q8_quantized_swiglu_tiled(
+template<bool Check>
+DEVICE void quantized_swiglu_tiled(
     const u8 *gate, const u8 *up, const u16 *gate_scales, const u16 *up_scales, const float *input,
     const u8 *digits, const float *activation_scales, const u32 *flags,
     float *out, u32 columns, u32 rows, u32 count) {
@@ -177,15 +181,15 @@ KERNEL void batch_q8_quantized_swiglu_tiled(
         #pragma unroll
         for (u32 tokens_tile = 0; tokens_tile < 2; ++tokens_tile) {
             QuantizedFullActivation activation;
-            quantized_full_activation(digits, activation_scales, flags,
+            quantized_full_activation<Check>(digits, activation_scales, flags,
                 (token_base / 8 + tokens_tile) * blocks + block, lane, activation);
             float gate_fixed[4], up_fixed[4];
             qtile_dot(gate_a, activation, gate_fixed);
             qtile_dot(up_a, activation, up_fixed);
-            qtile_apply(gate_block, input, activation, gate_scale, gate_fixed,
+            qtile_apply<Check>(gate_block, input, activation, gate_scale, gate_fixed,
                         columns, block, token_base + tokens_tile * 8, lane,
                         g[tokens_tile]);
-            qtile_apply(up_block, input, activation, up_scale, up_fixed,
+            qtile_apply<Check>(up_block, input, activation, up_scale, up_fixed,
                         columns, block, token_base + tokens_tile * 8, lane,
                         u[tokens_tile]);
         }
@@ -201,4 +205,50 @@ KERNEL void batch_q8_quantized_swiglu_tiled(
                 (gate_value / (1.0f + exponential(-gate_value))) * u[tokens_tile][i];
         }
     }
+}
+
+// All tiled launches consume multiples of 64 already-packed tokens. Every
+// warp owns 16 complete tokens and decides uniformly once. The checked
+// variant still uses the original per-block flags and F32 values.
+DEVICE bool qtile_requires_correction(const u32 *flags, u32 columns, u32 count) {
+    const u32 token_base = block_y() * (block_size() / 2) + thread_x() / 32 * 16;
+    const u32 lane = thread_x() % 32;
+    const u32 *token_flags = flags + count * (columns / 32);
+    return int8_warp_any(lane < 16 && token_flags[token_base + lane] != 0);
+}
+
+KERNEL void batch_q8_quantized_tiled(
+    const u8 *weights, const u16 *weight_scales, const float *input, const u8 *digits,
+    const float *scales, const u32 *flags, float *out,
+    u32 columns, u32 rows, u32 count) {
+    if (qtile_requires_correction(flags, columns, count))
+        quantized_tiled32<true>(weights, weight_scales, input, digits, scales, flags,
+                                out, columns, rows, count);
+    else
+        quantized_tiled32<false>(weights, weight_scales, input, digits, scales, flags,
+                                 out, columns, rows, count);
+}
+
+KERNEL void batch_q8_quantized_tiled16(
+    const u8 *weights, const u16 *weight_scales, const float *input, const u8 *digits,
+    const float *scales, const u32 *flags, float *out,
+    u32 columns, u32 rows, u32 count) {
+    if (qtile_requires_correction(flags, columns, count))
+        quantized_tiled16<true>(weights, weight_scales, input, digits, scales, flags,
+                                out, columns, rows, count);
+    else
+        quantized_tiled16<false>(weights, weight_scales, input, digits, scales, flags,
+                                 out, columns, rows, count);
+}
+
+KERNEL void batch_q8_quantized_swiglu_tiled(
+    const u8 *gate, const u8 *up, const u16 *gate_scales, const u16 *up_scales,
+    const float *input, const u8 *digits, const float *scales, const u32 *flags,
+    float *out, u32 columns, u32 rows, u32 count) {
+    if (qtile_requires_correction(flags, columns, count))
+        quantized_swiglu_tiled<true>(gate, up, gate_scales, up_scales, input, digits,
+                                     scales, flags, out, columns, rows, count);
+    else
+        quantized_swiglu_tiled<false>(gate, up, gate_scales, up_scales, input, digits,
+                                      scales, flags, out, columns, rows, count);
 }

@@ -132,36 +132,46 @@ fn two_component_exceptional_blocks_keep_f32_and_nonfinite_inputs() {
     let d = Cuda::open(0, CudaCompute::Q16).unwrap();
     let _guard = d.enter().unwrap();
     let columns = 32;
-    let rows = 16;
-    let bytes: Vec<_> = (0..rows)
-        .flat_map(|row| {
-            0x3c00_u16
-                .to_le_bytes()
-                .into_iter()
-                .chain((0..columns).map(move |column| u8::from(column == row)))
-        })
-        .collect();
-    let matrix = d
-        .matrix(WeightType::Q8_0, columns, rows, bytes.clone())
-        .unwrap();
-    for count in [1, 32] {
-        let mut source = vec![0.0; count * columns];
-        for row in source.chunks_exact_mut(columns) {
-            row[..4].copy_from_slice(&[f32::MAX, 1e-30, -f32::from_bits(1), 1.0]);
+    for rows in [16, 32] {
+        let bytes: Vec<_> = (0..rows)
+            .flat_map(|row| {
+                0x3c00_u16
+                    .to_le_bytes()
+                    .into_iter()
+                    .chain((0..columns).map(move |column| u8::from(column == row)))
+            })
+            .collect();
+        let matrix = d
+            .matrix(WeightType::Q8_0, columns, rows, bytes.clone())
+            .unwrap();
+        for count in [1, 32, 64, 65, 128] {
+            let mut source = vec![0.0; count * columns];
+            // Exercise both checked and unchecked token tiles, including
+            // the final tile and padded token shapes.
+            for token in [0, count - 1] {
+                source[token * columns..][..4].copy_from_slice(&[
+                    f32::MAX,
+                    1e-30,
+                    -f32::from_bits(1),
+                    1.0,
+                ]);
+            }
+            let input = d.projection_input(columns, count).unwrap();
+            input.upload_f32(&source).unwrap();
+            let mut output = d.scratch(count * rows).unwrap();
+            d.project(&matrix, &input, &mut output, count).unwrap();
+            close(
+                &download(&output, count * rows),
+                &scalar(&bytes, &source, columns, rows),
+                0.0,
+            );
+            source[0] = f32::NAN;
+            input.upload_f32(&source).unwrap();
+            d.project(&matrix, &input, &mut output, count).unwrap();
+            let actual = download(&output, count * rows);
+            assert!(actual[..rows].iter().all(|x| !x.is_finite()));
+            assert!(actual[rows..].iter().all(|x| x.is_finite()));
         }
-        let input = d.projection_input(columns, count).unwrap();
-        input.upload_f32(&source).unwrap();
-        let mut output = d.scratch(count * rows).unwrap();
-        d.project(&matrix, &input, &mut output, count).unwrap();
-        close(
-            &download(&output, count * rows),
-            &scalar(&bytes, &source, columns, rows),
-            0.0,
-        );
-        source[0] = f32::NAN;
-        input.upload_f32(&source).unwrap();
-        d.project(&matrix, &input, &mut output, count).unwrap();
-        assert!(download(&output, rows).iter().all(|x| !x.is_finite()));
     }
 }
 
