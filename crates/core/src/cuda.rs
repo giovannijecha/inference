@@ -15,11 +15,13 @@ mod projections;
 mod quantized;
 mod scale_plane;
 mod scale_stage;
+mod weights;
 
 use std::sync::{Arc, Mutex};
 
 use buffer::Buffer;
 use context::Context;
+use weights::{MatrixStorage, WeightBatch};
 
 use crate::{CudaCompute, DeviceMemory, Result, ops::WeightType};
 
@@ -28,6 +30,7 @@ pub(crate) struct Cuda {
     packing: Mutex<Option<Packing>>,
     compute: CudaCompute,
     scale_scratch: Mutex<Option<Box<Buffer>>>,
+    pending_weights: Mutex<Option<Box<WeightBatch>>>,
 }
 
 impl Cuda {
@@ -37,6 +40,7 @@ impl Cuda {
             packing: Mutex::new(None),
             compute,
             scale_scratch: Mutex::new(None),
+            pending_weights: Mutex::new(None),
         })
     }
 
@@ -73,7 +77,7 @@ struct ActivationPacking {
 }
 
 pub(crate) struct Matrix {
-    data: Buffer,
+    data: MatrixStorage,
     kind: WeightType,
     columns: usize,
     rows: usize,

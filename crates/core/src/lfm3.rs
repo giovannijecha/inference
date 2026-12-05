@@ -38,6 +38,7 @@ impl<D: Ops> Network<D> {
     pub(crate) fn load(mut gguf: Gguf, vocab: usize, device: D) -> Result<Self> {
         let guard = device.enter()?;
         let config = Config::read(&gguf)?;
+        device.begin_weights()?;
         let width = config.width;
         let hidden = config.hidden;
         let embedding = matrix(&device, &mut gguf, "token_embd.weight", width, vocab)?;
@@ -75,6 +76,7 @@ impl<D: Ops> Network<D> {
             });
         }
         gguf.finish()?;
+        device.finish_weights()?;
         drop(guard);
         Ok(Self {
             pool: Default::default(),

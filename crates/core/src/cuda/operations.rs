@@ -96,6 +96,14 @@ impl Ops for Cuda {
         graph.launch_default()
     }
 
+    fn begin_weights(&self) -> Result<()> {
+        self.begin_weight_batch()
+    }
+
+    fn finish_weights(&self) -> Result<()> {
+        self.finish_weight_batch()
+    }
+
     fn matrix(
         &self,
         kind: WeightType,
@@ -103,41 +111,7 @@ impl Ops for Cuda {
         rows: usize,
         bytes: Vec<u8>,
     ) -> Result<Matrix> {
-        let row_bytes = kind
-            .row_bytes(columns)
-            .ok_or_else(|| Error::invalid("CUDA matrix width"))?;
-        require(row_bytes.checked_mul(rows) == Some(bytes.len()))?;
-        let raw = Buffer::new(&self.context, bytes.len(), false)?;
-        raw.upload_bytes(&bytes)?;
-        let (data, compressed_scales) = if kind == WeightType::Q8_0 {
-            let padded = rows.next_multiple_of(16);
-            let plane = super::scale_plane::encode_scales(&bytes, columns, rows)?;
-            let compressed = u32::from_le_bytes(plane[..4].try_into().expect("scale header")) == 1;
-            let coefficient_bytes = padded
-                .checked_mul(columns)
-                .ok_or_else(|| Error::invalid("CUDA packed matrix size"))?;
-            let packed_len = coefficient_bytes
-                .checked_add(plane.len())
-                .ok_or_else(|| Error::invalid("CUDA packed matrix size"))?;
-            let packed = Buffer::new(&self.context, packed_len, false)?;
-            packed
-                .view(coefficient_bytes / 4, plane.len() / 4)?
-                .upload_bytes(&plane)?;
-            let tiles = padded / 16 * (columns / 32);
-            let grid = [dim(tiles).div_ceil(8).min(65_535), 1, 1];
-            launch!(self, PackQ8, grid, 256; raw.pointer(), packed.pointer(), dim(columns), dim(rows))?;
-            self.context.synchronize()?;
-            (packed, compressed)
-        } else {
-            (raw, false)
-        };
-        Ok(Matrix {
-            data,
-            kind,
-            columns,
-            rows,
-            compressed_scales,
-        })
+        self.load_matrix(kind, columns, rows, bytes)
     }
 
     fn vector(&self, values: Vec<f32>) -> Result<Buffer> {

@@ -121,6 +121,13 @@ pub(crate) trait Ops: Sized {
     }
     fn reset_conv(&self, history: &mut Self::Conv) -> Result<()>;
 
+    fn begin_weights(&self) -> Result<()> {
+        Ok(())
+    }
+    fn finish_weights(&self) -> Result<()> {
+        Ok(())
+    }
+
     fn matrix(
         &self,
         kind: WeightType,
