@@ -256,6 +256,64 @@ fn normalized_vector_encoding_matches_separate_packing() {
 
 #[test]
 #[ignore = "requires a compute capability 12.0 CUDA device"]
+fn wide_single_row_norm_preserves_f32_and_its_encoding() {
+    let d = Cuda::open(0, CudaCompute::Q16).unwrap();
+    let _guard = d.enter().unwrap();
+    let width = 2048;
+    let source = values(width, 23);
+    let branch = values(width, 31);
+    let weights = values(width, 34);
+    let mut input = d.vector(source.clone()).unwrap();
+    let mut device_branch = d.vector(branch.clone()).unwrap();
+    let norm = d.vector(weights.clone()).unwrap();
+    let mut output = d.normalized_input(width, 1).unwrap();
+    let mut expected = vec![0.0; width];
+    crate::cpu::rms_norm(&source, &weights, 1e-5, &mut expected);
+    d.norm(&input, 0..1, &norm, 1e-5, &mut output).unwrap();
+    close(&download(&output, width), &expected, 3e-6);
+    let mut normalized_branch = vec![0.0; width];
+    crate::cpu::rms_norm(&branch, &weights, 1e-5, &mut normalized_branch);
+    let combined: Vec<_> = source
+        .iter()
+        .zip(&normalized_branch)
+        .map(|(a, b)| a + b)
+        .collect();
+    crate::cpu::rms_norm(&combined, &weights, 1e-5, &mut expected);
+    d.residual_norm(
+        &mut input,
+        &mut device_branch,
+        [&norm, &norm],
+        1e-5,
+        1,
+        &mut output,
+    )
+    .unwrap();
+    close(&download(&input, width), &combined, 3e-6);
+    let actual = download(&output, width);
+    close(&actual, &expected, 3e-6);
+    let matrix = d
+        .matrix(
+            WeightType::Q8_0,
+            width,
+            32,
+            encoded(WeightType::Q8_0, width, 32),
+        )
+        .unwrap();
+    let plain = d.projection_input(width, 1).unwrap();
+    plain.upload_f32(&actual).unwrap();
+    let mut fused_result = d.scratch(32).unwrap();
+    let mut plain_result = d.scratch(32).unwrap();
+    d.project(&matrix, &output, &mut fused_result, 1).unwrap();
+    d.project(&matrix, &plain, &mut plain_result, 1).unwrap();
+    close(
+        &download(&fused_result, 32),
+        &download(&plain_result, 32),
+        0.0,
+    );
+}
+
+#[test]
+#[ignore = "requires a compute capability 12.0 CUDA device"]
 fn gated_vector_encodes_its_complete_f32_output() {
     let d = Cuda::open(0, CudaCompute::Q16).unwrap();
     let _guard = d.enter().unwrap();

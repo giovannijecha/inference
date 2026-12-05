@@ -8,6 +8,14 @@ use super::{
 use crate::{Error, Result};
 use std::ops::Range;
 
+fn quantized_norm_threads(width: usize, count: usize) -> u32 {
+    if count == 1 && width >= 1024 {
+        1024
+    } else {
+        256
+    }
+}
+
 impl Cuda {
     pub(super) fn producer_encoding(
         &self,
@@ -40,7 +48,7 @@ impl Cuda {
         )?;
         if self.quant_planes() != 0 {
             let [digits, scales, flags] = self.producer_encoding(output, width, rows.len())?;
-            launch!(self, NormQ16, [dim(rows.len()), 1, 1], 256;
+            launch!(self, NormQ16, [dim(rows.len()), 1, 1], quantized_norm_threads(width, rows.len());
                 input.pointer(), weights.pointer(), output.pointer(), digits, scales, flags,
                 dim(width), dim(rows.start), epsilon)
         } else {
@@ -69,7 +77,7 @@ impl Cuda {
         )?;
         if self.quant_planes() != 0 {
             let [digits, scales, flags] = self.producer_encoding(normalized, width, count)?;
-            launch!(self, ResidualNormQ16, [dim(count), 1, 1], 256;
+            launch!(self, ResidualNormQ16, [dim(count), 1, 1], quantized_norm_threads(width, count);
                 input.pointer(), branch.pointer(), weights[0].pointer(), weights[1].pointer(),
                 normalized.pointer(), digits, scales, flags, dim(width), epsilon)
         } else {
