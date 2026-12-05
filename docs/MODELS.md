@@ -75,8 +75,11 @@ it does not fetch or convert weights.
 - At most 1,024 session tokens and a 256 MiB KV budget. The input and requested
   output must fit the selected context. A checkpoint's training context does
   not override these engine limits.
-- F32 activations and KV state; raw UTF-8 byte-BPE input and greedy generation.
-  No automatic BOS or chat template, and no interpretation of control markers.
+- F32 reference activations and KV state. The explicit CUDA Q16 profile
+  encodes Q8_0 projection inputs using block-scaled fixed-point values,
+  while retaining F32 sequence state and logits. Raw UTF-8 byte-BPE input
+  and greedy generation; no automatic BOS or chat template and no
+  interpretation of control markers.
 - Text only. CUDA is restricted to the verified LFM3 profile and device
   capability. No vision, tool execution, or model serving.
 

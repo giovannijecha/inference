@@ -16,10 +16,11 @@ and deterministic text generation with two verified GGUF checkpoints:
 | [LFM3-1.7B](docs/MODELS.md#lfm3-17b) | Q8_0 | Scalar, accelerated AVX2, native CUDA |
 | [Qwen3-0.6B](docs/MODELS.md#qwen3-06b) | Q8_0 | Scalar |
 
-Both CPU checkpoints have been verified on Windows x86-64 and Linux x86-64
-under WSL. CUDA has been checked on Windows x86-64 on compute capability
-12.0. Compatibility is specific to the documented artifacts and configurations,
-not every model packaged in GGUF.
+Both CPU checkpoints and the LFM3 CUDA profiles have been verified on
+Windows x86-64 and in native Linux x86-64 executables under WSL, on compute
+capability 12.0 for CUDA. The WSL check used PTX generated through the
+local Windows Clang NVPTX compiler. Compatibility is specific to the
+documented artifacts and configurations, not every model packaged in GGUF.
 
 ## Quick start
 
@@ -56,6 +57,13 @@ The CPU-only build does not require either. CUDA placement is explicit:
 ```sh
 cargo run --release --locked --offline -p inference-cli --features cuda -- run "/path/to/LFM3-1.7B-Q8_0.gguf" "The capital of Italy is" --device cuda --max-new-tokens 8 --context 128
 ```
+
+CUDA defaults to the strict F32 activation profile. Select
+`--cuda-compute q16` explicitly for the measured, block-scaled 16-bit
+fixed-point projection profile. Both profiles keep the original Q8_0
+weights and F32 sequence state and logits; exceptional Q16 blocks are
+evaluated using their original F32 inputs on the GPU. There is no implicit
+CPU placement fallback.
 
 ## Design
 

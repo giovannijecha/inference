@@ -1,10 +1,10 @@
-# CPU performance
+# Performance
 
 Measure the actual execution workload and validate the generated result
 before comparing speed. The included benchmark runs the same shared model
 and generation path as the CLI.
 
-## Reproduce
+## CPU reproduction
 
 Use the pinned [LFM3-1.7B Q8_0](MODELS.md#lfm3-17b) checkpoint, a native Rust
 1.95 toolchain, and an x86-64 CPU with AVX2 and F16C. Select an available
@@ -26,7 +26,7 @@ loopback process, one compute thread, the same artifact and inputs, F32 KV,
 and greedy generation. It is not needed for the native measurements or
 normal inference.
 
-## Initial measurements
+## CPU measurements
 
 Measured on 2026-12-05 using the engine source of the initial public
 snapshot, on a Windows x86-64 system with an Intel Core Ultra 9 275HX and
@@ -63,3 +63,75 @@ These measurements describe one CPU, one thread, one quantization, and
 short populated contexts. They do not characterize GPU inference, other
 processors, longer contexts, or general model quality. Re-measure on the
 target hardware rather than extrapolating these results.
+
+## CUDA reproduction
+
+The CUDA build requires the native driver and the NVPTX-enabled compiler
+described in the [README](../README.md). Select the explicit Q16 profile for
+the following measurements. Run the two workload groups independently:
+
+```sh
+cargo run --release --locked --offline -p inference-core --example cpu_bench --features cuda -- "/path/to/LFM3-1.7B-Q8_0.gguf" --device cuda --cuda-compute q16 --cpu all --context 512 --workload short --repeat 9 --cuda-warmups 8 --cuda-idle-ms 20000
+cargo run --release --locked --offline -p inference-core --example cpu_bench --features cuda -- "/path/to/LFM3-1.7B-Q8_0.gguf" --device cuda --cuda-compute q16 --cpu all --context 512 --workload sliding --repeat 9 --cuda-warmups 8 --cuda-idle-ms 20000
+```
+
+The short workloads contain 32 or 128 populated input tokens and eight
+generated IDs; the sliding workloads contain 256 or 384 input tokens and
+64 generated IDs. The context capacity is 512 in every case. Each sample
+evaluates fresh session state with no prompt-cache reuse. A repeated
+shape may reuse a captured CUDA compute schedule, not input processing
+results. Eight full-shape warmups precede the nine measured repetitions.
+The optional fixed idle interval precedes each engine load and each
+shape warmup, outside measured intervals, to limit thermal carryover.
+
+## CUDA measurements
+
+Measured on 2026-12-05 on an NVIDIA GeForce RTX 5070 Ti Laptop GPU
+(compute capability 12.0, driver 621.24), Windows x86-64, Intel Core
+Ultra 9 275HX, native Rust 1.95.0 and Clang 22 NVPTX/PTX 8.7. The laptop
+was connected to AC power in its normal Performance mode; clocks and power
+limits were not overridden. Both independent campaigns used the same
+LFM3-1.7B Q8_0 GGUF, explicit Q16 projection profile, eight warmups,
+20-second idle intervals and nine measurements per shape. No sample was
+discarded. The measured GPU temperature peaked at 76.44 °C.
+
+| Campaign | Input tokens | New IDs | Prefill (ms) | TTFT (ms) | Decode (tok/s) | Peak resident (MiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| A | 32 | 8 | 8.58 [8.08–8.71] | 8.68 [8.19–8.82] | 246.67 [246.16–297.42] | 419.9 |
+| A | 128 | 8 | 11.47 [10.77–11.56] | 11.55 [10.83–11.63] | 245.17 [244.90–294.72] | 419.9 |
+| A | 256 | 64 | 18.88 [18.81–19.60] | 18.98 [18.91–19.71] | 244.81 [244.48–244.94] | 419.9 |
+| A | 384 | 64 | 26.09 [25.85–26.39] | 26.17 [25.95–26.55] | 244.63 [244.14–244.75] | 419.9 |
+| B | 32 | 8 | 8.55 [8.06–8.59] | 8.66 [8.28–8.72] | 246.59 [245.01–297.28] | 419.7 |
+| B | 128 | 8 | 11.44 [10.82–11.52] | 11.56 [10.88–11.59] | 245.23 [244.74–294.48] | 419.7 |
+| B | 256 | 64 | 18.83 [18.71–19.47] | 18.98 [18.84–19.60] | 244.70 [244.47–244.89] | 419.7 |
+| B | 384 | 64 | 26.02 [25.85–26.34] | 26.11 [25.96–26.47] | 244.52 [244.11–244.76] | 419.7 |
+
+Values are native medians and observed ranges; decode measures the seven
+or 63 intervals between the first and last generated IDs. TTFT includes
+the first ID callback, excluding load and tokenization. The host peak
+resident set is the largest observed process working-set peak.
+
+| Campaign | Workload | Model load (ms) | Model-owned CUDA peak (MiB) | Sampled GPU peak (MiB) |
+|---|---|---:|---:|---:|
+| A | Short | 1067.7 | 1781.8 | 1932 |
+| A | Sliding | 1084.4 | 1800.9 | 1956 |
+| B | Short | 1121.2 | 1781.8 | 1932 |
+| B | Sliding | 1170.2 | 1800.9 | 1956 |
+
+The owned CUDA peak counts the engine's device allocations. The sampled
+GPU peak is a whole-device NVIDIA measurement under WDDM (nominal
+100 ms cadence, variable realized interval), not a guaranteed
+instantaneous process allocation peak. Loading measures the native
+in-process model initialization, separately from inference latency.
+
+Both CUDA profiles passed the fixed 23-snapshot full-logit checks against
+the scalar backend, including sliding-window crossings. The maximum
+observed absolute logit error was `8.5593e-5` in the default F32 profile and
+`0.003324` in Q16; the maximum Q16 crossing difference was `0.001423`.
+Both preserved the expected greedy IDs. Q16 is an explicit approximate
+projection profile, not bitwise F32 or a replacement for the default.
+
+These results describe the pinned checkpoint, tested GPU, compute profile,
+populated workloads, thermal conditioning and repeated-shape execution
+mode only. They do not establish performance on other models, devices,
+longer contexts, cold first-use shapes, or general output quality.

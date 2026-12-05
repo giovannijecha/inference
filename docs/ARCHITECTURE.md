@@ -44,12 +44,17 @@ Only token IDs, validated model framing/metadata, session control and
 explicitly requested full logits cross the
 host boundary. A device or evaluation error is explicit and never changes
 placement; a session whose state may have been partially advanced is invalid.
-CUDA can capture the same single-token recipe as a device graph. Sequence
-position and token IDs are uploaded separately as control data, so replay
-advances the current session rather than replaying fixed tokens. One idle
-workspace may be recycled at the same capacity: convolution history is
-zeroed and KV positions become visible only after being overwritten. Other
-live sessions own distinct allocations. Profiling executes direct launches.
+CUDA can capture the same single-token recipe as a device graph. The Q16
+profile also reuses a captured prefill recipe when a whole-tile shape
+repeats; its first evaluation runs directly. Sequence position and token
+IDs are uploaded separately as control data, so replay advances the current
+session rather than replaying fixed tokens or cached results. Weight
+matrices use bounded immutable arenas; captures use session-owned activation
+encoding storage and are released before their scratch addresses change.
+One idle workspace may be recycled at the same capacity: convolution
+history is zeroed and KV positions become visible only after being
+overwritten. Other live sessions own distinct allocations. Profiling
+executes direct launches.
 
 The library exposes `Model`, `Session`, `Tokenizer`, `Device`, `CpuKernel`,
 `Generation`, and `GenerationEvent` through its public API. The CLI uses
@@ -66,10 +71,21 @@ The packed AVX2 LFM3 path keeps scalar accumulation order. Other accelerated
 selectors remain available for evaluation, including an approximate
 activation path using AVX-VNNI. They are not silently selected as the default.
 
-The CUDA path retains F32 activations and sequence state with the original
-Q8_0 scale and coefficient values. Reduction order can differ from the scalar
-oracle; trained-checkpoint full-logit and exact-ID gates are run alongside
-synthetic operation and session tests.
+CUDA stores the original Q8_0 coefficients and half-scale bits in a
+tile-oriented layout, without weight precision conversion or persistent
+duplicate weight storage. The default F32 profile retains the original F32
+projection inputs, including
+compensated tensor-core arithmetic with F32 residual correction for batches.
+The explicit `q16` profile encodes each 32-value projection input block
+using its F32 maximum magnitude divided by 32,639, nearest-even rounding
+into a signed fixed-point value, and two balanced signed INT8 digit
+planes. The integer dot reconstructs both planes in I32; scaling,
+accumulation, normalization, attention, convolution, KV and logits use
+F32. Blocks outside the supported encoding range use their original F32
+inputs in a GPU correction path. No CPU numerical fallback is used.
+Reduction order can differ from the scalar oracle; the strict and opt-in
+profiles have separate trained-checkpoint full-logit and exact-ID gates,
+alongside synthetic operation and session tests.
 
 ## Extension boundaries
 
