@@ -1,0 +1,23 @@
+# Build outputs and local artifacts
+/target/
+/dist/
+/.tmp/
+/.artifacts/
+/artifacts/
+/test-results/
+/.data/
+/data/
+/models/
+/cache/
+/runtime-bin/
+*.gguf
+*.safetensors
+*.partial
+*.log
+
+# Local environment and credentials
+.env
+.env.*
+*.key
+*.pem
+*.p12

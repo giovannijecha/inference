@@ -1,0 +1,15 @@
+[package]
+name = "inference-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "inference"
+path = "src/main.rs"
+
+[dependencies]
+inference-core = { path = "../core" }
