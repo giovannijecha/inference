@@ -22,26 +22,10 @@ KERNEL void project_swiglu_q8_quantized_gate_partition(
     const u32 row_group = block_x() * 2 + row_tile;
     const u32 group = lane / 4;
     const u32 within = lane % 4;
-    const u32 blocks = columns / 32;
     const u8 *weights = matrix == 0 ? gate : up;
-    const Q8ScalePlane weight_scales = q8_scales(weights, columns, rows);
     float sum0 = 0.0f, sum1 = 0.0f;
-
-    for (u32 block = split; block < blocks; block += splits) {
-        const u32 tile = row_group * blocks + block;
-        u32 b[2][2] = {};
-        if (flags[block] == 0)
-            quantized_vector_load_b(digits, block, within, b);
-        u32 a[4];
-        int8_load4(weights + tile * 512 + lane * 16, a);
-        float dot[2];
-        quantized_vector_dots(a, b, scales, flags, input,
-                              block, within, dot);
-        float weight_scale[2];
-        q8_scale_pair(weight_scales, tile, group, weight_scale);
-        sum0 += weight_scale[0] * dot[0];
-        sum1 += weight_scale[1] * dot[1];
-    }
+    quantized_vector_warp(weights, input, digits, scales, flags, columns, rows,
+                          row_group, lane, split, splits, sum0, sum1);
     sum0 += shuffle_xor(sum0, 1);
     sum0 += shuffle_xor(sum0, 2);
     sum1 += shuffle_xor(sum1, 1);

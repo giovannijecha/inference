@@ -35,3 +35,44 @@ fn long_q16_reductions_preserve_declared_block_arithmetic() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires a compute capability 12.0 CUDA device"]
+fn long_vector_certification_checks_every_assigned_block() {
+    let d = Cuda::open(0, CudaCompute::Q16).unwrap();
+    let _guard = d.enter().unwrap();
+    let (columns, rows) = (4128, 4096);
+    let blocks = columns / 32;
+    let selected = |index| {
+        let mut bytes = Vec::with_capacity(rows * blocks * 34);
+        for _ in 0..rows {
+            for block in 0..blocks {
+                bytes.extend_from_slice(&0x3c00_u16.to_le_bytes());
+                let mut coefficients = [0; 32];
+                coefficients[0] = u8::from(block == index);
+                bytes.extend_from_slice(&coefficients);
+            }
+        }
+        d.matrix(WeightType::Q8_0, columns, rows, bytes).unwrap()
+    };
+    let gate = selected(0);
+    let up = selected(blocks - 1);
+    let mut source = vec![0.0; columns];
+    source[0] = 1.0;
+    source[columns - 32] = 1e30;
+    let input = d.projection_input(columns, 1).unwrap();
+    input.upload_f32(&source).unwrap();
+    let mut output = d.projection_input(rows, 1).unwrap();
+    d.project(&up, &input, &mut output, 1).unwrap();
+    assert_eq!(download(&output, rows), vec![1e30; rows]);
+
+    let mut panel = d.scratch(rows).unwrap();
+    d.gated_projection([&gate, &up], &input, &mut output, &mut panel, 1, rows)
+        .unwrap();
+    let expected = 1e30_f32 / (1.0 + (-1.0_f32).exp());
+    assert!(
+        download(&output, rows)
+            .iter()
+            .all(|value| (value - expected).abs() < 1e-6 * expected)
+    );
+}

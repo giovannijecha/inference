@@ -34,11 +34,12 @@ DEVICE void quantized_vector_load_b(const u8 *digits, u32 block,
     }
 }
 
+template<bool Check = true>
 DEVICE void quantized_vector_dots(const u32 a[4], const u32 b[2][2],
                                   const float *scales, const u32 *flags,
                                   const float *input, u32 block, u32 within,
                                   float result[2]) {
-    if (flags[block] != 0) {
+    if (Check && flags[block] != 0) {
         result[0] = quantized_vector_exact(a, input, block, within, 0);
         result[1] = quantized_vector_exact(a, input, block, within, 1);
         return;
@@ -55,6 +56,50 @@ DEVICE void quantized_vector_dots(const u32 a[4], const u32 b[2][2],
     result[1] = static_cast<float>(dot[1][1] * 256 + dot[1][0]) * scales[block];
 }
 
+template<bool Check>
+DEVICE void quantized_vector_accumulate(
+    const u8 *weights, const float *input, const u8 *digits,
+    const float *scales, const u32 *flags, u32 columns, u32 rows,
+    u32 row_group, u32 lane, u32 split, u32 stride,
+    float &sum0, float &sum1) {
+    const u32 blocks = columns / 32;
+    const Q8ScalePlane weight_scales = q8_scales(weights, columns, rows);
+    for (u32 block = split; block < blocks; block += stride) {
+        const u32 tile = row_group * blocks + block;
+        u32 a[4];
+        int8_load4(weights + tile * 512 + lane * 16, a);
+        u32 b[2][2] = {};
+        if (!Check || flags[block] == 0)
+            quantized_vector_load_b(digits, block, lane % 4, b);
+        float dot[2];
+        quantized_vector_dots<Check>(a, b, scales, flags, input,
+                                      block, lane % 4, dot);
+        float weight_scale[2];
+        q8_scale_pair(weight_scales, tile, lane / 4, weight_scale);
+        sum0 += weight_scale[0] * dot[0];
+        sum1 += weight_scale[1] * dot[1];
+    }
+}
+
+// Certify the K blocks assigned to this warp once. If any block needs the
+// original F32 input, the checked loop keeps the per-block correction.
+DEVICE void quantized_vector_warp(
+    const u8 *weights, const float *input, const u8 *digits,
+    const float *scales, const u32 *flags, u32 columns, u32 rows,
+    u32 row_group, u32 lane, u32 split, u32 stride,
+    float &sum0, float &sum1) {
+    u32 unsafe = 0;
+    for (u32 block = split + lane * stride; block < columns / 32;
+         block += 32 * stride)
+        unsafe |= flags[block];
+    if (qpack_warp_or(unsafe) != 0)
+        quantized_vector_accumulate<true>(weights, input, digits, scales, flags,
+            columns, rows, row_group, lane, split, stride, sum0, sum1);
+    else
+        quantized_vector_accumulate<false>(weights, input, digits, scales, flags,
+            columns, rows, row_group, lane, split, stride, sum0, sum1);
+}
+
 DEVICE void quantized_vector_tile(const u8 *weights, const float *input,
                                   const u8 *digits, const float *scales,
                                   const u32 *flags, float *out,
@@ -67,22 +112,9 @@ DEVICE void quantized_vector_tile(const u8 *weights, const float *input,
     const u32 group = lane / 4;
     const u32 within = lane % 4;
     const u32 row_base = row_group * 16;
-    const u32 blocks = columns / 32;
-    const Q8ScalePlane weight_scales = q8_scales(weights, columns, rows);
     float sum0 = 0.0f, sum1 = 0.0f;
-    for (u32 block = warp; block < blocks; block += warps) {
-        const u32 tile = row_group * blocks + block;
-        u32 a[4];
-        int8_load4(weights + tile * 512 + lane * 16, a);
-        u32 b[2][2] = {};
-        if (flags[block] == 0) quantized_vector_load_b(digits, block, within, b);
-        float dot[2];
-        quantized_vector_dots(a, b, scales, flags, input, block, within, dot);
-        float weight_scale[2];
-        q8_scale_pair(weight_scales, tile, group, weight_scale);
-        sum0 += weight_scale[0] * dot[0];
-        sum1 += weight_scale[1] * dot[1];
-    }
+    quantized_vector_warp(weights, input, digits, scales, flags, columns, rows,
+                          row_group, lane, warp, warps, sum0, sum1);
     sum0 += shuffle_xor(sum0, 1);
     sum0 += shuffle_xor(sum0, 2);
     sum1 += shuffle_xor(sum1, 1);
