@@ -60,6 +60,8 @@ kernels! {
     Attention: c"attention",
     AttentionPartial: c"attention_partial",
     AttentionMerge: c"attention_merge",
+    SelectPartial: c"select_partial",
+    SelectFinal: c"select_final",
 }
 
 pub(super) struct Context {

@@ -39,8 +39,9 @@ The LFM3 layer recipe is statically dispatched over the device operation
 contract; both a one-token decode and a causal prefill tile use that recipe.
 The CPU adapter preserves the selected projection kernel. CUDA owns weights,
 activation scratch, convolution history, F32 KV, rotary coefficients and
-logit computation on the selected device. Only token IDs, validated model
-framing/metadata, session control and the requested full logits cross the
+logit computation and deterministic greedy selection on the selected device.
+Only token IDs, validated model framing/metadata, session control and
+explicitly requested full logits cross the
 host boundary. A device or evaluation error is explicit and never changes
 placement; a session whose state may have been partially advanced is invalid.
 CUDA can capture the same single-token recipe as a device graph. Sequence

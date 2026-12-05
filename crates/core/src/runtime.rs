@@ -178,11 +178,11 @@ impl Model {
         }
         let mut session = self.session(context)?;
         observe(GenerationEvent::PrefillStarted);
-        session.prefill(prompt)?;
+        let selected = session.append(prompt, true)?;
         observe(GenerationEvent::PrefillFinished);
+        let mut token = selected.unwrap_or_else(|| argmax(&session.logits));
         let mut tokens = Vec::with_capacity(max_new_tokens);
         let stopped_on_eos = loop {
-            let token = argmax(&session.logits);
             if self.tokenizer.is_stop(token) {
                 break true;
             }
@@ -191,7 +191,7 @@ impl Model {
             if tokens.len() == max_new_tokens {
                 break false;
             }
-            session.step(token)?;
+            token = session.step_token(token)?;
         };
         let text = self.tokenizer.decode(&tokens)?;
         Ok(Generation {
@@ -271,6 +271,11 @@ impl Session<'_> {
     /// A bad input ID or capacity request does not consume any tokens. A
     /// failed evaluation invalidates the session's layer state.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
+        self.append(tokens, false)?;
+        Ok(&self.logits)
+    }
+
+    fn append(&mut self, tokens: &[u32], greedy: bool) -> Result<Option<u32>> {
         self.check_state()?;
         let (&last, rest) = tokens
             .split_last()
@@ -285,7 +290,7 @@ impl Session<'_> {
         }
         let result = match &mut self.forward {
             Forward::Lfm3(net, work) => {
-                Some(net.evaluate(tokens, self.position, work, Some(&mut self.logits)))
+                Some(net.evaluate(tokens, self.position, work, Some(&mut self.logits), greedy))
             }
             #[cfg(feature = "cuda")]
             Forward::CudaLfm3(net, work) => Some(net.evaluate(
@@ -293,24 +298,30 @@ impl Session<'_> {
                 self.position,
                 work.as_deref_mut().expect("live workspace"),
                 Some(&mut self.logits),
+                greedy,
             )),
             Forward::Qwen3(..) => None,
         };
         if let Some(result) = result {
-            self.complete(result, true)?;
+            let selected = self.complete(result, true)?;
             self.position += tokens.len();
-            return Ok(&self.logits);
+            return Ok(selected);
         }
         for &token in rest {
-            self.advance(token, false)?;
+            self.advance(token, false, false)?;
         }
-        self.step(last)
+        self.advance(last, true, greedy)
     }
 
     /// Consumes one token and returns next-token logits in vocabulary order.
     pub fn step(&mut self, token: u32) -> Result<&[f32]> {
-        self.advance(token, true)?;
+        self.advance(token, true, false)?;
         Ok(&self.logits)
+    }
+
+    fn step_token(&mut self, token: u32) -> Result<u32> {
+        let selected = self.advance(token, true, true)?;
+        Ok(selected.unwrap_or_else(|| argmax(&self.logits)))
     }
 
     fn check_state(&self) -> Result<()> {
@@ -322,7 +333,7 @@ impl Session<'_> {
         Ok(())
     }
 
-    fn advance(&mut self, token: u32, compute_logits: bool) -> Result<()> {
+    fn advance(&mut self, token: u32, compute_logits: bool, greedy: bool) -> Result<Option<u32>> {
         self.check_state()?;
         if token as usize >= self.logits.len() {
             return Err(Error::invalid(format!(
@@ -336,34 +347,45 @@ impl Session<'_> {
         let result = match &mut self.forward {
             Forward::Qwen3(net, work) => {
                 net.forward(token, self.position, work, logits);
-                Ok(())
+                Ok(None)
             }
-            Forward::Lfm3(net, work) => {
-                net.evaluate(std::slice::from_ref(&token), self.position, work, logits)
-            }
+            Forward::Lfm3(net, work) => net.evaluate(
+                std::slice::from_ref(&token),
+                self.position,
+                work,
+                logits,
+                greedy,
+            ),
             #[cfg(feature = "cuda")]
             Forward::CudaLfm3(net, work) => net.evaluate(
                 std::slice::from_ref(&token),
                 self.position,
                 work.as_deref_mut().expect("live workspace"),
                 logits,
+                greedy,
             ),
         };
-        self.complete(result, compute_logits)?;
+        let selected = self.complete(result, compute_logits)?;
         self.position += 1;
-        Ok(())
+        Ok(selected)
     }
 
-    fn complete(&mut self, result: Result<()>, check_logits: bool) -> Result<()> {
-        if let Err(error) = result {
-            self.failed = true;
-            return Err(error);
+    fn complete(&mut self, result: Result<Option<u32>>, check_logits: bool) -> Result<Option<u32>> {
+        match result {
+            Err(error) => {
+                self.failed = true;
+                Err(error)
+            }
+            Ok(Some(token)) if token as usize >= self.logits.len() => {
+                self.failed = true;
+                Err(Error::invalid("device produced an invalid token ID"))
+            }
+            Ok(None) if check_logits && self.logits.iter().any(|score| !score.is_finite()) => {
+                self.failed = true;
+                Err(Error::invalid("model produced non-finite logits"))
+            }
+            Ok(selected) => Ok(selected),
         }
-        if check_logits && self.logits.iter().any(|score| !score.is_finite()) {
-            self.failed = true;
-            return Err(Error::invalid("model produced non-finite logits"));
-        }
-        Ok(())
     }
 }
 

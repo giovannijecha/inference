@@ -92,7 +92,8 @@ impl<D: Ops> Network<D> {
         start: usize,
         work: &mut Workspace<D>,
         logits: Option<&mut [f32]>,
-    ) -> Result<()> {
+        greedy: bool,
+    ) -> Result<Option<u32>> {
         let d = &self.device;
         let _guard = d.enter()?;
         if tokens.len() == 1
@@ -109,7 +110,7 @@ impl<D: Ops> Network<D> {
             });
             work.schedule = schedule;
             result?;
-            return d.read_logits(&work.logits, host);
+            return self.read_output(work, host, greedy);
         }
         let mut offset = 0;
         let mut last_count = 0;
@@ -133,9 +134,24 @@ impl<D: Ops> Network<D> {
         }
         if let Some(host) = logits {
             self.finish_logits(work, last_count, host)?;
-            d.read_logits(&work.logits, host)
+            self.read_output(work, host, greedy)
         } else {
-            d.synchronize()
+            d.synchronize()?;
+            Ok(None)
+        }
+    }
+
+    fn read_output(
+        &self,
+        work: &Workspace<D>,
+        host: &mut [f32],
+        greedy: bool,
+    ) -> Result<Option<u32>> {
+        if greedy {
+            self.device.read_greedy(&work.logits, host)
+        } else {
+            self.device.read_logits(&work.logits, host)?;
+            Ok(None)
         }
     }
 

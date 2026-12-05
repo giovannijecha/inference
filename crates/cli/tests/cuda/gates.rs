@@ -138,6 +138,13 @@ fn cuda_rejected_input_preserves_session_and_failed_evaluation_poisoning() {
     embedding.bytes[offset..offset + 4].copy_from_slice(&f32::NAN.to_le_bytes());
     let damaged_file = FileFixture::write(&damaged.bytes());
     let damaged_gpu = Model::load_on(damaged_file.path(), Device::Cuda(0)).unwrap();
+    assert!(
+        damaged_gpu
+            .generate_ids(&[65, 66], 1, 4, |_| {})
+            .unwrap_err()
+            .to_string()
+            .contains("non-finite")
+    );
     let mut damaged_session = damaged_gpu.session(4).unwrap();
     assert!(
         damaged_session

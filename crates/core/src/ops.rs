@@ -235,6 +235,12 @@ pub(crate) trait Ops: Sized {
     fn read_logits(&self, _scratch: &Self::Logits, _host: &mut [f32]) -> Result<()> {
         Ok(())
     }
+    /// Return a verified device-side greedy ID when available. The CPU
+    /// default exposes the already computed host logits to shared sampling.
+    fn read_greedy(&self, scratch: &Self::Logits, host: &mut [f32]) -> Result<Option<u32>> {
+        self.read_logits(scratch, host)?;
+        Ok(None)
+    }
     /// Complete an evaluation even if the caller did not request logits.
     fn synchronize(&self) -> Result<()>;
 }

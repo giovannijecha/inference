@@ -197,6 +197,33 @@ fn fused_projections_match_separate_device_operations() {
 
 #[test]
 #[ignore = "requires a compute capability 12.0 CUDA device"]
+fn greedy_selection_keeps_lowest_tie_and_rejects_nonfinite_scores() {
+    let d = gpu();
+    let _guard = d.enter().unwrap();
+    let len = 4097;
+    let scratch = d.logits_buffer(len).unwrap();
+    let mut host = vec![-4.0_f32; len];
+    host[3] = 2.0;
+    host[2048] = 2.0;
+    host[4096] = 2.0;
+    scratch.values.upload_f32(&host).unwrap();
+    d.select_logits(&scratch).unwrap();
+    assert_eq!(d.read_greedy(&scratch, &mut host).unwrap(), Some(3));
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        host[17] = bad;
+        scratch.values.upload_f32(&host).unwrap();
+        d.select_logits(&scratch).unwrap();
+        assert!(
+            d.read_greedy(&scratch, &mut host)
+                .unwrap_err()
+                .to_string()
+                .contains("non-finite")
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a compute capability 12.0 CUDA device"]
 fn normalization_residual_activation_and_rotary_match_scalar() {
     let d = gpu();
     let _guard = d.enter().unwrap();

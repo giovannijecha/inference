@@ -62,5 +62,12 @@ pub(crate) struct Kv {
     context: usize,
 }
 
+pub(crate) struct Logits {
+    values: Buffer,
+    partials: Buffer,
+    selected: Buffer,
+    blocks: usize,
+}
+
 #[cfg(test)]
 mod tests;

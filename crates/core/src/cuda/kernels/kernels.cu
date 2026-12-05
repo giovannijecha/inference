@@ -3,3 +3,4 @@
 #include "projection_int8.cuh"
 #include "elementwise.cuh"
 #include "sequence.cuh"
+#include "greedy.cuh"

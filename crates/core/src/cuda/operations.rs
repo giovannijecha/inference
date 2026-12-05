@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use super::{
-    Conv, Cuda, Kv, Matrix,
+    Conv, Cuda, Kv, Logits, Matrix,
     buffer::Buffer,
     context::Current,
     dispatch::{dim, grid, launch, require},
@@ -31,7 +31,7 @@ impl Ops for Cuda {
     type Rotations = Buffer;
     type Conv = Conv;
     type Kv = Kv;
-    type Logits = Buffer;
+    type Logits = Logits;
     type Schedule = Option<Graph>;
     type Guard<'a> = Current<'a>;
 
@@ -167,8 +167,14 @@ impl Ops for Cuda {
         self.allocate(heads.query * chunks * (heads.width + 2), false)
     }
 
-    fn logits_buffer(&self, vocab: usize) -> Result<Buffer> {
-        self.allocate(vocab, false)
+    fn logits_buffer(&self, vocab: usize) -> Result<Logits> {
+        let blocks = vocab.div_ceil(1024).clamp(1, 256);
+        Ok(Logits {
+            values: self.allocate(vocab, false)?,
+            partials: self.allocate(blocks * 3, false)?,
+            selected: self.allocate(2, false)?,
+            blocks,
+        })
     }
 
     fn embedding(
@@ -381,18 +387,38 @@ impl Ops for Cuda {
         &self,
         matrix: &Matrix,
         input: &Buffer,
-        scratch: &mut Buffer,
+        scratch: &mut Logits,
         host: &mut [f32],
     ) -> Result<()> {
         require(host.len() == matrix.rows)?;
-        self.project(matrix, input, scratch, 1)
+        self.project(matrix, input, &mut scratch.values, 1)?;
+        self.select_logits(scratch)
     }
 
-    fn read_logits(&self, scratch: &Buffer, host: &mut [f32]) -> Result<()> {
-        scratch.download_f32(host)
+    fn read_logits(&self, scratch: &Logits, host: &mut [f32]) -> Result<()> {
+        scratch.values.download_f32(host)
+    }
+
+    fn read_greedy(&self, scratch: &Logits, _host: &mut [f32]) -> Result<Option<u32>> {
+        let mut result = [0; 2];
+        scratch.selected.download_ids(&mut result)?;
+        if result[1] != 0 {
+            return Err(Error::invalid("model produced non-finite logits"));
+        }
+        require((result[0] as usize) < scratch.values.len())?;
+        Ok(Some(result[0]))
     }
 
     fn synchronize(&self) -> Result<()> {
         self.context.synchronize()
+    }
+}
+
+impl Cuda {
+    pub(super) fn select_logits(&self, scratch: &Logits) -> Result<()> {
+        launch!(self, SelectPartial, [dim(scratch.blocks), 1, 1], 256;
+            scratch.values.pointer(), dim(scratch.values.len()), scratch.partials.pointer())?;
+        launch!(self, SelectFinal, [1, 1, 1], 256;
+            scratch.partials.pointer(), dim(scratch.blocks), scratch.selected.pointer())
     }
 }

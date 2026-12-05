@@ -76,16 +76,21 @@ impl Buffer {
     }
 
     pub(super) fn download_f32(&self, destination: &mut [f32]) -> Result<()> {
-        let bytes = size_of_val(destination);
+        self.download(destination.as_mut_ptr().cast(), size_of_val(destination))
+    }
+
+    pub(super) fn download_ids(&self, destination: &mut [u32]) -> Result<()> {
+        self.download(destination.as_mut_ptr().cast(), size_of_val(destination))
+    }
+
+    fn download(&self, destination: *mut std::ffi::c_void, bytes: usize) -> Result<()> {
         if bytes > self.bytes {
             return Err(Error::invalid("CUDA download exceeds allocation"));
         }
         // SAFETY: CUDA writes within a live mutable slice and synchronizes
         // prior launches before the host observes its contents.
         self.context.api.check(
-            unsafe {
-                (self.context.api.download)(destination.as_mut_ptr().cast(), self.pointer, bytes)
-            },
+            unsafe { (self.context.api.download)(destination, self.pointer, bytes) },
             "download CUDA logits",
         )
     }
