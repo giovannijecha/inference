@@ -3,11 +3,11 @@
 use inference_core::{CpuKernel, Device};
 use std::{ffi::OsString, io, path::PathBuf};
 
-pub(super) const USAGE: &str = "Usage: cpu_bench <model.gguf> [--device cpu|cuda|cuda:N] [--cpu N] [--context N]\n  [--workload short|sliding | --prompts N,N --new-tokens N] [--repeat N]\n  [--kernel scalar|avx2|avx2-batch|avx2-wide|vnni-precise|avx2-packed]\n  [--reference /path/to/llama-server]\nDefaults: CPU 0, context 512, short (32,128 + 8), 3 repetitions, scalar kernel.\nSliding: 256,384 + 64 at context 512. CUDA requires the cuda feature.\nEach engine runs one 5+2-token warmup before measured samples.";
+pub(super) const USAGE: &str = "Usage: cpu_bench <model.gguf> [--device cpu|cuda|cuda:N] [--cpu N|all] [--context N]\n  [--workload short|sliding | --prompts N,N --new-tokens N] [--repeat N]\n  [--kernel scalar|avx2|avx2-batch|avx2-wide|vnni-precise|avx2-packed]\n  [--reference /path/to/llama-server]\nDefaults: CPU 0, context 512, short (32,128 + 8), 3 repetitions, scalar kernel.\nSliding: 256,384 + 64 at context 512. CUDA requires the cuda feature.\nEach engine runs one 5+2-token warmup; CUDA also warms each full shape.\n--cpu all leaves host process affinity unchanged for both engines.";
 
 pub(super) struct Args {
     pub model: PathBuf,
-    pub cpu: usize,
+    pub cpu: Option<usize>,
     pub context: usize,
     pub prompts: Vec<usize>,
     pub new_tokens: usize,
@@ -27,7 +27,7 @@ impl Args {
         }
         let mut parsed = Self {
             model: model.into(),
-            cpu: 0,
+            cpu: Some(0),
             context: 512,
             prompts: vec![32, 128],
             new_tokens: 8,
@@ -68,7 +68,13 @@ impl Args {
                         ),
                     }
                 }
-                Some("--cpu") => parsed.cpu = parse(value)?,
+                Some("--cpu") => {
+                    parsed.cpu = if value == "all" {
+                        None
+                    } else {
+                        Some(parse(value)?)
+                    }
+                }
                 Some("--context") => parsed.context = parse(value)?,
                 Some("--prompts") => {
                     explicit_prompts = true;

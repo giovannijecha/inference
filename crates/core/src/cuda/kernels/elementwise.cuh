@@ -25,6 +25,28 @@ KERNEL void residual(float *input, float *branch, const float *weights,
     }
 }
 
+KERNEL void residual_norm(float *input, float *branch, const float *post,
+                          const float *pre, float *normalized, u32 width, float epsilon) {
+    SHARED float reduction[4096];
+    float *src = branch + block_x() * width;
+    float *dst = input + block_x() * width;
+    float *next = normalized + block_x() * width;
+    const float scale = ordered_rms(src, width, epsilon, reduction);
+    // Every lane must read the first scale before reusing shared storage.
+    barrier();
+    for (u32 i = thread_x(); i < width; i += block_size()) {
+        const float value = src[i] * scale * post[i];
+        src[i] = value;
+        const float combined = dst[i] + value;
+        dst[i] = combined;
+        reduction[i] = combined * combined;
+    }
+    barrier();
+    const float pre_scale = ordered_scale(width, epsilon, reduction);
+    for (u32 i = thread_x(); i < width; i += block_size())
+        next[i] = dst[i] * pre_scale * pre[i];
+}
+
 KERNEL void swiglu(float *gate, const float *up, u32 len) {
     const u32 i = block_x() * block_size() + thread_x();
     if (i < len) {

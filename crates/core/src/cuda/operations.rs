@@ -3,93 +3,22 @@
 use std::ops::Range;
 
 use super::{
-    ActivationPacking, Conv, Cuda, Kv, Matrix,
+    Conv, Cuda, Kv, Matrix,
     buffer::Buffer,
-    context::{Current, Kernel},
+    context::Current,
+    dispatch::{dim, grid, launch, require},
 };
 use crate::{
     Error, Result,
     ops::{Attention, Batch, Heads, Ops, TileSize, WeightType},
 };
 
-macro_rules! launch {
-    ($device:expr, $kernel:ident, $grid:expr, $threads:expr; $($arg:expr),+ $(,)?) => {{
-        // SAFETY: the operation below validates its shaped buffers; the
-        // scalar arguments match the corresponding device entry point.
-        unsafe {
-            $device.context.launch(
-                Kernel::$kernel,
-                $grid,
-                [$threads, 1, 1],
-                [$(std::ptr::from_ref(&$arg).cast_mut().cast()),+],
-            )
-        }
-    }};
-}
-
-fn dim(n: usize) -> u32 {
-    u32::try_from(n).expect("bounded model and session dimension")
-}
-
-fn grid(n: usize, threads: u32) -> [u32; 3] {
-    [dim(n).div_ceil(threads), 1, 1]
-}
-
-fn require(condition: bool) -> Result<()> {
-    if condition {
-        Ok(())
-    } else {
-        Err(Error::invalid("CUDA operation shape mismatch"))
-    }
-}
-
 impl Cuda {
-    fn allocate(&self, count: usize, zero: bool) -> Result<Buffer> {
+    pub(super) fn allocate(&self, count: usize, zero: bool) -> Result<Buffer> {
         let bytes = count
             .checked_mul(4)
             .ok_or_else(|| Error::invalid("CUDA buffer size overflow"))?;
         Buffer::new(&self.context, bytes, zero)
-    }
-
-    fn project_fixed(
-        &self,
-        matrix: &Matrix,
-        input: &Buffer,
-        output: &mut Buffer,
-        count: usize,
-    ) -> Result<()> {
-        let columns = matrix.columns;
-        let capacity = count.next_multiple_of(8) * columns;
-        // This reusable scratch is shared only within the model's ordered
-        // default stream. The lock covers both dependent launches, so
-        // separate sessions cannot interleave preparation and consumption.
-        let mut packing = self
-            .packing
-            .lock()
-            .map_err(|_| Error::device("CUDA packing lock"))?;
-        if packing
-            .as_ref()
-            .is_none_or(|scratch| scratch.capacity < capacity)
-        {
-            let groups = capacity / 32;
-            *packing = Some(ActivationPacking {
-                capacity,
-                digits: Buffer::new(&self.context, capacity * 5, false)?,
-                scales: self.allocate(groups, false)?,
-                residuals: self.allocate(capacity, false)?,
-                flags: self.allocate(groups, false)?,
-            });
-        }
-        let scratch = packing.as_ref().expect("activation scratch");
-        let tiles = count.div_ceil(8) * (columns / 32);
-        launch!(self, PackActivations, [dim(tiles).div_ceil(8), 1, 1], 256;
-            input.pointer(), scratch.digits.pointer(), scratch.scales.pointer(),
-            scratch.residuals.pointer(), scratch.flags.pointer(), dim(columns), dim(count))?;
-        let threads = if count <= 32 { 128 } else { 256 };
-        launch!(self, BatchQ8Int8, [dim(matrix.rows).div_ceil(16), dim(count).div_ceil(threads / 4), 1], threads;
-            matrix.data.pointer(), scratch.digits.pointer(), scratch.scales.pointer(),
-            scratch.residuals.pointer(), scratch.flags.pointer(), output.pointer(),
-            dim(columns), dim(matrix.rows), dim(count))
     }
 }
 
@@ -230,33 +159,29 @@ impl Ops for Cuda {
         output: &mut Buffer,
         count: usize,
     ) -> Result<()> {
-        require(
-            count > 0
-                && input.len() >= count * matrix.columns
-                && output.len() >= count * matrix.rows,
-        )?;
-        let w = matrix.data.pointer();
-        let x = input.pointer();
-        let y = output.pointer();
-        let columns = dim(matrix.columns);
-        let rows = dim(matrix.rows);
-        match (matrix.kind, count) {
-            (WeightType::Q8_0, 1) => {
-                launch!(self, ProjectQ8, [rows.div_ceil(16), 1, 1], 256; w, x, y, columns, rows)
-            }
-            (WeightType::F32, 1) => {
-                launch!(self, ProjectF32, [rows.div_ceil(4), 1, 1], 128; w, x, y, columns, rows)
-            }
-            (WeightType::Q8_0, 2..=7) => {
-                launch!(self, BatchQ8, [rows.div_ceil(32), dim(count).div_ceil(32), 1], 256;
-                    w, x, y, columns, rows, dim(count))
-            }
-            (WeightType::Q8_0, _) => self.project_fixed(matrix, input, output, count),
-            (WeightType::F32, _) => {
-                launch!(self, BatchF32, [rows.div_ceil(32), dim(count).div_ceil(32), 1], 256;
-                    w, x, y, columns, rows, dim(count))
-            }
-        }
+        self.project_matrix(matrix, input, output, count)
+    }
+
+    fn project_group<const N: usize>(
+        &self,
+        matrices: [&Matrix; N],
+        input: &Buffer,
+        outputs: [&mut Buffer; N],
+        count: usize,
+    ) -> Result<()> {
+        self.project_grouped(matrices, input, outputs, count)
+    }
+
+    fn gated_projection(
+        &self,
+        matrices: [&Matrix; 2],
+        input: &Buffer,
+        gate: &mut Buffer,
+        up: &mut Buffer,
+        count: usize,
+        len: usize,
+    ) -> Result<()> {
+        self.project_gated(matrices, input, gate, up, count, len)
     }
 
     fn norm(
@@ -296,6 +221,29 @@ impl Ops for Cuda {
         )?;
         launch!(self, Residual, [dim(count), 1, 1], 256;
             input.pointer(), branch.pointer(), weights.pointer(), dim(width), epsilon)
+    }
+
+    fn residual_norm(
+        &self,
+        input: &mut Buffer,
+        branch: &mut Buffer,
+        weights: [&Buffer; 2],
+        epsilon: f32,
+        count: usize,
+        normalized: &mut Buffer,
+    ) -> Result<()> {
+        let width = weights[0].len();
+        require(
+            count != 0
+                && width <= 4096
+                && weights[1].len() == width
+                && input.len() >= count * width
+                && branch.len() >= count * width
+                && normalized.len() >= count * width,
+        )?;
+        launch!(self, ResidualNorm, [dim(count), 1, 1], 256;
+            input.pointer(), branch.pointer(), weights[0].pointer(), weights[1].pointer(),
+            normalized.pointer(), dim(width), epsilon)
     }
 
     fn swiglu(&self, gate: &mut Buffer, up: &Buffer, len: usize) -> Result<()> {

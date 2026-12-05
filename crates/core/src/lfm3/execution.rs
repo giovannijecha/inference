@@ -114,14 +114,14 @@ impl<D: Ops> Network<D> {
             batch,
             &mut work.mixer.sliding_rotations,
         )?;
-        for (layer, memory) in self.layers.iter().zip(&mut work.memories) {
-            d.norm(
-                &work.tokens,
-                0..count,
-                &layer.pre_mixer,
-                epsilon,
-                &mut work.normalized,
-            )?;
+        d.norm(
+            &work.tokens,
+            0..count,
+            &self.layers[0].pre_mixer,
+            epsilon,
+            &mut work.normalized,
+        )?;
+        for (index, (layer, memory)) in self.layers.iter().zip(&mut work.memories).enumerate() {
             layer.mixer.forward(
                 d,
                 memory,
@@ -131,31 +131,41 @@ impl<D: Ops> Network<D> {
                 &mut work.branch,
                 &mut work.mixer,
             )?;
-            d.residual(
+            d.residual_norm(
                 &mut work.tokens,
                 &mut work.branch,
-                &layer.post_mixer,
+                [&layer.post_mixer, &layer.pre_ffn],
                 epsilon,
                 count,
-            )?;
-            d.norm(
-                &work.tokens,
-                0..count,
-                &layer.pre_ffn,
-                epsilon,
                 &mut work.normalized,
             )?;
-            d.project(&layer.gate, &work.normalized, &mut work.gate, count)?;
-            d.project(&layer.up, &work.normalized, &mut work.up, count)?;
-            d.swiglu(&mut work.gate, &work.up, count * self.config.hidden)?;
-            d.project(&layer.down, &work.gate, &mut work.branch, count)?;
-            d.residual(
-                &mut work.tokens,
-                &mut work.branch,
-                &layer.post_ffn,
-                epsilon,
+            d.gated_projection(
+                [&layer.gate, &layer.up],
+                &work.normalized,
+                &mut work.gate,
+                &mut work.up,
                 count,
+                count * self.config.hidden,
             )?;
+            d.project(&layer.down, &work.gate, &mut work.branch, count)?;
+            if let Some(next) = self.layers.get(index + 1) {
+                d.residual_norm(
+                    &mut work.tokens,
+                    &mut work.branch,
+                    [&layer.post_ffn, &next.pre_mixer],
+                    epsilon,
+                    count,
+                    &mut work.normalized,
+                )?;
+            } else {
+                d.residual(
+                    &mut work.tokens,
+                    &mut work.branch,
+                    &layer.post_ffn,
+                    epsilon,
+                    count,
+                )?;
+            }
         }
         Ok(())
     }

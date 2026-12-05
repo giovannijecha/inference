@@ -1,0 +1,170 @@
+//! Matrices, shared input preparation and projection dispatch on CUDA.
+
+use super::{
+    ActivationPacking, Cuda, Matrix,
+    buffer::Buffer,
+    dispatch::{dim, launch, require},
+};
+use crate::{
+    Error, Result,
+    ops::{Ops, WeightType},
+};
+
+impl Cuda {
+    fn with_packing(
+        &self,
+        input: &Buffer,
+        columns: usize,
+        count: usize,
+        consume: impl FnOnce(&ActivationPacking) -> Result<()>,
+    ) -> Result<()> {
+        let capacity = count.next_multiple_of(8) * columns;
+        // Scratch belongs to the model's ordered default stream. A single
+        // lock covers preparation and all dependent projections; separate
+        // sessions cannot interleave a preparation with its consumers.
+        let mut packing = self
+            .packing
+            .lock()
+            .map_err(|_| Error::device("CUDA packing lock"))?;
+        if packing
+            .as_ref()
+            .is_none_or(|scratch| scratch.capacity < capacity)
+        {
+            let groups = capacity / 32;
+            *packing = Some(ActivationPacking {
+                capacity,
+                digits: Buffer::new(&self.context, capacity * 5, false)?,
+                scales: self.allocate(groups, false)?,
+                residuals: self.allocate(capacity, false)?,
+                flags: self.allocate(groups, false)?,
+            });
+        }
+        let scratch = packing.as_ref().expect("activation scratch");
+        let tiles = count.div_ceil(8) * (columns / 32);
+        launch!(self, PackActivations, [dim(tiles).div_ceil(8), 1, 1], 256;
+            input.pointer(), scratch.digits.pointer(), scratch.scales.pointer(),
+            scratch.residuals.pointer(), scratch.flags.pointer(), dim(columns), dim(count))?;
+        consume(scratch)
+    }
+
+    fn packed_projection(
+        &self,
+        matrix: &Matrix,
+        output: &mut Buffer,
+        count: usize,
+        scratch: &ActivationPacking,
+    ) -> Result<()> {
+        let threads = if count <= 32 { 128 } else { 256 };
+        launch!(self, BatchQ8Int8, [dim(matrix.rows).div_ceil(16), dim(count).div_ceil(threads / 4), 1], threads;
+            matrix.data.pointer(), scratch.digits.pointer(), scratch.scales.pointer(),
+            scratch.residuals.pointer(), scratch.flags.pointer(), output.pointer(),
+            dim(matrix.columns), dim(matrix.rows), dim(count))
+    }
+
+    pub(super) fn project_matrix(
+        &self,
+        matrix: &Matrix,
+        input: &Buffer,
+        output: &mut Buffer,
+        count: usize,
+    ) -> Result<()> {
+        check_shape(matrix, input, output, count)?;
+        let w = matrix.data.pointer();
+        let x = input.pointer();
+        let y = output.pointer();
+        let columns = dim(matrix.columns);
+        let rows = dim(matrix.rows);
+        match (matrix.kind, count) {
+            (WeightType::Q8_0, 1) => {
+                launch!(self, ProjectQ8, [rows.div_ceil(16), 1, 1], 256; w, x, y, columns, rows)
+            }
+            (WeightType::F32, 1) => {
+                launch!(self, ProjectF32, [rows.div_ceil(4), 1, 1], 128; w, x, y, columns, rows)
+            }
+            (WeightType::Q8_0, 2..=7) => {
+                launch!(self, BatchQ8, [rows.div_ceil(32), dim(count).div_ceil(32), 1], 256;
+                    w, x, y, columns, rows, dim(count))
+            }
+            (WeightType::Q8_0, _) => self.with_packing(input, matrix.columns, count, |scratch| {
+                self.packed_projection(matrix, output, count, scratch)
+            }),
+            (WeightType::F32, _) => {
+                launch!(self, BatchF32, [rows.div_ceil(32), dim(count).div_ceil(32), 1], 256;
+                    w, x, y, columns, rows, dim(count))
+            }
+        }
+    }
+
+    pub(super) fn project_grouped<const N: usize>(
+        &self,
+        matrices: [&Matrix; N],
+        input: &Buffer,
+        outputs: [&mut Buffer; N],
+        count: usize,
+    ) -> Result<()> {
+        if N == 0 {
+            return Ok(());
+        }
+        for (&matrix, output) in matrices.iter().zip(&outputs) {
+            check_shape(matrix, input, output, count)?;
+        }
+        let columns = matrices[0].columns;
+        let compatible = matrices
+            .iter()
+            .all(|m| m.kind == WeightType::Q8_0 && m.columns == columns);
+        if compatible && count >= 8 {
+            self.with_packing(input, columns, count, |scratch| {
+                for (matrix, output) in matrices.into_iter().zip(outputs) {
+                    self.packed_projection(matrix, output, count, scratch)?;
+                }
+                Ok(())
+            })
+        } else if compatible && count == 1 && N == 4 {
+            let w = matrices.map(|m| m.data.pointer());
+            let r = matrices.map(|m| dim(m.rows));
+            let y = outputs.map(|output| output.pointer());
+            let blocks = r.iter().map(|&rows| rows.div_ceil(16)).sum();
+            launch!(self, ProjectQ8Group4, [blocks, 1, 1], 256;
+                w[0], w[1], w[2], w[3], input.pointer(), y[0], y[1], y[2], y[3],
+                dim(columns), r[0], r[1], r[2], r[3])
+        } else {
+            for (matrix, output) in matrices.into_iter().zip(outputs) {
+                self.project_matrix(matrix, input, output, count)?;
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) fn project_gated(
+        &self,
+        matrices: [&Matrix; 2],
+        input: &Buffer,
+        gate: &mut Buffer,
+        up: &mut Buffer,
+        count: usize,
+        len: usize,
+    ) -> Result<()> {
+        let [g, u] = matrices;
+        check_shape(g, input, gate, count)?;
+        check_shape(u, input, up, count)?;
+        require(g.rows == u.rows && len == count * g.rows)?;
+        if count == 1
+            && g.kind == WeightType::Q8_0
+            && u.kind == WeightType::Q8_0
+            && g.columns == u.columns
+        {
+            launch!(self, ProjectSwiGluQ8, [dim(g.rows).div_ceil(16), 1, 1], 256;
+                g.data.pointer(), u.data.pointer(), input.pointer(), gate.pointer(),
+                dim(g.columns), dim(g.rows))
+        } else {
+            self.project_grouped(matrices, input, [&mut *gate, &mut *up], count)?;
+            self.swiglu(gate, up, len)
+        }
+    }
+}
+
+fn check_shape(matrix: &Matrix, input: &Buffer, output: &Buffer, count: usize) -> Result<()> {
+    require(
+        count > 0 && input.len() >= count * matrix.columns && output.len() >= count * matrix.rows,
+    )
+}

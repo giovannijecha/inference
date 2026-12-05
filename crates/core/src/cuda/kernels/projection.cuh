@@ -63,8 +63,8 @@ DEVICE float dot_four(u32 packed, F32x4 input) {
 // A CTA owns 16 output rows. Its warps independently consume disjoint
 // K blocks; a warp loads one whole fragment (512 coalesced coefficient
 // bytes). Each four-lane group contributes to two output rows.
-KERNEL void project_q8(const u8 *weights, const float *input, float *out,
-                       u32 columns, u32 rows) {
+DEVICE void project_q8_tile(const u8 *weights, const float *input, float *out,
+                            u32 columns, u32 rows, u32 row_group) {
     SHARED float partial[16][16];
     const u32 tid = thread_x();
     const u32 lane = tid % 32;
@@ -72,12 +72,12 @@ KERNEL void project_q8(const u8 *weights, const float *input, float *out,
     const u32 warps = block_size() / 32;
     const u32 group = lane / 4;
     const u32 within = lane % 4;
-    const u32 row_base = block_x() * 16;
+    const u32 row_base = row_group * 16;
     const u32 blocks = columns / 32;
     const u16 *scales = q8_scales(weights, columns, rows);
     float sum0 = 0.0f, sum1 = 0.0f;
     for (u32 b = warp; b < blocks; b += warps) {
-        const u32 tile = block_x() * blocks + b;
+        const u32 tile = row_group * blocks + b;
         const U32x4 q = *reinterpret_cast<const U32x4 *>(weights + tile * 512 + lane * 16);
         const F32x4 *x = reinterpret_cast<const F32x4 *>(input + b * 32 + within * 4);
         const F32x4 a = x[0], c = x[4];
@@ -100,6 +100,83 @@ KERNEL void project_q8(const u8 *weights, const float *input, float *out,
         for (u32 w = 0; w < warps; ++w)
             sum += partial[w][tid];
         out[row_base + tid] = sum;
+    }
+}
+
+KERNEL void project_q8(const u8 *weights, const float *input, float *out,
+                       u32 columns, u32 rows) {
+    project_q8_tile(weights, input, out, columns, rows, block_x());
+}
+
+KERNEL void project_q8_group4(const u8 *w0, const u8 *w1, const u8 *w2, const u8 *w3,
+                              const float *input, float *y0, float *y1, float *y2, float *y3,
+                              u32 columns, u32 r0, u32 r1, u32 r2, u32 r3) {
+    u32 tile = block_x();
+    const u8 *weights = w0;
+    float *out = y0;
+    u32 rows = r0;
+    if (tile >= (r0 + 15) / 16) {
+        tile -= (r0 + 15) / 16;
+        weights = w1;
+        out = y1;
+        rows = r1;
+        if (tile >= (r1 + 15) / 16) {
+            tile -= (r1 + 15) / 16;
+            weights = w2;
+            out = y2;
+            rows = r2;
+            if (tile >= (r2 + 15) / 16) {
+                tile -= (r2 + 15) / 16;
+                weights = w3;
+                out = y3;
+                rows = r3;
+            }
+        }
+    }
+    project_q8_tile(weights, input, out, columns, rows, tile);
+}
+
+// Fused pair projection and SwiGLU: both Q8 panels consume the same
+// activation fragments. The complete F32 dots are retained before gating.
+KERNEL void project_swiglu_q8(const u8 *gate, const u8 *up, const float *input,
+                              float *out, u32 columns, u32 rows) {
+    SHARED float partial[2][16][16];
+    const u32 tid = thread_x();
+    const u32 lane = tid % 32;
+    const u32 warp = tid / 32;
+    const u32 warps = block_size() / 32;
+    const u32 group = lane / 4;
+    const u32 within = lane % 4;
+    const u32 row_base = block_x() * 16;
+    const u32 blocks = columns / 32;
+    const u16 *gs = q8_scales(gate, columns, rows);
+    const u16 *us = q8_scales(up, columns, rows);
+    float sums[4] = {};
+    for (u32 b = warp; b < blocks; b += warps) {
+        const u32 tile = block_x() * blocks + b;
+        const U32x4 g = *reinterpret_cast<const U32x4 *>(gate + tile * 512 + lane * 16);
+        const U32x4 u = *reinterpret_cast<const U32x4 *>(up + tile * 512 + lane * 16);
+        const F32x4 *x = reinterpret_cast<const F32x4 *>(input + b * 32 + within * 4);
+        const F32x4 a = x[0], c = x[4];
+        sums[0] += half_value(gs[tile * 16 + group]) * (dot_four(g[0], a) + dot_four(g[2], c));
+        sums[1] += half_value(gs[tile * 16 + group + 8]) * (dot_four(g[1], a) + dot_four(g[3], c));
+        sums[2] += half_value(us[tile * 16 + group]) * (dot_four(u[0], a) + dot_four(u[2], c));
+        sums[3] += half_value(us[tile * 16 + group + 8]) * (dot_four(u[1], a) + dot_four(u[3], c));
+    }
+    #pragma unroll
+    for (u32 i = 0; i < 4; ++i) {
+        sums[i] += shuffle_xor(sums[i], 1);
+        sums[i] += shuffle_xor(sums[i], 2);
+        if (within == 0) partial[i / 2][warp][group + (i % 2) * 8] = sums[i];
+    }
+    barrier();
+    if (tid < 16 && row_base + tid < rows) {
+        float g = 0.0f, u = 0.0f;
+        for (u32 w = 0; w < warps; ++w) {
+            g += partial[0][w][tid];
+            u += partial[1][w][tid];
+        }
+        out[row_base + tid] = (g / (1.0f + exponential(-g))) * u;
     }
 }
 

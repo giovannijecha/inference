@@ -134,6 +134,52 @@ fn compensated_projection_keeps_tiny_and_extreme_f32_values() {
 
 #[test]
 #[ignore = "requires a compute capability 12.0 CUDA device"]
+fn fused_projections_match_separate_device_operations() {
+    let d = gpu();
+    let _guard = d.enter().unwrap();
+    let columns = 96;
+    let matrices = [39, 7, 19, 27].map(|rows| {
+        d.matrix(
+            WeightType::Q8_0,
+            columns,
+            rows,
+            encoded(WeightType::Q8_0, columns, rows),
+        )
+        .unwrap()
+    });
+    for count in [1, 9, 32] {
+        let input = d.vector(values(count * columns, 11)).unwrap();
+        let mut outputs = matrices
+            .each_ref()
+            .map(|m| d.scratch(count * m.rows).unwrap());
+        let [a, b, c, e] = &mut outputs;
+        d.project_group(matrices.each_ref(), &input, [a, b, c, e], count)
+            .unwrap();
+        for (matrix, output) in matrices.iter().zip(&outputs) {
+            let mut separate = d.scratch(count * matrix.rows).unwrap();
+            d.project(matrix, &input, &mut separate, count).unwrap();
+            close(
+                &download(output, count * matrix.rows),
+                &download(&separate, count * matrix.rows),
+                0.0,
+            );
+        }
+        let matrix = &matrices[0];
+        let len = count * matrix.rows;
+        let mut gate = d.scratch(len).unwrap();
+        let mut up = d.scratch(len).unwrap();
+        let mut separate = d.scratch(len).unwrap();
+        d.project(matrix, &input, &mut separate, count).unwrap();
+        d.project(matrix, &input, &mut up, count).unwrap();
+        d.swiglu(&mut separate, &up, len).unwrap();
+        d.gated_projection([matrix, matrix], &input, &mut gate, &mut up, count, len)
+            .unwrap();
+        close(&download(&gate, len), &download(&separate, len), 0.0);
+    }
+}
+
+#[test]
+#[ignore = "requires a compute capability 12.0 CUDA device"]
 fn normalization_residual_activation_and_rotary_match_scalar() {
     let d = gpu();
     let _guard = d.enter().unwrap();
@@ -164,6 +210,55 @@ fn normalization_residual_activation_and_rotary_match_scalar() {
         .unwrap();
     close(&download(&input, residual.len()), &residual, 2e-6);
     close(&download(&gpu_branch, branch.len()), &branch, 1e-6);
+
+    let source = values(width * 3, 9);
+    let branch = values(width * 3, 10);
+    let mut separate_input = d.vector(source.clone()).unwrap();
+    let mut separate_branch = d.vector(branch.clone()).unwrap();
+    let mut separate_norm = d.scratch(width * 3).unwrap();
+    d.residual(
+        &mut separate_input,
+        &mut separate_branch,
+        &gpu_weights,
+        epsilon,
+        3,
+    )
+    .unwrap();
+    d.norm(
+        &separate_input,
+        0..3,
+        &gpu_weights,
+        epsilon,
+        &mut separate_norm,
+    )
+    .unwrap();
+    let mut fused_input = d.vector(source).unwrap();
+    let mut fused_branch = d.vector(branch).unwrap();
+    let mut fused_norm = d.scratch(width * 3).unwrap();
+    d.residual_norm(
+        &mut fused_input,
+        &mut fused_branch,
+        [&gpu_weights, &gpu_weights],
+        epsilon,
+        3,
+        &mut fused_norm,
+    )
+    .unwrap();
+    close(
+        &download(&fused_input, width * 3),
+        &download(&separate_input, width * 3),
+        0.0,
+    );
+    close(
+        &download(&fused_branch, width * 3),
+        &download(&separate_branch, width * 3),
+        0.0,
+    );
+    close(
+        &download(&fused_norm, width * 3),
+        &download(&separate_norm, width * 3),
+        0.0,
+    );
 
     let mut gate: Vec<_> = values(513, 7).into_iter().map(|v| v * 8.0).collect();
     let up = values(513, 10);

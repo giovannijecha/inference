@@ -101,10 +101,12 @@ impl<D: Ops> Mixer<D> {
                 d.project(&op.output, &work.conv_out, output, batch.count)
             }
             (Self::Attention(op), State::Attention(cache)) => {
-                d.project(&op.q, input, &mut work.q, batch.count)?;
-                d.project(&op.k, input, &mut work.k, batch.count)?;
-                d.project(&op.v, input, &mut work.v, batch.count)?;
-                d.project(&op.gate, input, &mut work.gates, batch.count)?;
+                d.project_group(
+                    [&op.q, &op.k, &op.v, &op.gate],
+                    input,
+                    [&mut work.q, &mut work.k, &mut work.v, &mut work.gates],
+                    batch.count,
+                )?;
                 let rotations = if op.sliding {
                     &work.sliding_rotations
                 } else {

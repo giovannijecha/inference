@@ -9,7 +9,10 @@ mod os;
 mod reference;
 
 use inference_core::{CpuKernel, Device, DeviceMemory, GenerationEvent, Model};
-use std::{env, io, time::Instant};
+use std::{
+    env, io,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -17,6 +20,17 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 // after the request. Empty fields mean no native CUDA accounting is available.
 const HEADER: &str = "engine,repeat,cpu,context,prompt_tokens,new_tokens,load_ms,tokenize_ms,prefill_ms,ttft_ms,decode_ms,decode_tok_s,resident_bytes,peak_resident_bytes,input_id_fingerprint,output_ids,cuda_allocated_bytes,cuda_peak_allocated_bytes,cuda_free_bytes,cuda_total_bytes";
 const WARMUP: &str = "The capital of Italy is";
+
+fn phase_utc(name: &str) {
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system time predates the Unix epoch");
+    eprintln!(
+        "bench_phase_utc,{name},{}.{:09}",
+        time.as_secs(),
+        time.subsec_nanos()
+    );
+}
 
 struct Workload {
     text: String,
@@ -49,7 +63,7 @@ fn workload(model: &Model, length: usize) -> Result<Workload> {
 struct Sample<'a> {
     engine: String,
     repeat: usize,
-    cpu: usize,
+    cpu: Option<usize>,
     context: usize,
     prompt: &'a [u32],
     ids: Vec<u32>,
@@ -85,7 +99,8 @@ impl Sample<'_> {
             "{},{},{},{},{},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{},{},{:016x},{},{}",
             self.engine,
             self.repeat,
-            self.cpu,
+            self.cpu
+                .map_or_else(|| "all".to_owned(), |cpu| cpu.to_string()),
             self.context,
             self.prompt.len(),
             self.ids.len(),
@@ -248,10 +263,13 @@ fn main() -> Result<()> {
         )
         .into());
     }
-    os::pin(args.cpu)?;
+    if let Some(cpu) = args.cpu {
+        os::pin(cpu)?;
+    }
     if let Some(executable) = &args.reference {
         reference::require_build(executable)?;
     }
+    phase_utc("native_start");
     let started = Instant::now();
     let model = Model::load_on(&args.model, args.device())?;
     let load_ms = ms(started, Instant::now());
@@ -270,6 +288,14 @@ fn main() -> Result<()> {
     println!("{HEADER}");
     let mut expected = Vec::with_capacity(workloads.len());
     for work in &workloads {
+        if args.cuda.is_some() {
+            // Warm the fixed shape as well as the initial short sequence.
+            // Both engines do this outside all recorded timing intervals.
+            let warm = model.generate_ids(&work.ids, args.new_tokens, args.context, |_| {})?;
+            if warm.tokens.len() != args.new_tokens {
+                return Err(io::Error::other("incomplete native shape warmup").into());
+            }
+        }
         let mut ids = None;
         for repeat in 1..=args.repeat {
             let sample = native_sample(&args, &model, work, repeat, load_ms)?;
@@ -285,10 +311,14 @@ fn main() -> Result<()> {
         expected.push(ids.expect("at least one repetition"));
     }
     drop(model);
+    phase_utc("native_end");
     if let Some(executable) = &args.reference {
+        phase_utc("reference_start");
         let external =
             reference::Reference::start(executable, &args.model, args.context, args.device())?;
-        os::verify(external.pid(), args.cpu)?;
+        if let Some(cpu) = args.cpu {
+            os::verify(external.pid(), cpu)?;
+        }
         if warmup != external.tokenize(WARMUP)? {
             return Err(io::Error::other("reference warmup tokenization mismatch").into());
         }
@@ -296,6 +326,12 @@ fn main() -> Result<()> {
             return Err(io::Error::other("reference warmup output mismatch").into());
         }
         for (work, ids) in workloads.iter().zip(expected) {
+            if args.cuda.is_some() {
+                let warm = external.run(&work.ids, args.new_tokens)?;
+                if warm.prompt_tokens != work.ids.len() || warm.ids != ids {
+                    return Err(io::Error::other("reference shape warmup mismatch").into());
+                }
+            }
             for repeat in 1..=args.repeat {
                 let tokenize = Instant::now();
                 let token_ids = external.tokenize(&work.text)?;
@@ -338,6 +374,8 @@ fn main() -> Result<()> {
                 .print();
             }
         }
+        drop(external);
+        phase_utc("reference_end");
     }
     Ok(())
 }

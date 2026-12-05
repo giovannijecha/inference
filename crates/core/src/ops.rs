@@ -120,6 +120,31 @@ pub(crate) trait Ops: Sized {
         output: &mut Self::Buffer,
         count: usize,
     ) -> Result<()>;
+    /// Independent projections sharing one input batch.
+    fn project_group<const N: usize>(
+        &self,
+        matrices: [&Self::Matrix; N],
+        input: &Self::Buffer,
+        outputs: [&mut Self::Buffer; N],
+        count: usize,
+    ) -> Result<()> {
+        for (matrix, output) in matrices.into_iter().zip(outputs) {
+            self.project(matrix, input, output, count)?;
+        }
+        Ok(())
+    }
+    fn gated_projection(
+        &self,
+        matrices: [&Self::Matrix; 2],
+        input: &Self::Buffer,
+        gate: &mut Self::Buffer,
+        up: &mut Self::Buffer,
+        count: usize,
+        len: usize,
+    ) -> Result<()> {
+        self.project_group(matrices, input, [&mut *gate, &mut *up], count)?;
+        self.swiglu(gate, up, len)
+    }
     fn norm(
         &self,
         input: &Self::Buffer,
@@ -136,6 +161,20 @@ pub(crate) trait Ops: Sized {
         epsilon: f32,
         count: usize,
     ) -> Result<()>;
+    /// Post-normalize a residual branch, add it, then normalize the resulting
+    /// state for the next operation. Devices may share loads and dispatch.
+    fn residual_norm(
+        &self,
+        input: &mut Self::Buffer,
+        branch: &mut Self::Buffer,
+        weights: [&Self::Vector; 2],
+        epsilon: f32,
+        count: usize,
+        normalized: &mut Self::Buffer,
+    ) -> Result<()> {
+        self.residual(input, branch, weights[0], epsilon, count)?;
+        self.norm(input, 0..count, weights[1], epsilon, normalized)
+    }
     fn swiglu(&self, gate: &mut Self::Buffer, up: &Self::Buffer, len: usize) -> Result<()>;
     fn short_conv(
         &self,

@@ -117,12 +117,7 @@ DEVICE float root(float x) {
     return out;
 }
 
-DEVICE float ordered_rms(const float *source, u32 width, float epsilon, float *scratch) {
-    // Coalesced parallel loads and products leave only the dependent F32
-    // addition chain serial. Shared storage preserves the original order.
-    for (u32 i = thread_x(); i < width; i += block_size())
-        scratch[i] = source[i] * source[i];
-    barrier();
+DEVICE float ordered_scale(u32 width, float epsilon, float *scratch) {
     if (thread_x() == 0) {
         float sum = 0.0f;
         // Retain the scalar oracle's F32 addition order in the scale.
@@ -133,6 +128,15 @@ DEVICE float ordered_rms(const float *source, u32 width, float epsilon, float *s
     }
     barrier();
     return scratch[0];
+}
+
+DEVICE float ordered_rms(const float *source, u32 width, float epsilon, float *scratch) {
+    // Coalesced parallel loads and products leave only the dependent F32
+    // addition chain serial. Shared storage preserves the original order.
+    for (u32 i = thread_x(); i < width; i += block_size())
+        scratch[i] = source[i] * source[i];
+    barrier();
+    return ordered_scale(width, epsilon, scratch);
 }
 
 DEVICE float exponential(float x) {
