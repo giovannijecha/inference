@@ -54,7 +54,6 @@ driver_functions! {
     synchronize: "cuCtxSynchronize", ();
     stream_create: "cuStreamCreate", (*mut Handle, u32);
     stream_destroy: "cuStreamDestroy_v2", (Handle);
-    stream_synchronize: "cuStreamSynchronize", (Handle);
     stream_begin_capture: "cuStreamBeginCapture_v2", (Handle, i32);
     stream_end_capture: "cuStreamEndCapture", (Handle, *mut Handle);
     graph_instantiate: "cuGraphInstantiateWithFlags", (*mut Handle, Handle, u64);

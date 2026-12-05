@@ -171,14 +171,6 @@ impl Context {
             .check(unsafe { (self.api.synchronize)() }, "synchronize CUDA")
     }
 
-    pub(super) fn synchronize_default(&self) -> Result<()> {
-        // SAFETY: NULL denotes the current context's legacy default stream.
-        self.api.check(
-            unsafe { (self.api.stream_synchronize)(std::ptr::null_mut()) },
-            "synchronize CUDA sequence control",
-        )
-    }
-
     pub(super) fn on_stream(
         &self,
         stream: usize,

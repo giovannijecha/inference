@@ -84,9 +84,6 @@ impl Ops for Cuda {
         if cfg!(feature = "cuda-timing") {
             return operation();
         }
-        // The nonblocking graph stream does not inherit default-stream
-        // ordering. Finish the cursor upload and any workspace reset first.
-        self.context.synchronize_default()?;
         if schedule.is_none() {
             *schedule = Some(Graph::new(&self.context)?);
         }
@@ -94,7 +91,9 @@ impl Ops for Cuda {
         if !graph.is_ready() {
             graph.capture(|stream| self.context.on_stream(stream, operation))?;
         }
-        graph.launch()
+        // Replay on the legacy default stream after the sequence upload.
+        // The caller's blocking logits/ID download completes this schedule.
+        graph.launch_default()
     }
 
     fn matrix(

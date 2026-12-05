@@ -116,23 +116,18 @@ impl Graph {
         Ok(())
     }
 
-    pub(super) fn launch(&self) -> Result<()> {
+    pub(super) fn launch_default(&self) -> Result<()> {
         let executable = self
             .executable
             .ok_or_else(|| Error::invalid("CUDA graph has not been captured"))?;
         let _current = self.context.enter()?;
         let api = &self.context.api;
-        let stream = self.stream as *mut c_void;
-        // SAFETY: both handles are live and belong to the current context.
+        // SAFETY: the executable belongs to this current context. The
+        // capture stream is independent of the replay stream; NULL selects
+        // the same legacy stream used by the sequence upload and result copy.
         api.check(
-            unsafe { (api.graph_launch)(executable as *mut c_void, stream) },
-            "launch CUDA graph",
-        )?;
-        // SAFETY: the stream remains live until Graph::drop; synchronization
-        // reports asynchronous graph execution errors before buffers are read.
-        api.check(
-            unsafe { (api.stream_synchronize)(stream) },
-            "synchronize CUDA graph stream",
+            unsafe { (api.graph_launch)(executable as *mut c_void, std::ptr::null_mut()) },
+            "launch CUDA graph on default stream",
         )
     }
 }
