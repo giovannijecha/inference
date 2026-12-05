@@ -43,6 +43,13 @@ fn sample_utc(engine: &str, prompt: usize, repeat: usize, edge: &str) {
     );
 }
 
+fn cuda_idle(milliseconds: usize, stage: &str) {
+    if milliseconds != 0 {
+        eprintln!("bench_idle_ms,{stage},{milliseconds}");
+        std::thread::sleep(std::time::Duration::from_millis(milliseconds as u64));
+    }
+}
+
 struct Workload {
     text: String,
     ids: Vec<u32>,
@@ -284,6 +291,9 @@ fn main() -> Result<()> {
     if let Some(executable) = &args.reference {
         reference::require_build(executable)?;
     }
+    if args.cuda.is_some() {
+        cuda_idle(args.cuda_idle_ms, "native_before_load");
+    }
     phase_utc("native_start");
     let started = Instant::now();
     let model = Model::load_on(&args.model, args.device())?;
@@ -305,6 +315,7 @@ fn main() -> Result<()> {
     for work in &workloads {
         let mut ids = None;
         if args.cuda.is_some() {
+            cuda_idle(args.cuda_idle_ms, "native_before_shape");
             // Warm the fixed shape as well as the initial short sequence.
             // Both engines do this outside all recorded timing intervals.
             for _ in 0..args.cuda_warmups {
@@ -345,7 +356,7 @@ fn main() -> Result<()> {
         if args.cuda.is_some() {
             // Let the whole-device sampler observe an unloaded baseline.
             // This idle gap is outside every request and load measurement.
-            std::thread::sleep(std::time::Duration::from_millis(750));
+            cuda_idle(args.cuda_idle_ms.max(750), "reference_before_load");
         }
         phase_utc("reference_start");
         let external =
@@ -361,6 +372,7 @@ fn main() -> Result<()> {
         }
         for (work, ids) in workloads.iter().zip(expected) {
             if args.cuda.is_some() {
+                cuda_idle(args.cuda_idle_ms, "reference_before_shape");
                 for _ in 0..args.cuda_warmups {
                     let warm = external.run(&work.ids, args.new_tokens)?;
                     if warm.prompt_tokens != work.ids.len() || warm.ids != ids {

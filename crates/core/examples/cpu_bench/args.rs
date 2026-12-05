@@ -3,7 +3,7 @@
 use inference_core::{CpuKernel, CudaCompute, Device};
 use std::{ffi::OsString, io, path::PathBuf};
 
-pub(super) const USAGE: &str = "Usage: cpu_bench <model.gguf> [--device cpu|cuda|cuda:N] [--cuda-compute f32|q16] [--cpu N|all] [--context N]\n  [--workload short|sliding | --prompts N,N --new-tokens N] [--repeat N]\n  [--cuda-warmups N] [--kernel scalar|avx2|avx2-batch|avx2-wide|vnni-precise|avx2-packed]\n  [--reference /path/to/llama-server]\nDefaults: CPU 0, context 512, short (32,128 + 8), 3 repetitions, scalar kernel.\nSliding: 256,384 + 64 at context 512. CUDA requires the cuda feature.\nEach engine runs one 5+2-token warmup; CUDA also warms each full shape N times (default 1, range 1..=32).\n--cpu all leaves host process affinity unchanged for both engines.";
+pub(super) const USAGE: &str = "Usage: cpu_bench <model.gguf> [--device cpu|cuda|cuda:N] [--cuda-compute f32|q16] [--cpu N|all] [--context N]\n  [--workload short|sliding | --prompts N,N --new-tokens N] [--repeat N]\n  [--cuda-warmups N] [--cuda-idle-ms N] [--kernel scalar|avx2|avx2-batch|avx2-wide|vnni-precise|avx2-packed]\n  [--reference /path/to/llama-server]\nDefaults: CPU 0, context 512, short (32,128 + 8), 3 repetitions, scalar kernel.\nSliding: 256,384 + 64 at context 512. CUDA requires the cuda feature.\nEach engine runs one 5+2-token warmup; CUDA also warms each full shape N times (default 1, range 1..=32).\n--cuda-idle-ms adds the same untimed idle interval before each engine load and each shape warmup (default 0, max 60000).\n--cpu all leaves host process affinity unchanged for both engines.";
 
 pub(super) struct Args {
     pub model: PathBuf,
@@ -13,6 +13,7 @@ pub(super) struct Args {
     pub new_tokens: usize,
     pub repeat: usize,
     pub cuda_warmups: usize,
+    pub cuda_idle_ms: usize,
     pub kernel: CpuKernel,
     pub cuda: Option<u32>,
     pub compute: CudaCompute,
@@ -35,6 +36,7 @@ impl Args {
             new_tokens: 8,
             repeat: 3,
             cuda_warmups: 1,
+            cuda_idle_ms: 0,
             kernel: CpuKernel::Scalar,
             cuda: None,
             compute: CudaCompute::F32,
@@ -43,6 +45,7 @@ impl Args {
         let mut explicit_kernel = false;
         let mut explicit_compute = false;
         let mut explicit_warmups = false;
+        let mut explicit_idle = false;
         let mut explicit_prompts = false;
         let mut explicit_new = false;
         let mut workload = None;
@@ -105,6 +108,13 @@ impl Args {
                     explicit_warmups = true;
                     parsed.cuda_warmups = parse(value)?;
                 }
+                Some("--cuda-idle-ms") => {
+                    if explicit_idle {
+                        return Err(invalid("duplicate CUDA idle option"));
+                    }
+                    explicit_idle = true;
+                    parsed.cuda_idle_ms = parse(value)?;
+                }
                 Some("--kernel") => {
                     explicit_kernel = true;
                     parsed.kernel = value.parse().map_err(invalid)?
@@ -122,6 +132,11 @@ impl Args {
         if (parsed.cuda.is_none() && explicit_warmups) || !(1..=32).contains(&parsed.cuda_warmups) {
             return Err(invalid(
                 "--cuda-warmups requires CUDA placement and 1..=32 warmups",
+            ));
+        }
+        if (parsed.cuda.is_none() && explicit_idle) || parsed.cuda_idle_ms > 60_000 {
+            return Err(invalid(
+                "--cuda-idle-ms requires CUDA placement and 0..=60000 ms",
             ));
         }
         if let Some(workload) = workload {
@@ -198,12 +213,17 @@ mod tests {
         assert_eq!(selected.prompts, [256, 384]);
         assert_eq!(selected.new_tokens, 64);
         assert_eq!(selected.cuda_warmups, 1);
+        assert_eq!(selected.cuda_idle_ms, 0);
         let warmed = parse(&["x.gguf", "--device", "cuda", "--cuda-warmups", "8"]);
         assert_eq!(warmed.cuda_warmups, 8);
+        let cooled = parse(&["x.gguf", "--device", "cuda", "--cuda-idle-ms", "20000"]);
+        assert_eq!(cooled.cuda_idle_ms, 20_000);
         for invalid_args in [
             &["x.gguf", "--cuda-warmups", "8"][..],
             &["x.gguf", "--device", "cuda", "--cuda-warmups", "0"][..],
             &["x.gguf", "--device", "cuda", "--cuda-warmups", "33"][..],
+            &["x.gguf", "--cuda-idle-ms", "20000"][..],
+            &["x.gguf", "--device", "cuda", "--cuda-idle-ms", "60001"][..],
         ] {
             assert!(Args::parse(invalid_args.iter().map(OsString::from)).is_err());
         }
