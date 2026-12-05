@@ -39,10 +39,16 @@ impl Cuda {
             }
             return consume(encoding);
         }
-        if input.producer_encoded()
-            && let Some(encoding) = input.quant_batch_encoding(columns, count, planes)
-        {
+        if let Some(encoding) = input.quant_batch_storage(columns, count, planes) {
+            if !input.producer_encoded() || !count.is_multiple_of(8) {
+                prepare(encoding)?;
+            }
             return consume(encoding);
+        }
+        if self.context.capturing() {
+            return Err(Error::device(
+                "captured Q16 batch requires workspace-owned encoding",
+            ));
         }
         // Default-stream ordering and the lock protect batch encoding until
         // all its consumers are enqueued; graphs use per-session space.
@@ -169,6 +175,7 @@ impl Cuda {
         output: &mut Buffer,
         count: usize,
     ) -> Result<()> {
+        output.set_producer_encoded(false);
         let rows = dim(gate.rows);
         let columns = dim(gate.columns);
         self.with_quantized(input, gate.columns, count, |[digits, scales, flags]| {

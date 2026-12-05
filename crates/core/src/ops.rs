@@ -184,9 +184,13 @@ pub(crate) trait Ops: Sized {
     fn prepare_batch(&self, _batch: Batch, _tokens: &[u32], _ids: &mut Self::Ids) -> Result<()> {
         Ok(())
     }
-    /// Execute the same single-token recipe, optionally replaying a device
-    /// schedule bound to this workspace's stable buffer addresses.
-    fn decode(
+    /// Whether a repeated multi-token shape can use a captured device recipe.
+    fn schedules_prefill(&self) -> bool {
+        false
+    }
+    /// Execute the same recipe, optionally replaying a device schedule
+    /// bound to this workspace's stable buffer addresses.
+    fn execute_schedule(
         &self,
         _schedule: &mut Self::Schedule,
         operation: impl FnOnce() -> Result<()>,

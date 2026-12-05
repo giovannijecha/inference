@@ -41,15 +41,19 @@ impl Cuda {
         let (f, ffn_end) = layout(ffn);
         let arena = self
             .allocate(conv_end.max(attention_end).max(ffn_end), false)?
-            .with_quant_encoding(
-                width.max(hidden).max(heads.query_width()),
+            .with_quant_batch_encoding(
+                width
+                    .max(hidden)
+                    .max(heads.query_width())
+                    .next_multiple_of(32),
+                count,
                 self.quant_planes(),
             )?;
         Ok(LayerScratch {
             conv_in: arena.view(c[0], conv[0])?,
             conv_out: {
                 let out = arena.view(c[1], conv[1])?;
-                if width.is_multiple_of(32) {
+                if count == 1 && width.is_multiple_of(32) {
                     out.for_encoded_producer()
                 } else {
                     out
@@ -61,7 +65,7 @@ impl Cuda {
             gates: arena.view(a[3], attention[3])?,
             attended: {
                 let out = arena.view(a[4], attention[4])?;
-                if heads.width.is_multiple_of(32) {
+                if count == 1 && heads.width.is_multiple_of(32) {
                     out.for_encoded_producer()
                 } else {
                     out

@@ -72,9 +72,9 @@ impl Buffer {
             offset: self.offset + offset * 4,
             bytes: len * 4,
             quant_encoding: self.quant_encoding.clone(),
-            batch_quant_encoding: false,
-            // A slice may start at a different token than its producer's
-            // single-vector encoding; encode it explicitly when consumed.
+            batch_quant_encoding: self.batch_quant_encoding,
+            // Shared storage is not a valid encoding of this view until
+            // explicitly produced or prepared for its next projection.
             producer_encoded: false,
         })
     }
@@ -131,19 +131,28 @@ impl Buffer {
         count: usize,
         planes: usize,
     ) -> Option<[u64; 3]> {
-        if !self.batch_quant_encoding
-            || count < 8
-            || !count.is_multiple_of(8)
-            || !width.is_multiple_of(32)
-            || planes == 0
-        {
+        if count < 8 || !count.is_multiple_of(8) {
+            return None;
+        }
+        self.quant_batch_storage(width, count, planes)
+    }
+
+    /// Storage for a batch, including explicitly encoded padded tails.
+    pub(super) fn quant_batch_storage(
+        &self,
+        width: usize,
+        count: usize,
+        planes: usize,
+    ) -> Option<[u64; 3]> {
+        if !self.batch_quant_encoding || count < 2 || !width.is_multiple_of(32) || planes == 0 {
             return None;
         }
         let allocation = self.quant_encoding.as_ref()?;
-        let groups = (width / 32).checked_mul(count)?;
+        let padded = count.checked_add(7)? / 8 * 8;
+        let groups = (width / 32).checked_mul(padded)?;
         let bytes = groups
             .checked_mul(32 * planes + 8)?
-            .checked_add(count.checked_mul(4)?)?;
+            .checked_add(padded.checked_mul(4)?)?;
         if bytes > allocation.bytes {
             return None;
         }

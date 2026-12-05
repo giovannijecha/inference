@@ -53,6 +53,58 @@ fn cuda_q16_sessions_keep_causal_state_across_tiles_and_reuse() {
     assert_eq!(a, b);
 }
 
+#[test]
+#[ignore = "requires an explicitly selected CUDA GPU"]
+fn cuda_q16_repeated_prefill_shapes_advance_current_session() {
+    let mut checkpoint = common::lfm3::checkpoint(Encoding::Q8, [0, 2, 2]);
+    checkpoint
+        .metadata
+        .retain(|(key, _)| key != "lfm3.context_length");
+    checkpoint.put("lfm3.context_length", 4, 128_u32.to_le_bytes().to_vec());
+    let file = FileFixture::write(&checkpoint.bytes());
+    let cpu = Model::load(file.path()).unwrap();
+    let gpu = Model::load_on(
+        file.path(),
+        Device::Cuda {
+            ordinal: 0,
+            compute: CudaCompute::Q16,
+        },
+    )
+    .unwrap();
+    let compare = |a: &[f32], b: &[f32]| {
+        assert_eq!(winner(a), winner(b));
+        assert!(
+            a.iter()
+                .zip(b)
+                .all(|(&x, &y)| x.is_finite() && y.is_finite() && (x - y).abs() <= 5e-3)
+        );
+    };
+    for count in [32, 33] {
+        // First run captures and replays; the second recycles the workspace.
+        // Every append has different IDs and a different populated position.
+        for pass in 0..2 {
+            let mut reference = cpu.session(128).unwrap();
+            let mut actual = gpu.session(128).unwrap();
+            let mut other = gpu.session(128).unwrap();
+            for append in 0..3 {
+                let tokens: Vec<_> = (0..count)
+                    .map(|i| u32::from(b'A' + ((i * 3 + append + pass * 2) % 6) as u8))
+                    .collect();
+                // Another live session must not overwrite captured encoding.
+                other.prefill(&tokens).unwrap();
+                compare(
+                    reference.prefill(&tokens).unwrap(),
+                    actual.prefill(&tokens).unwrap(),
+                );
+            }
+            compare(reference.step(65).unwrap(), actual.step(65).unwrap());
+            // Drop the other workspace after the tested one is recycled.
+            drop(actual);
+            drop(other);
+        }
+    }
+}
+
 fn winner(scores: &[f32]) -> usize {
     let mut best = 0;
     for index in 1..scores.len() {

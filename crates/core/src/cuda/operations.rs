@@ -75,7 +75,11 @@ impl Ops for Cuda {
         }
     }
 
-    fn decode(
+    fn schedules_prefill(&self) -> bool {
+        self.quant_planes() != 0 && !cfg!(feature = "cuda-timing")
+    }
+
+    fn execute_schedule(
         &self,
         schedule: &mut Option<Graph>,
         operation: impl FnOnce() -> Result<()>,

@@ -252,6 +252,10 @@ impl Context {
         operation()
     }
 
+    pub(super) fn capturing(&self) -> bool {
+        !self.stream().is_null()
+    }
+
     fn stream(&self) -> *mut c_void {
         let (context, stream) = LAUNCH_STREAM.get();
         if context == self.raw {

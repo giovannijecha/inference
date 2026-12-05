@@ -7,8 +7,9 @@ use crate::{
 };
 
 pub(crate) struct Workspace<D: Ops> {
-    // A captured schedule must be released before decode, state, and logits.
+    // Captured schedules must be released before scratch, state, and logits.
     schedule: D::Schedule,
+    prefill_schedule: Option<(usize, D::Schedule)>,
     context: usize,
     tile: TileSize,
     memories: Vec<mixer::State<D>>,
@@ -81,6 +82,7 @@ impl<D: Ops> Network<D> {
             .collect::<Result<_>>()?;
         Ok(Box::new(Workspace {
             schedule: Default::default(),
+            prefill_schedule: None,
             context,
             tile,
             memories,
@@ -120,6 +122,7 @@ impl<D: Ops> Network<D> {
                 .as_ref()
                 .is_none_or(|buffers| buffers.capacity < needed)
             {
+                work.prefill_schedule = None;
                 drop(work.prefill.take());
                 work.prefill = Some(Box::new(WorkBuffers::new(
                     d,
@@ -131,6 +134,7 @@ impl<D: Ops> Network<D> {
         }
         let Workspace {
             schedule,
+            prefill_schedule,
             tile,
             memories,
             decode,
@@ -148,10 +152,35 @@ impl<D: Ops> Network<D> {
         {
             let batch = Batch { start, count: 1 };
             d.prepare_batch(batch, tokens, &mut buffers.ids)?;
-            d.decode(schedule, || {
+            d.execute_schedule(schedule, || {
                 self.eval_batch(batch, tokens, memories, buffers)?;
                 self.finish_logits(buffers, device_logits, 1, host)
             })?;
+            return self.read_output(device_logits, host, greedy);
+        }
+        if use_prefill
+            && tokens.len() >= 32
+            && tokens.len() <= tile.capacity
+            && d.schedules_prefill()
+            && let Some(host) = logits
+        {
+            let count = tokens.len();
+            let batch = Batch { start, count };
+            d.prepare_batch(batch, tokens, &mut buffers.ids)?;
+            let mut operation = || {
+                self.eval_batch(batch, tokens, memories, buffers)?;
+                self.finish_logits(buffers, device_logits, count, host)
+            };
+            // Do not pay capture cost for a new shape used only once.
+            // The next evaluation of this shape can retain its schedule.
+            if let Some((shape, schedule)) = prefill_schedule
+                && *shape == count
+            {
+                d.execute_schedule(schedule, operation)?;
+            } else {
+                *prefill_schedule = Some((count, Default::default()));
+                operation()?;
+            }
             return self.read_output(device_logits, host, greedy);
         }
         let mut offset = 0;
