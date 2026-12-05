@@ -413,5 +413,6 @@ fn normalization_residual_activation_and_rotary_match_scalar() {
 }
 
 mod quantized;
+mod quantized_long;
 mod sequence;
 mod storage;

@@ -59,7 +59,7 @@ DEVICE void quantized_vector_tile(const u8 *weights, const float *input,
                                   const u8 *digits, const float *scales,
                                   const u32 *flags, float *out,
                                   u32 columns, u32 rows, u32 row_group) {
-    SHARED float partial[8][16];
+    SHARED float partial[16][16];
     const u32 tid = thread_x();
     const u32 lane = tid % 32;
     const u32 warp = tid / 32;
@@ -99,7 +99,7 @@ DEVICE void quantized_vector_tile(const u8 *weights, const float *input,
     }
 }
 
-// Reuse one count=1 pack. Launch 128 or 256 threads, grid ceil(rows/16).
+// Reuse one count=1 pack. Launch 128, 256 or 512 threads, grid ceil(rows/16).
 KERNEL void project_q8_quantized(const u8 *weights, const float *input,
                                  const u8 *digits, const float *scales,
                                  const u32 *flags, float *out,

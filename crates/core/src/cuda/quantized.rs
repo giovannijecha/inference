@@ -87,7 +87,12 @@ impl Cuda {
         let rows = dim(matrix.rows);
         let columns = dim(matrix.columns);
         if count == 1 {
-            launch!(self, ProjectQuantized, [rows.div_ceil(16), 1, 1], 256;
+            let threads = if columns >= 4096 && rows <= 4096 {
+                512
+            } else {
+                256
+            };
+            launch!(self, ProjectQuantized, [rows.div_ceil(16), 1, 1], threads;
                 matrix.data.pointer(), input.pointer(), digits, scales, flags,
                 output.pointer(), columns, rows)
         } else {

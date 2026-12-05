@@ -42,7 +42,7 @@ fn fixed_block(values: &[f32]) -> Option<FixedBlock> {
     })
 }
 
-fn scalar(bytes: &[u8], input: &[f32], columns: usize, rows: usize) -> Vec<f32> {
+pub(super) fn scalar(bytes: &[u8], input: &[f32], columns: usize, rows: usize) -> Vec<f32> {
     let blocks = columns / 32;
     input
         .chunks_exact(columns)
