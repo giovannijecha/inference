@@ -17,6 +17,7 @@ pub(crate) struct Buffer {
     bytes: usize,
     // Opt-in vector encoding is bound to this workspace's captured schedule.
     quant_encoding: Option<Arc<Allocation>>,
+    batch_quant_encoding: bool,
     producer_encoded: bool,
 }
 
@@ -41,6 +42,7 @@ impl Buffer {
             offset: 0,
             bytes,
             quant_encoding: None,
+            batch_quant_encoding: false,
             producer_encoded: false,
         };
         context.account_allocation(bytes);
@@ -70,6 +72,7 @@ impl Buffer {
             offset: self.offset + offset * 4,
             bytes: len * 4,
             quant_encoding: self.quant_encoding.clone(),
+            batch_quant_encoding: false,
             // A slice may start at a different token than its producer's
             // single-vector encoding; encode it explicitly when consumed.
             producer_encoded: false,
@@ -99,8 +102,58 @@ impl Buffer {
         Some([digits, scales, scales + (blocks * 4) as u64])
     }
 
-    // This buffer has a known producer which also encodes a single-token
-    // vector before the next projection consumes it.
+    pub(super) fn with_quant_batch_encoding(
+        mut self,
+        width: usize,
+        count: usize,
+        planes: usize,
+    ) -> Result<Self> {
+        if planes == 0 {
+            return Ok(self);
+        }
+        if count == 1 || !width.is_multiple_of(32) {
+            return self.with_quant_encoding(width, planes);
+        }
+        let tokens = count.next_multiple_of(8);
+        let bytes = (width / 32)
+            .checked_mul(tokens)
+            .and_then(|groups| groups.checked_mul(32 * planes + 8))
+            .and_then(|bytes| bytes.checked_add(tokens.checked_mul(4)?))
+            .ok_or_else(|| Error::invalid("CUDA quantized batch capacity overflow"))?;
+        self.quant_encoding = Some(Self::new(&self.owner.context, bytes, false)?.owner);
+        self.batch_quant_encoding = true;
+        Ok(self)
+    }
+
+    pub(super) fn quant_batch_encoding(
+        &self,
+        width: usize,
+        count: usize,
+        planes: usize,
+    ) -> Option<[u64; 3]> {
+        if !self.batch_quant_encoding
+            || count < 8
+            || !count.is_multiple_of(8)
+            || !width.is_multiple_of(32)
+            || planes == 0
+        {
+            return None;
+        }
+        let allocation = self.quant_encoding.as_ref()?;
+        let groups = (width / 32).checked_mul(count)?;
+        let bytes = groups
+            .checked_mul(32 * planes + 8)?
+            .checked_add(count.checked_mul(4)?)?;
+        if bytes > allocation.bytes {
+            return None;
+        }
+        let digits = allocation.pointer;
+        let scales = digits + (groups * 32 * planes) as u64;
+        Some([digits, scales, scales + (groups * 4) as u64])
+    }
+
+    // This buffer has a known producer which also encodes eligible vectors
+    // or complete token panels before the next projection consumes them.
     pub(super) fn for_encoded_producer(mut self) -> Self {
         self.producer_encoded = self.quant_encoding.is_some();
         self

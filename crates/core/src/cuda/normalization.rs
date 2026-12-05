@@ -47,6 +47,14 @@ impl Cuda {
                 && output.len() >= rows.len() * width,
         )?;
         if self.quant_planes() != 0 {
+            if output.producer_encoded()
+                && let Some([digits, scales, flags]) =
+                    output.quant_batch_encoding(width, rows.len(), self.quant_planes())
+            {
+                return launch!(self, NormQ16Batch, [dim(rows.len()), 1, 1], 256;
+                    input.pointer(), weights.pointer(), output.pointer(), digits, scales, flags,
+                    dim(width), dim(rows.start), epsilon);
+            }
             let [digits, scales, flags] = self.producer_encoding(output, width, rows.len())?;
             launch!(self, NormQ16, [dim(rows.len()), 1, 1], quantized_norm_threads(width, rows.len());
                 input.pointer(), weights.pointer(), output.pointer(), digits, scales, flags,
@@ -76,6 +84,14 @@ impl Cuda {
                 && normalized.len() >= count * width,
         )?;
         if self.quant_planes() != 0 {
+            if normalized.producer_encoded()
+                && let Some([digits, scales, flags]) =
+                    normalized.quant_batch_encoding(width, count, self.quant_planes())
+            {
+                return launch!(self, ResidualNormQ16Batch, [dim(count), 1, 1], 256;
+                    input.pointer(), branch.pointer(), weights[0].pointer(), weights[1].pointer(),
+                    normalized.pointer(), digits, scales, flags, dim(width), epsilon);
+            }
             let [digits, scales, flags] = self.producer_encoding(normalized, width, count)?;
             launch!(self, ResidualNormQ16, [dim(count), 1, 1], quantized_norm_threads(width, count);
                 input.pointer(), branch.pointer(), weights[0].pointer(), weights[1].pointer(),

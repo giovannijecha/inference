@@ -39,6 +39,11 @@ impl Cuda {
             }
             return consume(encoding);
         }
+        if input.producer_encoded()
+            && let Some(encoding) = input.quant_batch_encoding(columns, count, planes)
+        {
+            return consume(encoding);
+        }
         // Default-stream ordering and the lock protect batch encoding until
         // all its consumers are enqueued; graphs use per-session space.
         let capacity = count.next_multiple_of(8) * columns;

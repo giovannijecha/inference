@@ -1,6 +1,6 @@
 //! Independent scalar calculation for the declared 16-bit activation profile.
 
-use super::{close, download, encoded, values};
+use super::{Buffer, close, download, encoded, values};
 use crate::{
     CudaCompute,
     cuda::Cuda,
@@ -300,6 +300,68 @@ fn normalized_vector_encoding_matches_separate_packing() {
     d.project(&matrix, &fused, &mut a, 1).unwrap();
     d.project(&matrix, &separate, &mut b, 1).unwrap();
     close(&download(&a, width), &download(&b, width), 0.0);
+}
+
+#[test]
+#[ignore = "requires a compute capability 12.0 CUDA device"]
+fn normalized_batch_encoding_matches_separate_packing_across_populated_sizes() {
+    let d = Cuda::open(0, CudaCompute::Q16).unwrap();
+    let _guard = d.enter().unwrap();
+    let (width, rows) = (96, 64);
+    let matrix = d
+        .matrix(
+            WeightType::Q8_0,
+            width,
+            rows,
+            encoded(WeightType::Q8_0, width, rows),
+        )
+        .unwrap();
+    let mut weights = values(width, 7);
+    weights[..32].fill(1e-35); // exercise exceptional batch flags as well
+    let pre = d.vector(weights).unwrap();
+    let post = d.vector(values(width, 11)).unwrap();
+    let mut fused = d.normalized_input(width, 128).unwrap();
+    let mut separate = d.projection_input(width, 128).unwrap();
+    for count in [8, 64, 65, 128, 32] {
+        let source = values(width * count, count);
+        let input = d.vector(source.clone()).unwrap();
+        d.norm(&input, 0..count, &pre, 1e-5, &mut fused).unwrap();
+        d.norm(&input, 0..count, &pre, 1e-5, &mut separate).unwrap();
+        let verify = |fused: &Buffer, separate: &Buffer| {
+            close(
+                &download(fused, count * width),
+                &download(separate, count * width),
+                0.0,
+            );
+            let mut a = d.scratch(count * rows).unwrap();
+            let mut b = d.scratch(count * rows).unwrap();
+            d.project(&matrix, fused, &mut a, count).unwrap();
+            d.project(&matrix, separate, &mut b, count).unwrap();
+            close(
+                &download(&a, count * rows),
+                &download(&b, count * rows),
+                0.0,
+            );
+        };
+        verify(&fused, &separate);
+        let branch = values(width * count, 19);
+        let mut left = d.vector(source.clone()).unwrap();
+        let mut right = d.vector(source).unwrap();
+        let mut l = d.vector(branch.clone()).unwrap();
+        let mut r = d.vector(branch).unwrap();
+        d.residual_norm(&mut left, &mut l, [&post, &pre], 1e-5, count, &mut fused)
+            .unwrap();
+        d.residual_norm(
+            &mut right,
+            &mut r,
+            [&post, &pre],
+            1e-5,
+            count,
+            &mut separate,
+        )
+        .unwrap();
+        verify(&fused, &separate);
+    }
 }
 
 #[test]

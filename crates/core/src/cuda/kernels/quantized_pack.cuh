@@ -94,6 +94,17 @@ DEVICE void qpack_store_batch(const Q16Code &code, u32 token, u32 block,
     }
 }
 
+DEVICE void qpack_finish_token_flags(u32 unsafe, u32 blocks, u32 padded,
+                                     u32 token, u32 *flags, u32 *exceptional) {
+    const u32 warp = thread_x() / 32;
+    if (thread_x() % 32 == 0) exceptional[warp] = unsafe;
+    barrier();
+    if (thread_x() == 0) {
+        for (u32 w = 0; w < block_size() / 32; ++w) unsafe |= exceptional[w];
+        flags[padded * blocks + token] = unsafe;
+    }
+}
+
 // Launch 128 or 256 threads. For count=1, grid.x=ceil(blocks/warps), digits
 // are row-major low32/high32 and scales/flags have blocks entries. Otherwise
 // grid.x=ceil(count.next_multiple_of(8)*blocks/warps); digits are
@@ -147,10 +158,5 @@ KERNEL void pack_quantized_tokens(const float *input, u8 *digits,
         qpack_store_batch(code, token, block, blocks, lane, digits, scales, flags);
         unsafe |= code.unsafe;
     }
-    if (lane == 0) exceptional[warp] = unsafe;
-    barrier();
-    if (thread_x() == 0) {
-        for (u32 w = 0; w < warps; ++w) unsafe |= exceptional[w];
-        flags[padded * blocks + token] = unsafe;
-    }
+    qpack_finish_token_flags(unsafe, blocks, padded, token, flags, exceptional);
 }

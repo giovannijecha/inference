@@ -70,14 +70,8 @@ KERNEL void norm_q16(const float *input, const float *weights, float *out,
     }
 }
 
-KERNEL void residual_norm_q16(float *input, float *branch, const float *post,
-                              const float *pre, float *normalized,
-                              u8 *digits, float *scales, u32 *flags,
-                              u32 width, float epsilon) {
-    SHARED float reduction[32];
-    float *src = branch + block_x() * width;
-    float *dst = input + block_x() * width;
-    float *next = normalized + block_x() * width;
+DEVICE float residual_pre_scale(float *src, float *dst, const float *post,
+                                u32 width, float epsilon, float *reduction) {
     const float scale = parallel_rms(src, width, epsilon, reduction);
     float sum = 0.0f;
     for (u32 i = thread_x(); i < width; i += block_size()) {
@@ -87,12 +81,70 @@ KERNEL void residual_norm_q16(float *input, float *branch, const float *post,
         dst[i] = combined;
         sum += combined * combined;
     }
-    const float pre_scale = 1.0f / root(reduce_sum(sum, reduction) / static_cast<float>(width) + epsilon);
+    return 1.0f / root(reduce_sum(sum, reduction) / static_cast<float>(width) + epsilon);
+}
+
+KERNEL void residual_norm_q16(float *input, float *branch, const float *post,
+                              const float *pre, float *normalized,
+                              u8 *digits, float *scales, u32 *flags,
+                              u32 width, float epsilon) {
+    SHARED float reduction[32];
+    float *src = branch + block_x() * width;
+    float *dst = input + block_x() * width;
+    float *next = normalized + block_x() * width;
+    const float pre_scale = residual_pre_scale(src, dst, post, width, epsilon, reduction);
     for (u32 i = thread_x(); i < width; i += block_size()) {
         const float value = dst[i] * pre_scale * pre[i];
         next[i] = value;
         if (digits != nullptr) qpack_store_vector(value, i, digits, scales, flags);
     }
+}
+
+DEVICE u32 qpack_normalized_batch(float value, u32 i, u32 width,
+                                   u8 *digits, float *scales, u32 *flags) {
+    const Q16Code code = qpack_vector_value(value);
+    qpack_store_batch(code, block_x(), i / 32, width / 32, i % 32,
+                      digits, scales, flags);
+    return code.unsafe;
+}
+
+// Complete, aligned token panels use the batch B layout directly. Each
+// normalized row is produced and encoded by the same CTA; its aggregate
+// flag is published after all of its per-block flags have been written.
+KERNEL void norm_q16_batch(const float *input, const float *weights, float *out,
+                           u8 *digits, float *scales, u32 *flags,
+                           u32 width, u32 first, float epsilon) {
+    SHARED float reduction[32];
+    SHARED u32 exceptional[8];
+    const float *source = input + (block_x() + first) * width;
+    float *dst = out + block_x() * width;
+    const float scale = parallel_rms(source, width, epsilon, reduction);
+    u32 unsafe = 0;
+    for (u32 i = thread_x(); i < width; i += block_size()) {
+        const float value = source[i] * scale * weights[i];
+        dst[i] = value;
+        unsafe |= qpack_normalized_batch(value, i, width, digits, scales, flags);
+    }
+    qpack_finish_token_flags(unsafe, width / 32, grid_size(), block_x(), flags, exceptional);
+}
+
+KERNEL void residual_norm_q16_batch(float *input, float *branch, const float *post,
+                                   const float *pre, float *normalized,
+                                   u8 *digits, float *scales, u32 *flags,
+                                   u32 width, float epsilon) {
+    SHARED float reduction[32];
+    SHARED u32 exceptional[8];
+    float *src = branch + block_x() * width;
+    float *dst = input + block_x() * width;
+    float *next = normalized + block_x() * width;
+    const float pre_scale = residual_pre_scale(src, dst, post, width, epsilon, reduction);
+    u32 unsafe = 0;
+    for (u32 i = thread_x(); i < width; i += block_size()) {
+        const float value = dst[i] * pre_scale * pre[i];
+        next[i] = value;
+        unsafe |= qpack_normalized_batch(value, i, width, digits, scales, flags);
+    }
+    qpack_finish_token_flags(unsafe, width / 32, grid_size(), block_x(), flags, exceptional);
 }
 
 KERNEL void swiglu(float *gate, const float *up, u32 len) {
