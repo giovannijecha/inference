@@ -116,6 +116,9 @@ pub(crate) trait Ops: Sized {
     fn rotation_buffer(&self, pairs: usize) -> Result<Self::Rotations>;
     fn conv_state(&self, width: usize, taps: usize) -> Result<Self::Conv>;
     fn kv_state(&self, context: usize, heads: Heads) -> Result<Self::Kv>;
+    fn attention_scratch(&self, context: usize, _heads: Heads) -> Result<Self::Buffer> {
+        self.scratch(context)
+    }
     fn logits_buffer(&self, vocab: usize) -> Result<Self::Logits>;
 
     /// Prepare only sequence control, outside any captured compute schedule.

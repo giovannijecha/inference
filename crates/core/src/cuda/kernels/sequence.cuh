@@ -104,3 +104,93 @@ KERNEL void attention(const float *q, const float *keys, const float *values,
         out[i * width + d] = sum * gate;
     }
 }
+
+// Decode at a populated position can distribute each query over independent
+// causal chunks. The merge uses their log-sum-exp statistics; no future KV
+// is read, and the chunk grid is stable across captured decode positions.
+KERNEL void attention_partial(const float *q, const float *keys, const float *values,
+                              float *partials, const u32 *cursor,
+                              u32 query, u32 kv, u32 width, u32 window, u32 chunks) {
+    SHARED float scores[64];
+    SHARED float reduction[32];
+    const u32 head = block_x() / chunks;
+    const u32 chunk = block_x() % chunks;
+    const u32 position = cursor[0];
+    const u32 first = window != 0 && position + 1 > window ? position + 1 - window : 0;
+    const u32 start = first + chunk * 64;
+    float *partial = partials + block_x() * (width + 2);
+    if (start > position) {
+        if (thread_x() == 0) {
+            partial[0] = negative_infinity();
+            partial[1] = 0.0f;
+        }
+        for (u32 d = thread_x(); d < width; d += block_size())
+            partial[2 + d] = 0.0f;
+        return;
+    }
+    const u32 length = position + 1 - start < 64 ? position + 1 - start : 64;
+    const u32 kv_head = head / (query / kv);
+    const u32 stride = kv * width;
+    const u32 lane = thread_x() % 32;
+    const u32 warp = thread_x() / 32;
+    const float *row = q + head * width;
+    const float scale = 1.0f / root(static_cast<float>(width));
+    for (u32 t = warp; t < length; t += block_size() / 32) {
+        const float *key = keys + (start + t) * stride + kv_head * width;
+        float dot = 0.0f;
+        for (u32 d = lane; d < width; d += 32)
+            dot += row[d] * key[d];
+        dot = warp_sum(dot);
+        if (lane == 0) scores[t] = dot * scale;
+    }
+    barrier();
+    float maximum = thread_x() < length ? scores[thread_x()] : negative_infinity();
+    maximum = reduce_max(maximum, reduction);
+    float probability = 0.0f;
+    if (thread_x() < length) {
+        probability = exponential(scores[thread_x()] - maximum);
+        scores[thread_x()] = probability;
+    }
+    const float total = reduce_sum(probability, reduction);
+    if (thread_x() == 0) {
+        partial[0] = maximum;
+        partial[1] = total;
+    }
+    for (u32 d = thread_x(); d < width; d += block_size()) {
+        float sum = 0.0f;
+        for (u32 t = 0; t < length; ++t)
+            sum += scores[t] * values[(start + t) * stride + kv_head * width + d];
+        partial[2 + d] = sum;
+    }
+}
+
+KERNEL void attention_merge(const float *partials, const float *gates, float *out,
+                            u32 width, u32 chunks) {
+    SHARED float weights[16];
+    SHARED float denominator;
+    const u32 head = block_x();
+    const float *base = partials + head * chunks * (width + 2);
+    if (thread_x() == 0) {
+        float maximum = negative_infinity();
+        for (u32 c = 0; c < chunks; ++c) {
+            const float *p = base + c * (width + 2);
+            maximum = maximum > p[0] ? maximum : p[0];
+        }
+        float total = 0.0f;
+        for (u32 c = 0; c < chunks; ++c) {
+            const float *p = base + c * (width + 2);
+            const float factor = p[1] == 0.0f ? 0.0f : exponential(p[0] - maximum);
+            weights[c] = factor;
+            total += factor * p[1];
+        }
+        denominator = total;
+    }
+    barrier();
+    const float gate = sigmoid(gates[head]);
+    for (u32 d = thread_x(); d < width; d += block_size()) {
+        float sum = 0.0f;
+        for (u32 c = 0; c < chunks; ++c)
+            sum += weights[c] * base[c * (width + 2) + 2 + d];
+        out[head * width + d] = (sum / denominator) * gate;
+    }
+}

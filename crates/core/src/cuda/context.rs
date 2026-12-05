@@ -58,6 +58,8 @@ kernels! {
     ShortConv: c"short_conv",
     PrepareAttention: c"prepare_attention",
     Attention: c"attention",
+    AttentionPartial: c"attention_partial",
+    AttentionMerge: c"attention_merge",
 }
 
 pub(super) struct Context {

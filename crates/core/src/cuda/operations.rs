@@ -162,6 +162,11 @@ impl Ops for Cuda {
         })
     }
 
+    fn attention_scratch(&self, context: usize, heads: Heads) -> Result<Buffer> {
+        let chunks = context.div_ceil(64);
+        self.allocate(heads.query * chunks * (heads.width + 2), false)
+    }
+
     fn logits_buffer(&self, vocab: usize) -> Result<Buffer> {
         self.allocate(vocab, false)
     }
@@ -354,10 +359,22 @@ impl Ops for Cuda {
             args.k_norm.pointer(), args.rotations.pointer(), cache.keys.pointer(),
             cache.values.pointer(), args.sequence.ids.pointer(), dim(h.query), dim(h.kv), dim(width),
             args.epsilon)?;
-        launch!(self, Attention, [dim(batch.count * h.query), 1, 1], 128;
-            args.q.pointer(), cache.keys.pointer(), cache.values.pointer(), args.gates.pointer(),
-            args.output.pointer(), args.sequence.ids.pointer(), dim(h.query), dim(h.kv),
-            dim(width), dim(args.window.unwrap_or(0)))
+        if batch.count == 1 && cache.context >= 128 {
+            let chunks = cache.context.div_ceil(64);
+            require(args.scores.len() >= h.query * chunks * (width + 2))?;
+            launch!(self, AttentionPartial, [dim(h.query * chunks), 1, 1], 128;
+                args.q.pointer(), cache.keys.pointer(), cache.values.pointer(), args.scores.pointer(),
+                args.sequence.ids.pointer(), dim(h.query), dim(h.kv), dim(width),
+                dim(args.window.unwrap_or(0)), dim(chunks))?;
+            launch!(self, AttentionMerge, [dim(h.query), 1, 1], 128;
+                args.scores.pointer(), args.gates.pointer(), args.output.pointer(),
+                dim(width), dim(chunks))
+        } else {
+            launch!(self, Attention, [dim(batch.count * h.query), 1, 1], 128;
+                args.q.pointer(), cache.keys.pointer(), cache.values.pointer(), args.gates.pointer(),
+                args.output.pointer(), args.sequence.ids.pointer(), dim(h.query), dim(h.kv),
+                dim(width), dim(args.window.unwrap_or(0)))
+        }
     }
 
     fn logits(

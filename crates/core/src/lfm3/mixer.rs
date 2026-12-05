@@ -164,7 +164,7 @@ impl<D: Ops> Scratch<D> {
             v: rows(config.heads.kv_width())?,
             gates: rows(config.heads.query)?,
             attended: rows(config.heads.query_width())?,
-            scores: d.scratch(context)?,
+            scores: d.attention_scratch(context, config.heads)?,
             global_rotations: rotary()?,
             sliding_rotations: rotary()?,
         })
