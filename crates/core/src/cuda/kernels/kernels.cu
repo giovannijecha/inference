@@ -3,6 +3,8 @@
 #include "projection_int8.cuh"
 #include "projection_split_k.cuh"
 #include "quantized_projection.cuh"
+#include "quantized_tiled.cuh"
+#include "quantized_split_k.cuh"
 #include "quantized_vector.cuh"
 #include "elementwise.cuh"
 #include "sequence.cuh"

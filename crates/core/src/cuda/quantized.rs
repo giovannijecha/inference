@@ -78,7 +78,25 @@ impl Cuda {
         } else {
             let threads = if count <= 32 { 128 } else { 256 };
             let grid = [rows.div_ceil(16), dim(count).div_ceil(threads / 4), 1];
-            if rows.is_multiple_of(16) && dim(count).is_multiple_of(threads / 4) {
+            if rows.is_multiple_of(16) && count == 32 {
+                self.with_raw_scales([matrix], |[ws]| {
+                    launch!(self, BatchQuantizedSplitK, [rows / 16, 1, 1], 256;
+                        matrix.data.pointer(), ws, input.pointer(), digits, scales, flags,
+                        output.pointer(), columns, rows, dim(count))
+                })
+            } else if rows.is_multiple_of(32) && count.is_multiple_of(64) {
+                self.with_raw_scales([matrix], |[ws]| {
+                    launch!(self, BatchQuantizedTiled32, [rows / 32, dim(count / 64), 1], 128;
+                        matrix.data.pointer(), ws, input.pointer(), digits, scales, flags,
+                        output.pointer(), columns, rows, dim(count))
+                })
+            } else if rows.is_multiple_of(16) && count.is_multiple_of(64) {
+                self.with_raw_scales([matrix], |[ws]| {
+                    launch!(self, BatchQuantizedTiled16, [rows / 16, dim(count / 64), 1], 128;
+                        matrix.data.pointer(), ws, input.pointer(), digits, scales, flags,
+                        output.pointer(), columns, rows, dim(count))
+                })
+            } else if rows.is_multiple_of(16) && dim(count).is_multiple_of(threads / 4) {
                 self.with_raw_scales([matrix], |[ws]| {
                     launch!(self, BatchQuantizedFull, grid, threads;
                         matrix.data.pointer(), ws, input.pointer(), digits, scales, flags,
@@ -149,7 +167,19 @@ impl Cuda {
             } else {
                 let threads = if count <= 32 { 128 } else { 256 };
                 let grid = [rows.div_ceil(16), dim(count).div_ceil(threads / 4), 1];
-                if rows.is_multiple_of(16) && dim(count).is_multiple_of(threads / 4) {
+                if rows.is_multiple_of(16) && count == 32 {
+                    self.with_raw_scales([gate, up], |[gs, us]| {
+                        launch!(self, BatchQuantizedSwiGluSplitK, [rows / 16, 1, 1], 256;
+                            gate.data.pointer(), up.data.pointer(), gs, us, input.pointer(), digits, scales, flags,
+                            output.pointer(), columns, rows, dim(count))
+                    })
+                } else if rows.is_multiple_of(16) && count.is_multiple_of(64) {
+                    self.with_raw_scales([gate, up], |[gs, us]| {
+                        launch!(self, BatchQuantizedSwiGluTiled, [rows / 16, dim(count / 64), 1], 128;
+                            gate.data.pointer(), up.data.pointer(), gs, us, input.pointer(), digits, scales, flags,
+                            output.pointer(), columns, rows, dim(count))
+                    })
+                } else if rows.is_multiple_of(16) && dim(count).is_multiple_of(threads / 4) {
                     self.with_raw_scales([gate, up], |[gs, us]| {
                         launch!(self, BatchQuantizedSwiGluFull, grid, threads;
                             gate.data.pointer(), up.data.pointer(), gs, us, input.pointer(), digits, scales, flags,
