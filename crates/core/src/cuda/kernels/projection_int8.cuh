@@ -246,13 +246,6 @@ DEVICE bool int8_warp_any(bool predicate) {
     return ballot != 0;
 }
 
-DEVICE float int8_fma(float left, float right, float addend) {
-    float value;
-    asm("fma.rn.f32 %0, %1, %2, %3;"
-        : "=f"(value) : "f"(left), "f"(right), "f"(addend));
-    return value;
-}
-
 DEVICE bool int8_scale_product_safe(float scale) {
     const u32 exponent = (int8_bits(scale) >> 23) & 255;
     // The packed scale is zero or a bounded power of two. Every nonzero
@@ -322,15 +315,15 @@ DEVICE void int8_accumulate_block(const u8 *weights, const u16 *weight_scales,
         // even 32*128*255*257 is below 2^29. Convert each pair once.
         const int high = dot[4][i] * 256 + dot[3][i];
         const int low = dot[1][i] * 256 + dot[0][i];
-        const float upper = int8_fma(static_cast<float>(high), 256.0f,
+        const float upper = f32_madd(static_cast<float>(high), 256.0f,
                                      static_cast<float>(dot[2][i]));
-        fixed[i] = int8_fma(upper, 65536.0f, static_cast<float>(low));
+        fixed[i] = f32_madd(upper, 65536.0f, static_cast<float>(low));
     }
     if (!activation.correction) {
         #pragma unroll
         for (u32 i = 0; i < 4; ++i) {
             const float weight = weight_scale[i >= 2];
-            sum[i] = int8_fma(fixed[i], weight * activation.scale[i % 2], sum[i]);
+            sum[i] = f32_madd(fixed[i], weight * activation.scale[i % 2], sum[i]);
         }
     } else {
         #pragma unroll

@@ -50,6 +50,13 @@ DEVICE float half_value(u16 bits) {
     return out;
 }
 
+DEVICE float f32_madd(float left, float right, float addend) {
+    float value;
+    asm("fma.rn.f32 %0, %1, %2, %3;"
+        : "=f"(value) : "f"(left), "f"(right), "f"(addend));
+    return value;
+}
+
 DEVICE float shuffle_xor(float value, u32 bit) {
     float out;
     asm("shfl.sync.bfly.b32 %0, %1, %2, 31, -1;"

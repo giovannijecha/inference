@@ -70,20 +70,22 @@ fn grouped_attention_and_window_match_scalar_across_appends() {
 #[test]
 #[ignore = "requires a compute capability 12.0 CUDA device"]
 fn shared_attention_panels_respect_causal_tails_and_wrapped_history() {
-    let h = Heads {
-        query: 4,
-        kv: 2,
-        width: 128,
-    };
-    verify_attention(
-        h,
-        &[
-            (96, None, &[1, 33, 49, 1]),
-            (96, Some(31), &[1, 33, 49, 1]),
-            (300, None, &[1, 129, 129, 1]),
-            (512, Some(256), &[1, 299, 37, 1]),
-        ],
-    );
+    for query in [4, 8] {
+        let h = Heads {
+            query,
+            kv: 2,
+            width: 128,
+        };
+        verify_attention(
+            h,
+            &[
+                (96, None, &[1, 33, 49, 1]),
+                (96, Some(31), &[1, 33, 49, 1]),
+                (300, None, &[1, 129, 129, 1]),
+                (512, Some(256), &[1, 299, 37, 1]),
+            ],
+        );
+    }
 }
 
 #[test]

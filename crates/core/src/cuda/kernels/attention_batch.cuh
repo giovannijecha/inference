@@ -15,7 +15,8 @@ DEVICE float attention_nan() {
     return value;
 }
 
-// One 256-thread CTA serves eight adjacent query positions of one head.
+// A CTA shares K/V panels across adjacent queries of the same KV head.
+// Use eight tokens of one head, or four tokens of four grouped heads.
 // Each warp owns one query. Four 8-lane groups score four positions in
 // parallel; the padded key stride avoids bank conflicts between groups.
 // No global score matrix or downcast is needed. Only live positions from
@@ -25,21 +26,23 @@ KERNEL void attention_batch_width128(
     const float *keys, const float *values,
     const float *gates, float *out, const u32 *cursor,
     u32 query, u32 kv, u32 width, u32 window,
-    u32 capacity, u32 ring_mask, u32 count) {
+    u32 capacity, u32 ring_mask, u32 count, u32 head_shift) {
     SHARED float key_tile[16][136];
     SHARED float value_tile[16][128];
     const u32 tid = thread_x();
     const u32 warp = tid / 32;
     const u32 lane = tid % 32;
-    const u32 head = block_x();
-    const u32 group = block_y() * 8;
-    const u32 token = group + warp;
+    const u32 head_group = 1 << head_shift;
+    const u32 token_group = (block_size() / 32) >> head_shift;
+    const u32 head = block_x() * head_group + (warp & (head_group - 1));
+    const u32 group = block_y() * token_group;
+    const u32 token = group + (warp >> head_shift);
     const bool active = token < count;
     const u32 begin = cursor[0];
     const u32 position = begin + token;
     const u32 first = window != 0 && position + 1 > window
         ? position + 1 - window : 0;
-    const u32 last_token = group + 7 < count ? group + 7 : count - 1;
+    const u32 last_token = group + token_group <= count ? group + token_group - 1 : count - 1;
     const u32 last = begin + last_token;
     const u32 earliest = begin + group;
     const u32 union_first = window != 0 && earliest + 1 > window
@@ -59,7 +62,7 @@ KERNEL void attention_batch_width128(
     float output[4] = {};
     u32 bad = 0;
     for (u32 start = union_first; start <= last; start += 16) {
-        for (u32 item = tid; item < 16 * 128; item += 256) {
+        for (u32 item = tid; item < 16 * 128; item += block_size()) {
             const u32 t = item / 128;
             const u32 d = item % 128;
             const u32 time = start + t;
@@ -82,7 +85,7 @@ KERNEL void attention_batch_width128(
             float dot = 0.0f;
             #pragma unroll
             for (u32 part = 0; part < 16; ++part)
-                dot += query_values[part] * key_tile[t][lane % 8 + part * 8];
+                dot = f32_madd(query_values[part], key_tile[t][lane % 8 + part * 8], dot);
             dot += shuffle_xor(dot, 4);
             dot += shuffle_xor(dot, 2);
             dot += shuffle_xor(dot, 1);
@@ -120,7 +123,7 @@ KERNEL void attention_batch_width128(
                 const float probability = attention_shuffle(p, t);
                 #pragma unroll
                 for (u32 part = 0; part < 4; ++part)
-                    output[part] += probability * value_tile[t][lane + part * 32];
+                    output[part] = f32_madd(probability, value_tile[t][lane + part * 32], output[part]);
             }
         }
         barrier();
