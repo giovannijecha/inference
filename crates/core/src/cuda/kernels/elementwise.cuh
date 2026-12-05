@@ -56,18 +56,6 @@ KERNEL void residual_norm(float *input, float *branch, const float *post,
 // A normalized single-token row is a projection input. Each full warp
 // already owns 32 contiguous F32 output values, so encode those values
 // before storing them instead of launching a separate packing kernel.
-DEVICE void norm_q16_store(float value, u32 index, u8 *digits, float *scales, u32 *flags) {
-    const Q16Code code = qpack_vector_value(value);
-    const u32 block = index / 32;
-    const u32 lane = index % 32;
-    digits[block * 64 + lane] = code.low;
-    digits[block * 64 + 32 + lane] = code.high;
-    if (lane == 0) {
-        scales[block] = code.scale;
-        flags[block] = code.unsafe;
-    }
-}
-
 KERNEL void norm_q16(const float *input, const float *weights, float *out,
                      u8 *digits, float *scales, u32 *flags,
                      u32 width, u32 first, float epsilon) {
@@ -78,7 +66,7 @@ KERNEL void norm_q16(const float *input, const float *weights, float *out,
     for (u32 i = thread_x(); i < width; i += block_size()) {
         const float value = source[i] * scale * weights[i];
         dst[i] = value;
-        if (digits != nullptr) norm_q16_store(value, i, digits, scales, flags);
+        if (digits != nullptr) qpack_store_vector(value, i, digits, scales, flags);
     }
 }
 
@@ -103,7 +91,7 @@ KERNEL void residual_norm_q16(float *input, float *branch, const float *post,
     for (u32 i = thread_x(); i < width; i += block_size()) {
         const float value = dst[i] * pre_scale * pre[i];
         next[i] = value;
-        if (digits != nullptr) norm_q16_store(value, i, digits, scales, flags);
+        if (digits != nullptr) qpack_store_vector(value, i, digits, scales, flags);
     }
 }
 

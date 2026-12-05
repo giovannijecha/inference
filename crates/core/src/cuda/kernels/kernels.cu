@@ -6,6 +6,7 @@
 #include "quantized_tiled.cuh"
 #include "quantized_split_k.cuh"
 #include "quantized_vector.cuh"
+#include "quantized_vector_encoded.cuh"
 #include "elementwise.cuh"
 #include "sequence.cuh"
 #include "greedy.cuh"

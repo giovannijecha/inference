@@ -9,13 +9,18 @@ use crate::{Error, Result};
 use std::ops::Range;
 
 impl Cuda {
-    fn normalized_encoding(&self, output: &Buffer, width: usize, count: usize) -> Result<[u64; 3]> {
-        if count != 1 || !output.norm_encoded() || !width.is_multiple_of(32) {
+    pub(super) fn producer_encoding(
+        &self,
+        output: &Buffer,
+        width: usize,
+        count: usize,
+    ) -> Result<[u64; 3]> {
+        if count != 1 || !output.producer_encoded() || !width.is_multiple_of(32) {
             return Ok([0; 3]);
         }
         output
             .quant_encoding(width, self.quant_planes())
-            .ok_or_else(|| Error::device("missing normalized vector encoding"))
+            .ok_or_else(|| Error::device("missing producer vector encoding"))
     }
 
     pub(super) fn normalize(
@@ -34,7 +39,7 @@ impl Cuda {
                 && output.len() >= rows.len() * width,
         )?;
         if self.quant_planes() != 0 {
-            let [digits, scales, flags] = self.normalized_encoding(output, width, rows.len())?;
+            let [digits, scales, flags] = self.producer_encoding(output, width, rows.len())?;
             launch!(self, NormQ16, [dim(rows.len()), 1, 1], 256;
                 input.pointer(), weights.pointer(), output.pointer(), digits, scales, flags,
                 dim(width), dim(rows.start), epsilon)
@@ -63,7 +68,7 @@ impl Cuda {
                 && normalized.len() >= count * width,
         )?;
         if self.quant_planes() != 0 {
-            let [digits, scales, flags] = self.normalized_encoding(normalized, width, count)?;
+            let [digits, scales, flags] = self.producer_encoding(normalized, width, count)?;
             launch!(self, ResidualNormQ16, [dim(count), 1, 1], 256;
                 input.pointer(), branch.pointer(), weights[0].pointer(), weights[1].pointer(),
                 normalized.pointer(), digits, scales, flags, dim(width), epsilon)

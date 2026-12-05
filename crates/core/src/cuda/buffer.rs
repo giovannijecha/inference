@@ -17,7 +17,7 @@ pub(crate) struct Buffer {
     bytes: usize,
     // Opt-in vector encoding is bound to this workspace's captured schedule.
     quant_encoding: Option<Arc<Allocation>>,
-    norm_encoded: bool,
+    producer_encoded: bool,
 }
 
 impl Buffer {
@@ -41,7 +41,7 @@ impl Buffer {
             offset: 0,
             bytes,
             quant_encoding: None,
-            norm_encoded: false,
+            producer_encoded: false,
         };
         context.account_allocation(bytes);
         if zero {
@@ -72,7 +72,7 @@ impl Buffer {
             quant_encoding: self.quant_encoding.clone(),
             // A slice may start at a different token than its producer's
             // single-vector encoding; encode it explicitly when consumed.
-            norm_encoded: false,
+            producer_encoded: false,
         })
     }
 
@@ -99,15 +99,19 @@ impl Buffer {
         Some([digits, scales, scales + (blocks * 4) as u64])
     }
 
-    // This buffer is written only by the normalization operations before
-    // being consumed by a projection; those producers also encode a vector.
-    pub(super) fn for_normalized(mut self) -> Self {
-        self.norm_encoded = self.quant_encoding.is_some();
+    // This buffer has a known producer which also encodes a single-token
+    // vector before the next projection consumes it.
+    pub(super) fn for_encoded_producer(mut self) -> Self {
+        self.producer_encoded = self.quant_encoding.is_some();
         self
     }
 
-    pub(super) fn norm_encoded(&self) -> bool {
-        self.norm_encoded
+    pub(super) fn producer_encoded(&self) -> bool {
+        self.producer_encoded
+    }
+
+    pub(super) fn set_producer_encoded(&mut self, ready: bool) {
+        self.producer_encoded = ready && self.quant_encoding.is_some();
     }
 
     pub(super) fn clear(&self) -> Result<()> {

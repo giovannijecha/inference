@@ -1,9 +1,11 @@
 // Causal F32 history and grouped-query attention. Tiles never read future state.
 #pragma once
 #include "common.cuh"
+#include "quantized_pack.cuh"
 
 KERNEL void short_conv(float *history, const float *filter, float *packed,
-                       float *out, u32 width, u32 taps, const u32 *cursor, u32 count) {
+                       float *out, u32 width, u32 taps, const u32 *cursor, u32 count,
+                       u8 *digits, float *scales, u32 *flags) {
     const u32 channel = block_x() * block_size() + thread_x();
     if (channel >= width) return;
     for (u32 i = 0; i < count; ++i) {
@@ -17,7 +19,9 @@ KERNEL void short_conv(float *history, const float *filter, float *packed,
             const u32 time = (position + 1 + tap) % taps;
             sum += filter[channel * taps + tap] * history[time * width + channel];
         }
-        out[i * width + channel] = sum * packed[base + width];
+        const float value = sum * packed[base + width];
+        out[i * width + channel] = value;
+        if (digits != nullptr) qpack_store_vector(value, channel, digits, scales, flags);
     }
 }
 
@@ -125,7 +129,7 @@ KERNEL void attention(const float *q, const float *k, const float *v,
                       const float *keys, const float *values,
                       const float *gates, float *out, const u32 *cursor,
                       u32 query, u32 kv, u32 width, u32 window,
-                      u32 capacity, u32 ring_mask) {
+                      u32 capacity, u32 ring_mask, u8 *digits, float *scales, u32 *flags) {
     SHARED float scores[1024];
     SHARED float reduction[32];
     const u32 i = block_x();
@@ -171,7 +175,9 @@ KERNEL void attention(const float *q, const float *k, const float *v,
             sum += scores[t] * attention_row(v, values, first + t, cursor[0],
                                               stride, kv_head, width, window,
                                               capacity, ring_mask)[d];
-        out[i * width + d] = sum * gate;
+        const float value = sum * gate;
+        out[i * width + d] = value;
+        if (digits != nullptr) qpack_store_vector(value, i * width + d, digits, scales, flags);
     }
 }
 
@@ -258,7 +264,7 @@ KERNEL void commit_attention(const float *k, const float *v,
 }
 
 KERNEL void attention_merge(const float *partials, const float *gates, float *out,
-                            u32 width, u32 chunks) {
+                            u32 width, u32 chunks, u8 *digits, float *scales, u32 *flags) {
     SHARED float weights[16];
     SHARED float denominator;
     const u32 head = block_x();
@@ -284,6 +290,8 @@ KERNEL void attention_merge(const float *partials, const float *gates, float *ou
         float sum = 0.0f;
         for (u32 c = 0; c < chunks; ++c)
             sum += weights[c] * base[c * (width + 2) + 2 + d];
-        out[head * width + d] = (sum / denominator) * gate;
+        const float value = (sum / denominator) * gate;
+        out[head * width + d] = value;
+        if (digits != nullptr) qpack_store_vector(value, head * width + d, digits, scales, flags);
     }
 }

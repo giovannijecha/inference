@@ -81,6 +81,18 @@ DEVICE Q16Code qpack_vector_value(float original) {
                    unsafe ? 0.0f : scale, static_cast<u32>(unsafe)};
 }
 
+DEVICE void qpack_store_vector(float value, u32 index, u8 *digits, float *scales, u32 *flags) {
+    const Q16Code code = qpack_vector_value(value);
+    const u32 block = index / 32;
+    const u32 lane = index % 32;
+    digits[block * 64 + lane] = code.low;
+    digits[block * 64 + 32 + lane] = code.high;
+    if (lane == 0) {
+        scales[block] = code.scale;
+        flags[block] = code.unsafe;
+    }
+}
+
 // Launch 128 or 256 threads. For count=1, grid.x=ceil(blocks/warps), digits
 // are row-major low32/high32 and scales/flags have blocks entries. Otherwise
 // grid.x=ceil(count.next_multiple_of(8)*blocks/warps); digits are

@@ -67,6 +67,7 @@ kernels! {
     ProjectQuantized: c"project_q8_quantized",
     ProjectQuantizedGroup4: c"project_q8_quantized_group4",
     ProjectQuantizedSwiGlu: c"project_swiglu_q8_quantized",
+    ProjectQuantizedSwiGluEncoded: c"project_swiglu_q8_quantized_encoded",
     BatchF32: c"batch_f32",
     Norm: c"norm",
     NormQ16: c"norm_q16",

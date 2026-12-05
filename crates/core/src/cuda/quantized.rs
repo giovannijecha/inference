@@ -30,7 +30,7 @@ impl Cuda {
             let encoding = input.quant_encoding(columns, planes).ok_or_else(|| {
                 Error::device("quantized decode requires workspace-owned vector encoding")
             })?;
-            if !input.norm_encoded() {
+            if !input.producer_encoded() {
                 prepare(encoding)?;
             }
             return consume(encoding);
@@ -165,9 +165,19 @@ impl Cuda {
         let columns = dim(gate.columns);
         self.with_quantized(input, gate.columns, count, |[digits, scales, flags]| {
             if count == 1 {
-                launch!(self, ProjectQuantizedSwiGlu, [rows.div_ceil(16), 1, 1], 256;
-                    gate.data.pointer(), up.data.pointer(), input.pointer(), digits, scales, flags,
-                    output.pointer(), columns, rows)
+                if rows.is_multiple_of(32)
+                    && let Some([out_digits, out_scales, out_flags]) = output.quant_encoding(gate.rows, self.quant_planes())
+                {
+                    launch!(self, ProjectQuantizedSwiGluEncoded, [rows / 32, 1, 1], 256;
+                        gate.data.pointer(), up.data.pointer(), input.pointer(), digits, scales, flags,
+                        output.pointer(), out_digits, out_scales, out_flags, columns, rows)?;
+                    output.set_producer_encoded(true);
+                    Ok(())
+                } else {
+                    launch!(self, ProjectQuantizedSwiGlu, [rows.div_ceil(16), 1, 1], 256;
+                        gate.data.pointer(), up.data.pointer(), input.pointer(), digits, scales, flags,
+                        output.pointer(), columns, rows)
+                }
             } else {
                 let threads = if count <= 32 { 128 } else { 256 };
                 let grid = [rows.div_ceil(16), dim(count).div_ceil(threads / 4), 1];

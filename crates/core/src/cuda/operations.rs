@@ -156,7 +156,7 @@ impl Ops for Cuda {
     }
 
     fn normalized_input(&self, width: usize, count: usize) -> Result<Buffer> {
-        Ok(self.projection_input(width, count)?.for_normalized())
+        Ok(self.projection_input(width, count)?.for_encoded_producer())
     }
 
     fn layer_scratch(
@@ -358,9 +358,10 @@ impl Ops for Cuda {
                 state.history.pointer(), packed.pointer(), dim(width), dim(state.taps),
                 sequence.ids.pointer(), dim(batch.count))
         } else {
+            let [digits, scales, flags] = self.producer_encoding(output, width, batch.count)?;
             launch!(self, ShortConv, grid(width, 256), 256;
                 state.history.pointer(), filter.pointer(), packed.pointer(), output.pointer(),
-                dim(width), dim(state.taps), sequence.ids.pointer(), dim(batch.count))
+                dim(width), dim(state.taps), sequence.ids.pointer(), dim(batch.count), digits, scales, flags)
         }
     }
 
@@ -398,6 +399,8 @@ impl Ops for Cuda {
         } else {
             u32::MAX
         };
+        let [digits, scales, flags] =
+            self.producer_encoding(args.output, h.query_width(), batch.count)?;
         launch!(self, PrepareAttention, [dim(batch.count * (h.query + h.kv)), 1, 1], 128;
             args.q.pointer(), args.k.pointer(), args.v.pointer(), args.q_norm.pointer(),
             args.k_norm.pointer(), args.rotations.pointer(), cache.keys.pointer(),
@@ -413,13 +416,13 @@ impl Ops for Cuda {
                 dim(args.window.unwrap_or(0)), dim(cache.capacity), ring_mask, dim(chunks))?;
             launch!(self, AttentionMerge, [dim(h.query), 1, 1], 128;
                 args.scores.pointer(), args.gates.pointer(), args.output.pointer(),
-                dim(width), dim(chunks))?;
+                dim(width), dim(chunks), digits, scales, flags)?;
         } else {
             launch!(self, Attention, [dim(batch.count * h.query), 1, 1], 128;
                 args.q.pointer(), args.k.pointer(), args.v.pointer(), cache.keys.pointer(),
                 cache.values.pointer(), args.gates.pointer(),
                 args.output.pointer(), args.sequence.ids.pointer(), dim(h.query), dim(h.kv),
-                dim(width), dim(args.window.unwrap_or(0)), dim(cache.capacity), ring_mask)?;
+                dim(width), dim(args.window.unwrap_or(0)), dim(cache.capacity), ring_mask, digits, scales, flags)?;
         }
         if args.window.is_some() && batch.count > 1 {
             launch!(self, CommitAttention, [dim(batch.count.min(cache.capacity) * h.kv), 1, 1], 128;

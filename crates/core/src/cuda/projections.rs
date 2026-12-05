@@ -174,6 +174,7 @@ impl Cuda {
         len: usize,
     ) -> Result<()> {
         let [g, u] = matrices;
+        gate.set_producer_encoded(false);
         check_shape(g, input, gate, count)?;
         require(
             g.rows == u.rows
