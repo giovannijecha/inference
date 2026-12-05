@@ -3,10 +3,13 @@
 use super::{Network, mixer};
 use crate::{
     Error, Result,
-    ops::{Batch, Ops, TileSize},
+    ops::{Batch, Ops, Sequence, TileSize},
 };
 
 pub(crate) struct Workspace<D: Ops> {
+    // A captured schedule must be released before its bound allocations.
+    schedule: D::Schedule,
+    context: usize,
     tile: TileSize,
     memories: Vec<mixer::State<D>>,
     mixer: mixer::Scratch<D>,
@@ -20,13 +23,32 @@ pub(crate) struct Workspace<D: Ops> {
 }
 
 impl<D: Ops> Network<D> {
-    pub(crate) fn workspace(&self, context: usize) -> Result<Workspace<D>> {
+    pub(crate) fn workspace(&self, context: usize) -> Result<Box<Workspace<D>>> {
         let limit = self.context_limit();
         if !(1..=limit).contains(&context) {
             return Err(Error::invalid(format!("context must be in 1..={limit}")));
         }
         let d = &self.device;
         let _guard = d.enter()?;
+        if d.reuse_workspace() {
+            let pooled = self
+                .pool
+                .lock()
+                .map_err(|_| Error::invalid("session workspace lock"))?
+                .take();
+            if let Some(mut work) = pooled
+                && work.context == context
+            {
+                // KV positions are overwritten before becoming visible to
+                // the new sequence. Convolution history must start at zero.
+                for state in &mut work.memories {
+                    if let mixer::State::Conv(history) = state {
+                        d.reset_conv(history)?;
+                    }
+                }
+                return Ok(work);
+            }
+        }
         let config = &self.config;
         let tile = d.tile_size(context);
         let size = tile.capacity;
@@ -36,7 +58,9 @@ impl<D: Ops> Network<D> {
             .iter()
             .map(|layer| layer.mixer.state(d, config, context))
             .collect::<Result<_>>()?;
-        Ok(Workspace {
+        Ok(Box::new(Workspace {
+            schedule: Default::default(),
+            context,
             tile,
             memories,
             mixer: mixer::Scratch::new(d, config, context, size)?,
@@ -47,7 +71,17 @@ impl<D: Ops> Network<D> {
             gate: rows(config.hidden)?,
             up: rows(config.hidden)?,
             logits: d.logits_buffer(self.vocab)?,
-        })
+        }))
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn recycle(&self, work: Box<Workspace<D>>) {
+        if self.device.reuse_workspace()
+            && let Ok(mut pool) = self.pool.lock()
+            && pool.is_none()
+        {
+            *pool = Some(work);
+        }
     }
 
     /// The session has already checked all IDs and the context budget.
@@ -61,6 +95,22 @@ impl<D: Ops> Network<D> {
     ) -> Result<()> {
         let d = &self.device;
         let _guard = d.enter()?;
+        if tokens.len() == 1
+            && let Some(host) = logits
+        {
+            let batch = Batch { start, count: 1 };
+            d.prepare_batch(batch, tokens, &mut work.ids)?;
+            // The schedule is kept separate from the buffers borrowed by
+            // the same layer recipe during capture.
+            let mut schedule = std::mem::take(&mut work.schedule);
+            let result = d.decode(&mut schedule, || {
+                self.eval_batch(batch, tokens, work)?;
+                self.finish_logits(work, 1, host)
+            });
+            work.schedule = schedule;
+            result?;
+            return d.read_logits(&work.logits, host);
+        }
         let mut offset = 0;
         let mut last_count = 0;
         while offset < tokens.len() {
@@ -71,47 +121,59 @@ impl<D: Ops> Network<D> {
             } else {
                 1
             };
-            self.eval_batch(
-                Batch {
-                    start: start + offset,
-                    count,
-                },
-                &tokens[offset..offset + count],
-                work,
-            )?;
+            let batch = Batch {
+                start: start + offset,
+                count,
+            };
+            let input = &tokens[offset..offset + count];
+            d.prepare_batch(batch, input, &mut work.ids)?;
+            self.eval_batch(batch, input, work)?;
             last_count = count;
             offset += count;
         }
         if let Some(host) = logits {
-            let epsilon = self.config.epsilon;
-            d.norm(
-                &work.tokens,
-                last_count - 1..last_count,
-                &self.output_norm,
-                epsilon,
-                &mut work.normalized,
-            )?;
-            d.logits(&self.embedding, &work.normalized, &mut work.logits, host)
+            self.finish_logits(work, last_count, host)?;
+            d.read_logits(&work.logits, host)
         } else {
             d.synchronize()
         }
+    }
+
+    fn finish_logits(&self, work: &mut Workspace<D>, count: usize, host: &mut [f32]) -> Result<()> {
+        let d = &self.device;
+        d.norm(
+            &work.tokens,
+            count - 1..count,
+            &self.output_norm,
+            self.config.epsilon,
+            &mut work.normalized,
+        )?;
+        d.logits(&self.embedding, &work.normalized, &mut work.logits, host)
     }
 
     fn eval_batch(&self, batch: Batch, tokens: &[u32], work: &mut Workspace<D>) -> Result<()> {
         let d = &self.device;
         let epsilon = self.config.epsilon;
         let count = batch.count;
+        let sequence = Sequence {
+            batch,
+            ids: &work.ids,
+        };
         d.embedding(
             &self.embedding,
             self.config.width,
             tokens,
-            &mut work.ids,
+            &work.ids,
             &mut work.tokens,
         )?;
-        d.rotations(&self.global_freqs, batch, &mut work.mixer.global_rotations)?;
+        d.rotations(
+            &self.global_freqs,
+            sequence,
+            &mut work.mixer.global_rotations,
+        )?;
         d.rotations(
             &self.sliding_freqs,
-            batch,
+            sequence,
             &mut work.mixer.sliding_rotations,
         )?;
         d.norm(
@@ -126,7 +188,7 @@ impl<D: Ops> Network<D> {
                 d,
                 memory,
                 &self.config,
-                batch,
+                sequence,
                 &work.normalized,
                 &mut work.branch,
                 &mut work.mixer,

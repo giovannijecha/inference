@@ -130,9 +130,9 @@ impl Model {
     pub fn session(&self, context: usize) -> Result<Session<'_>> {
         let forward = match &self.network {
             Network::Qwen3(net) => Forward::Qwen3(net, Box::new(net.workspace(context)?)),
-            Network::Lfm3(net) => Forward::Lfm3(net, Box::new(net.workspace(context)?)),
+            Network::Lfm3(net) => Forward::Lfm3(net, net.workspace(context)?),
             #[cfg(feature = "cuda")]
-            Network::CudaLfm3(net) => Forward::CudaLfm3(net, Box::new(net.workspace(context)?)),
+            Network::CudaLfm3(net) => Forward::CudaLfm3(net, Some(net.workspace(context)?)),
         };
         Ok(Session {
             forward,
@@ -254,7 +254,7 @@ enum Forward<'a> {
     Qwen3(&'a qwen3::Network, Box<qwen3::Workspace>),
     Lfm3(&'a lfm3::Network<Cpu>, Box<lfm3::Workspace<Cpu>>),
     #[cfg(feature = "cuda")]
-    CudaLfm3(&'a lfm3::Network<Cuda>, Box<lfm3::Workspace<Cuda>>),
+    CudaLfm3(&'a lfm3::Network<Cuda>, Option<Box<lfm3::Workspace<Cuda>>>),
 }
 
 /// An incremental, single-sequence context.
@@ -288,9 +288,12 @@ impl Session<'_> {
                 Some(net.evaluate(tokens, self.position, work, Some(&mut self.logits)))
             }
             #[cfg(feature = "cuda")]
-            Forward::CudaLfm3(net, work) => {
-                Some(net.evaluate(tokens, self.position, work, Some(&mut self.logits)))
-            }
+            Forward::CudaLfm3(net, work) => Some(net.evaluate(
+                tokens,
+                self.position,
+                work.as_deref_mut().expect("live workspace"),
+                Some(&mut self.logits),
+            )),
             Forward::Qwen3(..) => None,
         };
         if let Some(result) = result {
@@ -339,9 +342,12 @@ impl Session<'_> {
                 net.evaluate(std::slice::from_ref(&token), self.position, work, logits)
             }
             #[cfg(feature = "cuda")]
-            Forward::CudaLfm3(net, work) => {
-                net.evaluate(std::slice::from_ref(&token), self.position, work, logits)
-            }
+            Forward::CudaLfm3(net, work) => net.evaluate(
+                std::slice::from_ref(&token),
+                self.position,
+                work.as_deref_mut().expect("live workspace"),
+                logits,
+            ),
         };
         self.complete(result, compute_logits)?;
         self.position += 1;
@@ -358,6 +364,18 @@ impl Session<'_> {
             return Err(Error::invalid("model produced non-finite logits"));
         }
         Ok(())
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        if !self.failed
+            && let Forward::CudaLfm3(net, work) = &mut self.forward
+            && let Some(work) = work.take()
+        {
+            net.recycle(work);
+        }
     }
 }
 

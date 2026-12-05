@@ -43,6 +43,12 @@ logit computation on the selected device. Only token IDs, validated model
 framing/metadata, session control and the requested full logits cross the
 host boundary. A device or evaluation error is explicit and never changes
 placement; a session whose state may have been partially advanced is invalid.
+CUDA can capture the same single-token recipe as a device graph. Sequence
+position and token IDs are uploaded separately as control data, so replay
+advances the current session rather than replaying fixed tokens. One idle
+workspace may be recycled at the same capacity: convolution history is
+zeroed and KV positions become visible only after being overwritten. Other
+live sessions own distinct allocations. Profiling executes direct launches.
 
 The library exposes `Model`, `Session`, `Tokenizer`, `Device`, `CpuKernel`,
 `Generation`, and `GenerationEvent` through its public API. The CLI uses

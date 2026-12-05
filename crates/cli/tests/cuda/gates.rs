@@ -87,6 +87,22 @@ fn cuda_lfm3_matches_scalar_for_f32_and_q8_stateful_paths() {
         let cpu_ids = cpu.generate_ids(&prefix[..5], 4, 9, |_| {}).unwrap().tokens;
         let gpu_ids = gpu.generate_ids(&prefix[..5], 4, 9, |_| {}).unwrap().tokens;
         assert_eq!(gpu_ids, cpu_ids, "{encoding:?}: generated IDs");
+        // A recycled device workspace and its decode graph must not retain
+        // visible history, even when the new prompt has the same length.
+        for prompt in [&prefix[6..11], &prefix[..5]] {
+            let expected = cpu.generate_ids(prompt, 4, 9, |_| {}).unwrap().tokens;
+            let actual = gpu.generate_ids(prompt, 4, 9, |_| {}).unwrap().tokens;
+            assert_eq!(actual, expected, "{encoding:?}: recycled generation");
+        }
+        let mut reused = gpu.session(9).unwrap();
+        let mut fresh = cpu.session(9).unwrap();
+        for &id in &prefix[..8] {
+            compare(
+                fresh.step(id).unwrap(),
+                reused.step(id).unwrap(),
+                "recycled graph cursor",
+            );
+        }
     }
 }
 

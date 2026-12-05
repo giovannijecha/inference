@@ -5,7 +5,7 @@ use std::ops::Range;
 use super::{self as cpu, CpuKernel, KvCache, Matrix, ShortConv};
 use crate::{
     Result,
-    ops::{Attention, Batch, Heads, Ops, TileSize, WeightType},
+    ops::{Attention, Heads, Ops, Sequence, TileSize, WeightType},
 };
 
 pub(crate) struct Cpu(pub(crate) CpuKernel);
@@ -19,6 +19,7 @@ impl Ops for Cpu {
     type Conv = ShortConv;
     type Kv = KvCache;
     type Logits = ();
+    type Schedule = ();
     type Guard<'a> = ();
 
     fn enter(&self) -> Result<()> {
@@ -38,6 +39,11 @@ impl Ops for Cpu {
             },
             partial,
         }
+    }
+
+    fn reset_conv(&self, history: &mut ShortConv) -> Result<()> {
+        history.clear();
+        Ok(())
     }
 
     fn matrix(
@@ -83,7 +89,7 @@ impl Ops for Cpu {
         matrix: &Matrix,
         width: usize,
         tokens: &[u32],
-        _ids: &mut (),
+        _ids: &(),
         out: &mut Vec<f32>,
     ) -> Result<()> {
         for (&id, row) in tokens.iter().zip(out.chunks_exact_mut(width)) {
@@ -95,9 +101,10 @@ impl Ops for Cpu {
     fn rotations(
         &self,
         frequencies: &Vec<f32>,
-        batch: Batch,
+        sequence: Sequence<'_, Self>,
         dst: &mut Vec<(f32, f32)>,
     ) -> Result<()> {
+        let Sequence { batch, ids: &() } = sequence;
         for (i, row) in dst
             .chunks_exact_mut(frequencies.len())
             .take(batch.count)
@@ -169,12 +176,13 @@ impl Ops for Cpu {
     fn short_conv(
         &self,
         history: &mut ShortConv,
-        batch: Batch,
+        sequence: Sequence<'_, Self>,
         width: usize,
         filter: &Vec<f32>,
         packed: &mut Vec<f32>,
         output: &mut Vec<f32>,
     ) -> Result<()> {
+        let batch = sequence.batch;
         for (i, (packed, output)) in packed
             .chunks_exact_mut(3 * width)
             .zip(output.chunks_exact_mut(width))
@@ -192,8 +200,8 @@ impl Ops for Cpu {
 
     fn attention(&self, cache: &mut KvCache, args: Attention<'_, Self>) -> Result<()> {
         let h = args.heads;
-        for i in 0..args.batch.count {
-            let position = args.batch.start + i;
+        for i in 0..args.sequence.batch.count {
+            let position = args.sequence.batch.start + i;
             let q = row_mut(args.q, h.query_width(), i);
             let k = row_mut(args.k, h.kv_width(), i);
             let v = row(args.v, h.kv_width(), i);

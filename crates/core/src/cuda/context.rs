@@ -1,6 +1,7 @@
 //! Context lifetime, kernel dispatch and allocation accounting.
 
 use std::{
+    cell::Cell,
     ffi::{CStr, c_void},
     sync::{
         Arc,
@@ -12,6 +13,20 @@ use super::driver::Driver;
 use crate::{Error, Result};
 
 const PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kernels.ptx"));
+
+thread_local! {
+    // Only the capture closure changes this. Each host thread restores its
+    // previous stream, and unrelated contexts keep their default stream.
+    static LAUNCH_STREAM: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
+
+struct StreamScope((usize, usize));
+
+impl Drop for StreamScope {
+    fn drop(&mut self) {
+        LAUNCH_STREAM.set(self.0);
+    }
+}
 
 macro_rules! kernels {
     ($($variant:ident: $name:literal),+ $(,)?) => {
@@ -148,6 +163,32 @@ impl Context {
             .check(unsafe { (self.api.synchronize)() }, "synchronize CUDA")
     }
 
+    pub(super) fn synchronize_default(&self) -> Result<()> {
+        // SAFETY: NULL denotes the current context's legacy default stream.
+        self.api.check(
+            unsafe { (self.api.stream_synchronize)(std::ptr::null_mut()) },
+            "synchronize CUDA sequence control",
+        )
+    }
+
+    pub(super) fn on_stream(
+        &self,
+        stream: usize,
+        operation: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let _scope = StreamScope(LAUNCH_STREAM.replace((self.raw, stream)));
+        operation()
+    }
+
+    fn stream(&self) -> *mut c_void {
+        let (context, stream) = LAUNCH_STREAM.get();
+        if context == self.raw {
+            stream as *mut c_void
+        } else {
+            std::ptr::null_mut()
+        }
+    }
+
     pub(super) unsafe fn launch<const N: usize>(
         &self,
         kernel: Kernel,
@@ -175,7 +216,7 @@ impl Context {
                 block[1],
                 block[2],
                 0,
-                std::ptr::null_mut(),
+                self.stream(),
                 args.as_mut_ptr(),
                 std::ptr::null_mut(),
             )

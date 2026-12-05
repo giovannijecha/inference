@@ -7,7 +7,7 @@ use super::{
 use crate::{
     Result,
     gguf::Gguf,
-    ops::{Attention as AttentionBatch, Batch, Ops},
+    ops::{Attention as AttentionBatch, Ops, Sequence},
 };
 
 pub(super) struct Convolution<D: Ops> {
@@ -82,17 +82,18 @@ impl<D: Ops> Mixer<D> {
         d: &D,
         memory: &mut State<D>,
         config: &Config,
-        batch: Batch,
+        sequence: Sequence<'_, D>,
         input: &D::Buffer,
         output: &mut D::Buffer,
         work: &mut Scratch<D>,
     ) -> Result<()> {
+        let batch = sequence.batch;
         match (self, memory) {
             (Self::Conv(op), State::Conv(history)) => {
                 d.project(&op.input, input, &mut work.conv_in, batch.count)?;
                 d.short_conv(
                     history,
-                    batch,
+                    sequence,
                     config.width,
                     &op.filter,
                     &mut work.conv_in,
@@ -115,7 +116,7 @@ impl<D: Ops> Mixer<D> {
                 d.attention(
                     cache,
                     AttentionBatch {
-                        batch,
+                        sequence,
                         heads: config.heads,
                         window: op.sliding.then_some(config.window),
                         epsilon: config.epsilon,

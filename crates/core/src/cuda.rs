@@ -4,6 +4,7 @@ mod buffer;
 mod context;
 mod dispatch;
 mod driver;
+mod graph;
 mod library;
 mod operations;
 #[cfg(feature = "cuda-timing")]

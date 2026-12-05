@@ -42,11 +42,11 @@ KERNEL void pack_q8(const u8 *encoded, u8 *packed, u32 columns, u32 rows) {
 }
 
 KERNEL void embed(const u8 *weights, const u32 *ids, float *out,
-                  u32 columns, u32 rows, u32 count, u32 single_id, u32 kind) {
+                  u32 columns, u32 rows, u32 count, u32 kind) {
     const u32 index = block_x() * block_size() + thread_x();
     if (index >= columns * count) return;
     const u32 column = index % columns;
-    const u32 token = count == 1 ? single_id : ids[index / columns];
+    const u32 token = ids[1 + index / columns];
     out[index] = kind == 8
         ? q8_weight(weights, columns, rows, token, column)
         : reinterpret_cast<const float *>(weights)[token * columns + column];

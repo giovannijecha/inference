@@ -4,11 +4,19 @@ use super::{Cuda, buffer::Buffer};
 use crate::{
     CpuKernel,
     cpu::{self, Cpu, Matrix as CpuMatrix},
-    ops::{Attention, Batch, Heads, Ops, WeightType},
+    ops::{Attention, Batch, Heads, Ops, Sequence, WeightType},
 };
 
 fn gpu() -> Cuda {
     Cuda::open(0).expect("verified CUDA device")
+}
+
+fn cursor(device: &Cuda, batch: Batch) -> Buffer {
+    let mut ids = device.ids(batch.count).unwrap();
+    device
+        .prepare_batch(batch, &vec![0; batch.count], &mut ids)
+        .unwrap();
+    ids
 }
 
 fn values(len: usize, seed: usize) -> Vec<f32> {
@@ -79,11 +87,20 @@ fn projections_and_embedding_match_scalar() {
         for tokens in [&[13_u32][..], &[0, 7, 38][..], &every_row] {
             let mut output = d.scratch(tokens.len() * columns).unwrap();
             let mut ids = d.ids(tokens.len()).unwrap();
+            d.prepare_batch(
+                Batch {
+                    start: 0,
+                    count: tokens.len(),
+                },
+                tokens,
+                &mut ids,
+            )
+            .unwrap();
             let mut expected = vec![0.0; tokens.len() * columns];
             for (&id, row) in tokens.iter().zip(expected.chunks_exact_mut(columns)) {
                 oracle.read_row(id as usize, row);
             }
-            d.embedding(&matrix, columns, tokens, &mut ids, &mut output)
+            d.embedding(&matrix, columns, tokens, &ids, &mut output)
                 .unwrap();
             close(&download(&output, expected.len()), &expected, 0.0);
         }
@@ -283,7 +300,9 @@ fn normalization_residual_activation_and_rotary_match_scalar() {
             })
         })
         .collect();
-    d.rotations(&gpu_freqs, batch, &mut rotations).unwrap();
+    let ids = cursor(&d, batch);
+    d.rotations(&gpu_freqs, Sequence { batch, ids: &ids }, &mut rotations)
+        .unwrap();
     close(&download(&rotations, expected.len()), &expected, 1e-6);
 }
 
@@ -302,13 +321,14 @@ fn causal_convolution_preserves_history_across_batches() {
     let mut start = 0;
     for count in [1, 5, 4, 17, 1] {
         let batch = Batch { start, count };
+        let ids = cursor(&d, batch);
         let mut packed = values(count * width * 3, start);
         let mut device_packed = d.vector(packed.clone()).unwrap();
         let mut output = vec![0.0; count * width];
         let mut device_output = d.scratch(output.len()).unwrap();
         c.short_conv(
             &mut cpu_state,
-            batch,
+            Sequence { batch, ids: &() },
             width,
             &filter,
             &mut packed,
@@ -317,7 +337,7 @@ fn causal_convolution_preserves_history_across_batches() {
         .unwrap();
         d.short_conv(
             &mut gpu_state,
-            batch,
+            Sequence { batch, ids: &ids },
             width,
             &gpu_filter,
             &mut device_packed,
@@ -354,6 +374,9 @@ fn grouped_attention_and_window_match_scalar_across_appends() {
         let mut start = 0;
         for count in [1, 3, 7, 1, 5] {
             let batch = Batch { start, count };
+            let ids = cursor(&d, batch);
+            let cpu_sequence = Sequence { batch, ids: &() };
+            let gpu_sequence = Sequence { batch, ids: &ids };
             let mut q = values(count * h.query_width(), start + 1);
             let mut k = values(count * h.kv_width(), start + 2);
             let v = values(count * h.kv_width(), start + 3);
@@ -368,12 +391,14 @@ fn grouped_attention_and_window_match_scalar_across_appends() {
             let mut d_scores = d.scratch(context).unwrap();
             let mut rotations = c.rotation_buffer(count * h.width / 2).unwrap();
             let mut d_rotations = d.rotation_buffer(count * h.width / 2).unwrap();
-            c.rotations(&frequencies, batch, &mut rotations).unwrap();
-            d.rotations(&d_freqs, batch, &mut d_rotations).unwrap();
+            c.rotations(&frequencies, cpu_sequence, &mut rotations)
+                .unwrap();
+            d.rotations(&d_freqs, gpu_sequence, &mut d_rotations)
+                .unwrap();
             c.attention(
                 &mut cache,
                 Attention {
-                    batch,
+                    sequence: cpu_sequence,
                     heads: h,
                     window,
                     epsilon: 1e-5,
@@ -392,7 +417,7 @@ fn grouped_attention_and_window_match_scalar_across_appends() {
             d.attention(
                 &mut d_cache,
                 Attention {
-                    batch,
+                    sequence: gpu_sequence,
                     heads: h,
                     window,
                     epsilon: 1e-5,

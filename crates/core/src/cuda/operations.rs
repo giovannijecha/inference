@@ -7,10 +7,11 @@ use super::{
     buffer::Buffer,
     context::Current,
     dispatch::{dim, grid, launch, require},
+    graph::Graph,
 };
 use crate::{
     Error, Result,
-    ops::{Attention, Batch, Heads, Ops, TileSize, WeightType},
+    ops::{Attention, Batch, Heads, Ops, Sequence, TileSize, WeightType},
 };
 
 impl Cuda {
@@ -31,6 +32,7 @@ impl Ops for Cuda {
     type Conv = Conv;
     type Kv = Kv;
     type Logits = Buffer;
+    type Schedule = Option<Graph>;
     type Guard<'a> = Current<'a>;
 
     fn enter(&self) -> Result<Current<'_>> {
@@ -42,6 +44,53 @@ impl Ops for Cuda {
             capacity: 128.min(context),
             partial: true,
         }
+    }
+
+    fn reuse_workspace(&self) -> bool {
+        true
+    }
+
+    fn reset_conv(&self, history: &mut Conv) -> Result<()> {
+        history.history.clear()
+    }
+
+    fn prepare_batch(&self, batch: Batch, tokens: &[u32], ids: &mut Buffer) -> Result<()> {
+        require(
+            batch.count == tokens.len()
+                && batch.count > 0
+                && ids.len() > batch.count
+                && batch.start + batch.count <= 1024,
+        )?;
+        if tokens.len() == 1 {
+            ids.upload_ids(&[dim(batch.start), tokens[0]])
+        } else {
+            let mut data = Vec::with_capacity(tokens.len() + 1);
+            data.push(dim(batch.start));
+            data.extend_from_slice(tokens);
+            ids.upload_ids(&data)
+        }
+    }
+
+    fn decode(
+        &self,
+        schedule: &mut Option<Graph>,
+        operation: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        // Profiling synchronizes individual kernels and cannot be captured.
+        if cfg!(feature = "cuda-timing") {
+            return operation();
+        }
+        // The nonblocking graph stream does not inherit default-stream
+        // ordering. Finish the cursor upload and any workspace reset first.
+        self.context.synchronize_default()?;
+        if schedule.is_none() {
+            *schedule = Some(Graph::new(&self.context)?);
+        }
+        let graph = schedule.as_mut().expect("CUDA schedule");
+        if !graph.is_ready() {
+            graph.capture(|stream| self.context.on_stream(stream, operation))?;
+        }
+        graph.launch()
     }
 
     fn matrix(
@@ -90,7 +139,7 @@ impl Ops for Cuda {
     }
 
     fn ids(&self, capacity: usize) -> Result<Buffer> {
-        self.allocate(capacity, false)
+        self.allocate(capacity + 1, false)
     }
 
     fn rotation_buffer(&self, pairs: usize) -> Result<Buffer> {
@@ -122,34 +171,37 @@ impl Ops for Cuda {
         matrix: &Matrix,
         width: usize,
         tokens: &[u32],
-        ids: &mut Buffer,
+        ids: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
         require(
             width == matrix.columns
                 && !tokens.is_empty()
-                && tokens.len() <= ids.len()
+                && tokens.len() < ids.len()
                 && tokens.iter().all(|&id| (id as usize) < matrix.rows)
                 && out.len() >= tokens.len() * width,
         )?;
-        if tokens.len() != 1 {
-            ids.upload_ids(tokens)?;
-        }
         let kind = match matrix.kind {
             WeightType::F32 => 0_u32,
             WeightType::Q8_0 => 8,
         };
         launch!(self, Embed, grid(tokens.len() * width, 256), 256;
             matrix.data.pointer(), ids.pointer(), out.pointer(),
-            dim(width), dim(matrix.rows), dim(tokens.len()), tokens[0], kind)
+            dim(width), dim(matrix.rows), dim(tokens.len()), kind)
     }
 
-    fn rotations(&self, frequencies: &Buffer, batch: Batch, dst: &mut Buffer) -> Result<()> {
+    fn rotations(
+        &self,
+        frequencies: &Buffer,
+        sequence: Sequence<'_, Self>,
+        dst: &mut Buffer,
+    ) -> Result<()> {
+        let batch = sequence.batch;
         let pairs = frequencies.len();
         let len = batch.count * pairs;
         require(batch.count > 0 && dst.len() >= 2 * len)?;
         launch!(self, Rotations, grid(len, 256), 256;
-            frequencies.pointer(), dst.pointer(), dim(pairs), dim(batch.start), dim(batch.count))
+            frequencies.pointer(), dst.pointer(), dim(pairs), sequence.ids.pointer(), dim(batch.count))
     }
 
     fn project(
@@ -254,12 +306,13 @@ impl Ops for Cuda {
     fn short_conv(
         &self,
         state: &mut Conv,
-        batch: Batch,
+        sequence: Sequence<'_, Self>,
         width: usize,
         filter: &Buffer,
         packed: &mut Buffer,
         output: &mut Buffer,
     ) -> Result<()> {
+        let batch = sequence.batch;
         require(
             batch.count > 0
                 && filter.len() == width * state.taps
@@ -269,12 +322,12 @@ impl Ops for Cuda {
         )?;
         launch!(self, ShortConv, grid(width, 256), 256;
             state.history.pointer(), filter.pointer(), packed.pointer(), output.pointer(),
-            dim(width), dim(state.taps), dim(batch.start), dim(batch.count))
+            dim(width), dim(state.taps), sequence.ids.pointer(), dim(batch.count))
     }
 
     fn attention(&self, cache: &mut Kv, args: Attention<'_, Self>) -> Result<()> {
         let h = args.heads;
-        let batch = args.batch;
+        let batch = args.sequence.batch;
         let width = h.width;
         let end = batch.start + batch.count;
         require(
@@ -299,11 +352,11 @@ impl Ops for Cuda {
         launch!(self, PrepareAttention, [dim(batch.count * (h.query + h.kv)), 1, 1], 128;
             args.q.pointer(), args.k.pointer(), args.v.pointer(), args.q_norm.pointer(),
             args.k_norm.pointer(), args.rotations.pointer(), cache.keys.pointer(),
-            cache.values.pointer(), dim(batch.start), dim(h.query), dim(h.kv), dim(width),
+            cache.values.pointer(), args.sequence.ids.pointer(), dim(h.query), dim(h.kv), dim(width),
             args.epsilon)?;
         launch!(self, Attention, [dim(batch.count * h.query), 1, 1], 128;
             args.q.pointer(), cache.keys.pointer(), cache.values.pointer(), args.gates.pointer(),
-            args.output.pointer(), dim(batch.start), dim(h.query), dim(h.kv),
+            args.output.pointer(), args.sequence.ids.pointer(), dim(h.query), dim(h.kv),
             dim(width), dim(args.window.unwrap_or(0)))
     }
 
@@ -315,7 +368,10 @@ impl Ops for Cuda {
         host: &mut [f32],
     ) -> Result<()> {
         require(host.len() == matrix.rows)?;
-        self.project(matrix, input, scratch, 1)?;
+        self.project(matrix, input, scratch, 1)
+    }
+
+    fn read_logits(&self, scratch: &Buffer, host: &mut [f32]) -> Result<()> {
         scratch.download_f32(host)
     }
 

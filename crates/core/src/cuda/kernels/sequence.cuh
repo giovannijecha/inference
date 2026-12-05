@@ -3,11 +3,11 @@
 #include "common.cuh"
 
 KERNEL void short_conv(float *history, const float *filter, float *packed,
-                       float *out, u32 width, u32 taps, u32 start, u32 count) {
+                       float *out, u32 width, u32 taps, const u32 *cursor, u32 count) {
     const u32 channel = block_x() * block_size() + thread_x();
     if (channel >= width) return;
     for (u32 i = 0; i < count; ++i) {
-        const u32 position = start + i;
+        const u32 position = cursor[0] + i;
         const u32 base = i * 3 * width + channel;
         const float input = packed[base] * packed[base + 2 * width];
         packed[base] = input;
@@ -24,7 +24,7 @@ KERNEL void short_conv(float *history, const float *filter, float *packed,
 KERNEL void prepare_attention(float *q, float *k, const float *v,
                                const float *q_norm, const float *k_norm,
                                const float *rotary, float *keys, float *values,
-                               u32 start, u32 query, u32 kv, u32 width, float epsilon) {
+                               const u32 *cursor, u32 query, u32 kv, u32 width, float epsilon) {
     SHARED float reduction[512];
     const u32 i = block_x();
     const u32 token = i / (query + kv);
@@ -47,7 +47,7 @@ KERNEL void prepare_attention(float *q, float *k, const float *v,
         row[j] = left;
         row[other] = right;
         if (key) {
-            const u32 cache = start * kv * width + offset;
+            const u32 cache = cursor[0] * kv * width + offset;
             keys[cache + j] = left;
             keys[cache + other] = right;
             values[cache + j] = v[offset + j];
@@ -57,7 +57,7 @@ KERNEL void prepare_attention(float *q, float *k, const float *v,
 }
 
 KERNEL void attention(const float *q, const float *keys, const float *values,
-                      const float *gates, float *out, u32 start,
+                      const float *gates, float *out, const u32 *cursor,
                       u32 query, u32 kv, u32 width, u32 window) {
     SHARED float scores[1024];
     SHARED float reduction[32];
@@ -65,7 +65,7 @@ KERNEL void attention(const float *q, const float *keys, const float *values,
     const u32 token = i / query;
     const u32 head = i % query;
     const u32 kv_head = head / (query / kv);
-    const u32 position = start + token;
+    const u32 position = cursor[0] + token;
     const u32 first = window != 0 && position + 1 > window ? position + 1 - window : 0;
     const u32 length = position + 1 - first;
     const u32 stride = kv * width;

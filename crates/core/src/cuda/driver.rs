@@ -52,6 +52,15 @@ driver_functions! {
     push: "cuCtxPushCurrent_v2", (Handle);
     pop: "cuCtxPopCurrent_v2", (*mut Handle);
     synchronize: "cuCtxSynchronize", ();
+    stream_create: "cuStreamCreate", (*mut Handle, u32);
+    stream_destroy: "cuStreamDestroy_v2", (Handle);
+    stream_synchronize: "cuStreamSynchronize", (Handle);
+    stream_begin_capture: "cuStreamBeginCapture_v2", (Handle, i32);
+    stream_end_capture: "cuStreamEndCapture", (Handle, *mut Handle);
+    graph_instantiate: "cuGraphInstantiateWithFlags", (*mut Handle, Handle, u64);
+    graph_launch: "cuGraphLaunch", (Handle, Handle);
+    graph_destroy: "cuGraphDestroy", (Handle);
+    graph_exec_destroy: "cuGraphExecDestroy", (Handle);
     module_load: "cuModuleLoadData", (*mut Handle, *const c_void);
     function: "cuModuleGetFunction", (*mut Handle, Handle, *const c_char);
     alloc: "cuMemAlloc_v2", (*mut Pointer, usize);

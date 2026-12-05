@@ -56,10 +56,10 @@ KERNEL void swiglu(float *gate, const float *up, u32 len) {
 }
 
 KERNEL void rotations(const float *frequencies, float *out, u32 pairs,
-                      u32 start, u32 count) {
+                      const u32 *cursor, u32 count) {
     const u32 i = block_x() * block_size() + thread_x();
     if (i >= count * pairs) return;
-    const float angle = static_cast<float>(start + i / pairs) * frequencies[i % pairs];
+    const float angle = static_cast<float>(cursor[0] + i / pairs) * frequencies[i % pairs];
     // A F64 range reduction avoids losing the low bits of the F32 input
     // angle at later positions. CUDA's native trig then acts on [-pi,pi].
     const double a = static_cast<double>(angle);

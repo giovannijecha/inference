@@ -13,6 +13,10 @@ impl ShortConv {
         }
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.history.fill(0.0);
+    }
+
     /// Causal cross-correlation with the stored GGUF order (oldest tap first).
     /// A time slot at the current position replaces the oldest history slot.
     pub(crate) fn step(

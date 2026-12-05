@@ -43,13 +43,27 @@ pub(crate) struct Batch {
     pub(crate) count: usize,
 }
 
+/// Host-validated span and device-resident sequence control for that span.
+pub(crate) struct Sequence<'a, D: Ops> {
+    pub(crate) batch: Batch,
+    pub(crate) ids: &'a D::Ids,
+}
+
+impl<D: Ops> Copy for Sequence<'_, D> {}
+
+impl<D: Ops> Clone for Sequence<'_, D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
 pub(crate) struct TileSize {
     pub(crate) capacity: usize,
     pub(crate) partial: bool,
 }
 
 pub(crate) struct Attention<'a, D: Ops> {
-    pub(crate) batch: Batch,
+    pub(crate) sequence: Sequence<'a, D>,
     pub(crate) heads: Heads,
     pub(crate) window: Option<usize>,
     pub(crate) epsilon: f32,
@@ -77,12 +91,17 @@ pub(crate) trait Ops: Sized {
     type Conv;
     type Kv;
     type Logits;
+    type Schedule: Default;
     type Guard<'a>
     where
         Self: 'a;
 
     fn enter(&self) -> Result<Self::Guard<'_>>;
     fn tile_size(&self, context: usize) -> TileSize;
+    fn reuse_workspace(&self) -> bool {
+        false
+    }
+    fn reset_conv(&self, history: &mut Self::Conv) -> Result<()>;
 
     fn matrix(
         &self,
@@ -99,18 +118,32 @@ pub(crate) trait Ops: Sized {
     fn kv_state(&self, context: usize, heads: Heads) -> Result<Self::Kv>;
     fn logits_buffer(&self, vocab: usize) -> Result<Self::Logits>;
 
+    /// Prepare only sequence control, outside any captured compute schedule.
+    fn prepare_batch(&self, _batch: Batch, _tokens: &[u32], _ids: &mut Self::Ids) -> Result<()> {
+        Ok(())
+    }
+    /// Execute the same single-token recipe, optionally replaying a device
+    /// schedule bound to this workspace's stable buffer addresses.
+    fn decode(
+        &self,
+        _schedule: &mut Self::Schedule,
+        operation: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        operation()
+    }
+
     fn embedding(
         &self,
         matrix: &Self::Matrix,
         width: usize,
         tokens: &[u32],
-        ids: &mut Self::Ids,
+        ids: &Self::Ids,
         out: &mut Self::Buffer,
     ) -> Result<()>;
     fn rotations(
         &self,
         frequencies: &Self::Vector,
-        batch: Batch,
+        sequence: Sequence<'_, Self>,
         dst: &mut Self::Rotations,
     ) -> Result<()>;
     fn project(
@@ -179,7 +212,7 @@ pub(crate) trait Ops: Sized {
     fn short_conv(
         &self,
         history: &mut Self::Conv,
-        batch: Batch,
+        sequence: Sequence<'_, Self>,
         width: usize,
         filter: &Self::Vector,
         packed: &mut Self::Buffer,
@@ -187,7 +220,7 @@ pub(crate) trait Ops: Sized {
     ) -> Result<()>;
     fn attention(&self, cache: &mut Self::Kv, args: Attention<'_, Self>) -> Result<()>;
 
-    /// Complete the device work and return full vocabulary-order logits.
+    /// Compute full vocabulary-order logits, on-device when supported.
     fn logits(
         &self,
         matrix: &Self::Matrix,
@@ -195,6 +228,10 @@ pub(crate) trait Ops: Sized {
         scratch: &mut Self::Logits,
         host: &mut [f32],
     ) -> Result<()>;
+    /// Complete any pending logit work and expose the full host result.
+    fn read_logits(&self, _scratch: &Self::Logits, _host: &mut [f32]) -> Result<()> {
+        Ok(())
+    }
     /// Complete an evaluation even if the caller did not request logits.
     fn synchronize(&self) -> Result<()>;
 }

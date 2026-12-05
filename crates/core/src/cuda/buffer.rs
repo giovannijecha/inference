@@ -30,11 +30,7 @@ impl Buffer {
         };
         context.account_allocation(bytes);
         if zero {
-            // SAFETY: this is an owned allocation of exactly bytes bytes.
-            context.api.check(
-                unsafe { (context.api.zero)(pointer, 0, bytes) },
-                "zero CUDA memory",
-            )?;
+            buffer.clear()?;
         }
         Ok(buffer)
     }
@@ -45,6 +41,14 @@ impl Buffer {
 
     pub(super) fn len(&self) -> usize {
         self.bytes / 4
+    }
+
+    pub(super) fn clear(&self) -> Result<()> {
+        // SAFETY: this is an owned allocation of exactly self.bytes bytes.
+        self.context.api.check(
+            unsafe { (self.context.api.zero)(self.pointer, 0, self.bytes) },
+            "zero CUDA memory",
+        )
     }
 
     pub(super) fn upload_bytes(&self, source: &[u8]) -> Result<()> {

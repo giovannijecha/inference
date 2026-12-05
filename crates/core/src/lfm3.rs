@@ -21,6 +21,9 @@ struct Layer<D: Ops> {
 }
 
 pub(crate) struct Network<D: Ops> {
+    // A dormant device workspace owns its captured schedule; drop it
+    // before releasing the model weights referenced by that schedule.
+    pool: std::sync::Mutex<Option<Box<Workspace<D>>>>,
     device: D,
     config: Config,
     vocab: usize,
@@ -74,6 +77,7 @@ impl<D: Ops> Network<D> {
         gguf.finish()?;
         drop(guard);
         Ok(Self {
+            pool: Default::default(),
             device,
             config,
             vocab,
