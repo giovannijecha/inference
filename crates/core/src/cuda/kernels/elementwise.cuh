@@ -1,6 +1,7 @@
 // F32 activation transforms and rotary coefficients.
 #pragma once
 #include "common.cuh"
+#include "quantized_pack.cuh"
 
 DEVICE float parallel_rms(const float *input, u32 width, float epsilon, float *scratch) {
     float sum = 0.0f;
@@ -50,6 +51,60 @@ KERNEL void residual_norm(float *input, float *branch, const float *post,
     const float pre_scale = ordered_scale(width, epsilon, reduction);
     for (u32 i = thread_x(); i < width; i += block_size())
         next[i] = dst[i] * pre_scale * pre[i];
+}
+
+// A normalized single-token row is a projection input. Each full warp
+// already owns 32 contiguous F32 output values, so encode those values
+// before storing them instead of launching a separate packing kernel.
+DEVICE void norm_q16_store(float value, u32 index, u8 *digits, float *scales, u32 *flags) {
+    const Q16Code code = qpack_vector_value(value);
+    const u32 block = index / 32;
+    const u32 lane = index % 32;
+    digits[block * 64 + lane] = code.low;
+    digits[block * 64 + 32 + lane] = code.high;
+    if (lane == 0) {
+        scales[block] = code.scale;
+        flags[block] = code.unsafe;
+    }
+}
+
+KERNEL void norm_q16(const float *input, const float *weights, float *out,
+                     u8 *digits, float *scales, u32 *flags,
+                     u32 width, u32 first, float epsilon) {
+    SHARED float reduction[32];
+    const float *source = input + (block_x() + first) * width;
+    float *dst = out + block_x() * width;
+    const float scale = parallel_rms(source, width, epsilon, reduction);
+    for (u32 i = thread_x(); i < width; i += block_size()) {
+        const float value = source[i] * scale * weights[i];
+        dst[i] = value;
+        if (digits != nullptr) norm_q16_store(value, i, digits, scales, flags);
+    }
+}
+
+KERNEL void residual_norm_q16(float *input, float *branch, const float *post,
+                              const float *pre, float *normalized,
+                              u8 *digits, float *scales, u32 *flags,
+                              u32 width, float epsilon) {
+    SHARED float reduction[32];
+    float *src = branch + block_x() * width;
+    float *dst = input + block_x() * width;
+    float *next = normalized + block_x() * width;
+    const float scale = parallel_rms(src, width, epsilon, reduction);
+    float sum = 0.0f;
+    for (u32 i = thread_x(); i < width; i += block_size()) {
+        const float value = src[i] * scale * post[i];
+        src[i] = value;
+        const float combined = dst[i] + value;
+        dst[i] = combined;
+        sum += combined * combined;
+    }
+    const float pre_scale = 1.0f / root(reduce_sum(sum, reduction) / static_cast<float>(width) + epsilon);
+    for (u32 i = thread_x(); i < width; i += block_size()) {
+        const float value = dst[i] * pre_scale * pre[i];
+        next[i] = value;
+        if (digits != nullptr) norm_q16_store(value, i, digits, scales, flags);
+    }
 }
 
 KERNEL void swiglu(float *gate, const float *up, u32 len) {

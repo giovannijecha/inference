@@ -24,14 +24,16 @@ impl Cuda {
             };
             let items = tokens * (columns / 32);
             launch!(self, PackQuantized, [dim(items).div_ceil(4), 1, 1], 128;
-                input.pointer(), digits, scales, flags, dim(columns), dim(count))?;
-            consume([digits, scales, flags])
+                input.pointer(), digits, scales, flags, dim(columns), dim(count))
         };
         if count == 1 {
             let encoding = input.quant_encoding(columns, planes).ok_or_else(|| {
                 Error::device("quantized decode requires workspace-owned vector encoding")
             })?;
-            return prepare(encoding);
+            if !input.norm_encoded() {
+                prepare(encoding)?;
+            }
+            return consume(encoding);
         }
         // Default-stream ordering and the lock protect batch encoding until
         // all its consumers are enqueued; graphs use per-session space.
@@ -54,11 +56,13 @@ impl Cuda {
         let Some(Packing::Quantized(scratch)) = packing.as_ref() else {
             unreachable!("quantized packing")
         };
-        prepare([
+        let encoding = [
             scratch.digits.pointer(),
             scratch.scales.pointer(),
             scratch.flags.pointer(),
-        ])
+        ];
+        prepare(encoding)?;
+        consume(encoding)
     }
 
     fn quantized_packed(

@@ -1,0 +1,76 @@
+//! F32 normalization dispatch and opt-in vector encoding at the producer.
+
+use super::{
+    Cuda,
+    buffer::Buffer,
+    dispatch::{dim, launch, require},
+};
+use crate::{Error, Result};
+use std::ops::Range;
+
+impl Cuda {
+    fn normalized_encoding(&self, output: &Buffer, width: usize, count: usize) -> Result<[u64; 3]> {
+        if count != 1 || !output.norm_encoded() || !width.is_multiple_of(32) {
+            return Ok([0; 3]);
+        }
+        output
+            .quant_encoding(width, self.quant_planes())
+            .ok_or_else(|| Error::device("missing normalized vector encoding"))
+    }
+
+    pub(super) fn normalize(
+        &self,
+        input: &Buffer,
+        rows: Range<usize>,
+        weights: &Buffer,
+        epsilon: f32,
+        output: &mut Buffer,
+    ) -> Result<()> {
+        let width = weights.len();
+        require(
+            !rows.is_empty()
+                && width <= 4096
+                && input.len() >= rows.end * width
+                && output.len() >= rows.len() * width,
+        )?;
+        if self.quant_planes() != 0 {
+            let [digits, scales, flags] = self.normalized_encoding(output, width, rows.len())?;
+            launch!(self, NormQ16, [dim(rows.len()), 1, 1], 256;
+                input.pointer(), weights.pointer(), output.pointer(), digits, scales, flags,
+                dim(width), dim(rows.start), epsilon)
+        } else {
+            launch!(self, Norm, [dim(rows.len()), 1, 1], 256;
+                input.pointer(), weights.pointer(), output.pointer(), dim(width), dim(rows.start), epsilon)
+        }
+    }
+
+    pub(super) fn normalize_residual(
+        &self,
+        input: &mut Buffer,
+        branch: &mut Buffer,
+        weights: [&Buffer; 2],
+        epsilon: f32,
+        count: usize,
+        normalized: &mut Buffer,
+    ) -> Result<()> {
+        let width = weights[0].len();
+        require(
+            count != 0
+                && width <= 4096
+                && weights[1].len() == width
+                && input.len() >= count * width
+                && branch.len() >= count * width
+                && normalized.len() >= count * width,
+        )?;
+        if self.quant_planes() != 0 {
+            let [digits, scales, flags] = self.normalized_encoding(normalized, width, count)?;
+            launch!(self, ResidualNormQ16, [dim(count), 1, 1], 256;
+                input.pointer(), branch.pointer(), weights[0].pointer(), weights[1].pointer(),
+                normalized.pointer(), digits, scales, flags, dim(width), epsilon)
+        } else {
+            launch!(self, ResidualNorm, [dim(count), 1, 1], 256;
+                input.pointer(), branch.pointer(), weights[0].pointer(), weights[1].pointer(),
+                normalized.pointer(), dim(width), epsilon)
+        }
+    }
+}

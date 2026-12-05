@@ -133,6 +133,9 @@ pub(crate) trait Ops: Sized {
     fn projection_input(&self, width: usize, count: usize) -> Result<Self::Buffer> {
         self.scratch(width * count)
     }
+    fn normalized_input(&self, width: usize, count: usize) -> Result<Self::Buffer> {
+        self.projection_input(width, count)
+    }
     fn layer_scratch(
         &self,
         width: usize,

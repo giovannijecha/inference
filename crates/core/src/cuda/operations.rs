@@ -155,6 +155,10 @@ impl Ops for Cuda {
             .with_quant_encoding(width, self.quant_planes())
     }
 
+    fn normalized_input(&self, width: usize, count: usize) -> Result<Buffer> {
+        Ok(self.projection_input(width, count)?.for_normalized())
+    }
+
     fn layer_scratch(
         &self,
         width: usize,
@@ -289,16 +293,7 @@ impl Ops for Cuda {
         epsilon: f32,
         output: &mut Buffer,
     ) -> Result<()> {
-        let width = weights.len();
-        require(
-            !rows.is_empty()
-                && width <= 4096
-                && input.len() >= rows.end * width
-                && output.len() >= rows.len() * width,
-        )?;
-        launch!(self, Norm, [dim(rows.len()), 1, 1], 256;
-            input.pointer(), weights.pointer(), output.pointer(),
-            dim(width), dim(rows.start), epsilon)
+        self.normalize(input, rows, weights, epsilon, output)
     }
 
     fn residual(
@@ -329,18 +324,7 @@ impl Ops for Cuda {
         count: usize,
         normalized: &mut Buffer,
     ) -> Result<()> {
-        let width = weights[0].len();
-        require(
-            count != 0
-                && width <= 4096
-                && weights[1].len() == width
-                && input.len() >= count * width
-                && branch.len() >= count * width
-                && normalized.len() >= count * width,
-        )?;
-        launch!(self, ResidualNorm, [dim(count), 1, 1], 256;
-            input.pointer(), branch.pointer(), weights[0].pointer(), weights[1].pointer(),
-            normalized.pointer(), dim(width), epsilon)
+        self.normalize_residual(input, branch, weights, epsilon, count, normalized)
     }
 
     fn swiglu(&self, gate: &mut Buffer, up: &Buffer, len: usize) -> Result<()> {

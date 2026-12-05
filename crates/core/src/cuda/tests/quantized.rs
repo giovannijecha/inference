@@ -197,3 +197,49 @@ fn two_component_group_reuses_only_the_current_vector() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires a compute capability 12.0 CUDA device"]
+fn normalized_vector_encoding_matches_separate_packing() {
+    let d = Cuda::open(0, CudaCompute::Q16).unwrap();
+    let _guard = d.enter().unwrap();
+    let width = 96;
+    let matrix = d
+        .matrix(
+            WeightType::Q8_0,
+            width,
+            width,
+            encoded(WeightType::Q8_0, width, width),
+        )
+        .unwrap();
+    let source = values(width, 9);
+    let weights = values(width, 10);
+    let input = d.vector(source.clone()).unwrap();
+    let norms = d.vector(weights.clone()).unwrap();
+    let mut fused = d.normalized_input(width, 1).unwrap();
+    let mut separate = d.projection_input(width, 1).unwrap();
+    d.norm(&input, 0..1, &norms, 1e-5, &mut fused).unwrap();
+    d.norm(&input, 0..1, &norms, 1e-5, &mut separate).unwrap();
+    let mut scalar = vec![0.0; width];
+    crate::cpu::rms_norm(&source, &weights, 1e-5, &mut scalar);
+    close(&download(&fused, width), &scalar, 1e-6);
+    let mut a = d.scratch(width).unwrap();
+    let mut b = d.scratch(width).unwrap();
+    d.project(&matrix, &fused, &mut a, 1).unwrap();
+    d.project(&matrix, &separate, &mut b, 1).unwrap();
+    close(&download(&a, width), &download(&b, width), 0.0);
+
+    let mut left = d.vector(source.clone()).unwrap();
+    let mut right = d.vector(source).unwrap();
+    let branch = values(width, 11);
+    let mut l = d.vector(branch.clone()).unwrap();
+    let mut r = d.vector(branch).unwrap();
+    d.residual_norm(&mut left, &mut l, [&norms, &norms], 1e-5, 1, &mut fused)
+        .unwrap();
+    d.residual(&mut right, &mut r, &norms, 1e-5, 1).unwrap();
+    d.norm(&right, 0..1, &norms, 1e-5, &mut separate).unwrap();
+    close(&download(&fused, width), &download(&separate, width), 0.0);
+    d.project(&matrix, &fused, &mut a, 1).unwrap();
+    d.project(&matrix, &separate, &mut b, 1).unwrap();
+    close(&download(&a, width), &download(&b, width), 0.0);
+}

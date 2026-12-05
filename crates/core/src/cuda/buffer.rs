@@ -17,6 +17,7 @@ pub(crate) struct Buffer {
     bytes: usize,
     // Opt-in vector encoding is bound to this workspace's captured schedule.
     quant_encoding: Option<Arc<Allocation>>,
+    norm_encoded: bool,
 }
 
 impl Buffer {
@@ -40,6 +41,7 @@ impl Buffer {
             offset: 0,
             bytes,
             quant_encoding: None,
+            norm_encoded: false,
         };
         context.account_allocation(bytes);
         if zero {
@@ -68,6 +70,7 @@ impl Buffer {
             offset: self.offset + offset * 4,
             bytes: len * 4,
             quant_encoding: self.quant_encoding.clone(),
+            norm_encoded: self.norm_encoded,
         })
     }
 
@@ -92,6 +95,17 @@ impl Buffer {
         let digits = allocation.pointer;
         let scales = digits + (width * planes) as u64;
         Some([digits, scales, scales + (blocks * 4) as u64])
+    }
+
+    // This buffer is written only by the normalization operations before
+    // being consumed by a projection; those producers also encode a vector.
+    pub(super) fn for_normalized(mut self) -> Self {
+        self.norm_encoded = self.quant_encoding.is_some();
+        self
+    }
+
+    pub(super) fn norm_encoded(&self) -> bool {
+        self.norm_encoded
     }
 
     pub(super) fn clear(&self) -> Result<()> {

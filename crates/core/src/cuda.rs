@@ -7,6 +7,7 @@ mod dispatch;
 mod driver;
 mod graph;
 mod library;
+mod normalization;
 mod operations;
 #[cfg(feature = "cuda-timing")]
 mod profiling;
