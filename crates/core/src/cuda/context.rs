@@ -65,6 +65,7 @@ kernels! {
     BatchQuantizedSwiGluTiled: c"batch_q8_quantized_swiglu_tiled",
     BatchQuantizedSwiGluSplitK: c"batch_q8_quantized_swiglu_split_k",
     ProjectQuantized: c"project_q8_quantized",
+    ProjectQuantizedGatePartition: c"project_swiglu_q8_quantized_gate_partition",
     ProjectQuantizedGroup4: c"project_q8_quantized_group4",
     ProjectQuantizedSwiGlu: c"project_swiglu_q8_quantized",
     ProjectQuantizedSwiGluEncoded: c"project_swiglu_q8_quantized_encoded",

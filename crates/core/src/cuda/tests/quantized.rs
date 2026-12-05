@@ -259,41 +259,46 @@ fn normalized_vector_encoding_matches_separate_packing() {
 fn gated_vector_encodes_its_complete_f32_output() {
     let d = Cuda::open(0, CudaCompute::Q16).unwrap();
     let _guard = d.enter().unwrap();
-    let (columns, rows) = (96, 64);
-    let matrix = d
-        .matrix(
-            WeightType::Q8_0,
-            columns,
-            rows,
-            encoded(WeightType::Q8_0, columns, rows),
-        )
-        .unwrap();
-    let down = d
-        .matrix(
-            WeightType::Q8_0,
-            rows,
-            columns,
-            encoded(WeightType::Q8_0, rows, columns),
-        )
-        .unwrap();
-    let input = d.projection_input(columns, 1).unwrap();
-    input.upload_f32(&values(columns, 19)).unwrap();
-    let mut fused = d.projection_input(rows, 1).unwrap();
-    let mut up = d.scratch(rows).unwrap();
-    d.gated_projection([&matrix, &matrix], &input, &mut fused, &mut up, 1, rows)
-        .unwrap();
-    assert!(fused.producer_encoded());
-    let mut separate_gate = d.scratch(rows).unwrap();
-    d.project(&matrix, &input, &mut separate_gate, 1).unwrap();
-    d.project(&matrix, &input, &mut up, 1).unwrap();
-    d.swiglu(&mut separate_gate, &up, rows).unwrap();
-    let host = download(&fused, rows);
-    close(&host, &download(&separate_gate, rows), 1e-4);
-    let plain = d.projection_input(rows, 1).unwrap();
-    plain.upload_f32(&host).unwrap();
-    let mut a = d.scratch(columns).unwrap();
-    let mut b = d.scratch(columns).unwrap();
-    d.project(&down, &fused, &mut a, 1).unwrap();
-    d.project(&down, &plain, &mut b, 1).unwrap();
-    close(&download(&a, columns), &download(&b, columns), 0.0);
+    for (columns, rows) in [(96, 64), (1024, 4096)] {
+        let matrix = d
+            .matrix(
+                WeightType::Q8_0,
+                columns,
+                rows,
+                encoded(WeightType::Q8_0, columns, rows),
+            )
+            .unwrap();
+        let down = d
+            .matrix(
+                WeightType::Q8_0,
+                rows,
+                columns,
+                encoded(WeightType::Q8_0, rows, columns),
+            )
+            .unwrap();
+        let input = d.projection_input(columns, 1).unwrap();
+        let source: Vec<_> = values(columns, 19)
+            .into_iter()
+            .map(|v| v * 0.0625)
+            .collect();
+        input.upload_f32(&source).unwrap();
+        let mut fused = d.projection_input(rows, 1).unwrap();
+        let mut up = d.scratch(rows).unwrap();
+        d.gated_projection([&matrix, &matrix], &input, &mut fused, &mut up, 1, rows)
+            .unwrap();
+        assert!(fused.producer_encoded());
+        let mut separate_gate = d.scratch(rows).unwrap();
+        d.project(&matrix, &input, &mut separate_gate, 1).unwrap();
+        d.project(&matrix, &input, &mut up, 1).unwrap();
+        d.swiglu(&mut separate_gate, &up, rows).unwrap();
+        let host = download(&fused, rows);
+        close(&host, &download(&separate_gate, rows), 1e-4);
+        let plain = d.projection_input(rows, 1).unwrap();
+        plain.upload_f32(&host).unwrap();
+        let mut a = d.scratch(columns).unwrap();
+        let mut b = d.scratch(columns).unwrap();
+        d.project(&down, &fused, &mut a, 1).unwrap();
+        d.project(&down, &plain, &mut b, 1).unwrap();
+        close(&download(&a, columns), &download(&b, columns), 0.0);
+    }
 }

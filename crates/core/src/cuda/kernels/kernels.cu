@@ -7,6 +7,7 @@
 #include "quantized_split_k.cuh"
 #include "quantized_vector.cuh"
 #include "quantized_vector_encoded.cuh"
+#include "quantized_vector_gate_partition.cuh"
 #include "elementwise.cuh"
 #include "sequence.cuh"
 #include "attention_batch.cuh"

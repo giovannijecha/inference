@@ -166,9 +166,15 @@ impl Cuda {
                 if rows.is_multiple_of(32)
                     && let Some([out_digits, out_scales, out_flags]) = output.quant_encoding(gate.rows, self.quant_planes())
                 {
-                    launch!(self, ProjectQuantizedSwiGluEncoded, [rows / 32, 1, 1], 256;
-                        gate.data.pointer(), up.data.pointer(), input.pointer(), digits, scales, flags,
-                        output.pointer(), out_digits, out_scales, out_flags, columns, rows)?;
+                    if columns >= 1024 && rows >= 4096 {
+                        launch!(self, ProjectQuantizedGatePartition, [rows / 32, 1, 1], 256;
+                            gate.data.pointer(), up.data.pointer(), input.pointer(), digits, scales, flags,
+                            output.pointer(), out_digits, out_scales, out_flags, columns, rows)?;
+                    } else {
+                        launch!(self, ProjectQuantizedSwiGluEncoded, [rows / 32, 1, 1], 256;
+                            gate.data.pointer(), up.data.pointer(), input.pointer(), digits, scales, flags,
+                            output.pointer(), out_digits, out_scales, out_flags, columns, rows)?;
+                    }
                     output.set_producer_encoded(true);
                     Ok(())
                 } else {
