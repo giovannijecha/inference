@@ -61,7 +61,14 @@ impl Cuda {
         let rows = dim(matrix.rows);
         let tokens = dim(count);
         let grid = [rows.div_ceil(16), tokens.div_ceil(threads / 4), 1];
-        if rows.is_multiple_of(16) && tokens.is_multiple_of(threads / 4) {
+        let split = tokens.is_multiple_of(32)
+            && (tokens == 32 || matrix.columns >= 4096 || !tokens.is_multiple_of(threads / 4));
+        if rows.is_multiple_of(16) && split {
+            launch!(self, BatchQ8Int8SplitK, [rows / 16, tokens / 32, 1], 256;
+                matrix.data.pointer(), scratch.digits.pointer(), scratch.scales.pointer(),
+                scratch.residuals.pointer(), scratch.flags.pointer(), output.pointer(),
+                dim(matrix.columns), rows, tokens)
+        } else if rows.is_multiple_of(16) && tokens.is_multiple_of(threads / 4) {
             launch!(self, BatchQ8Int8Full, grid, threads;
                 matrix.data.pointer(), scratch.digits.pointer(), scratch.scales.pointer(),
                 scratch.residuals.pointer(), scratch.flags.pointer(), output.pointer(),
@@ -162,12 +169,19 @@ impl Cuda {
         check_shape(u, input, up, count)?;
         require(g.rows == u.rows && len == count * g.rows)?;
         let threads = if count <= 32 { 128 } else { 256 };
-        if g.kind == WeightType::Q8_0
-            && u.kind == WeightType::Q8_0
-            && g.columns == u.columns
-            && g.rows.is_multiple_of(16)
-            && count.is_multiple_of(threads / 4)
-        {
+        let compatible =
+            g.kind == WeightType::Q8_0 && u.kind == WeightType::Q8_0 && g.columns == u.columns;
+        let split = count.is_multiple_of(32)
+            && (count == 32 || g.columns >= 4096 || !count.is_multiple_of(threads / 4));
+        if compatible && g.rows.is_multiple_of(16) && split {
+            return self.with_packing(input, g.columns, count, |scratch| {
+                launch!(self, BatchQ8Int8SwiGluSplitK, [dim(g.rows / 16), dim(count / 32), 1], 256;
+                    g.data.pointer(), u.data.pointer(), scratch.digits.pointer(), scratch.scales.pointer(),
+                    scratch.residuals.pointer(), scratch.flags.pointer(), gate.pointer(),
+                    dim(g.columns), dim(g.rows), dim(count))
+            });
+        }
+        if compatible && g.rows.is_multiple_of(16) && count.is_multiple_of(threads / 4) {
             return self.with_packing(input, g.columns, count, |scratch| {
                 launch!(self, BatchQ8Int8SwiGlu, [dim(g.rows / 16), dim(count / (threads / 4)), 1], dim(threads);
                     g.data.pointer(), u.data.pointer(), scratch.digits.pointer(), scratch.scales.pointer(),

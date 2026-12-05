@@ -51,6 +51,8 @@ kernels! {
     BatchQ8Int8: c"batch_q8_int8",
     BatchQ8Int8Full: c"batch_q8_int8_full",
     BatchQ8Int8SwiGlu: c"batch_q8_int8_swiglu",
+    BatchQ8Int8SplitK: c"batch_q8_int8_split_k",
+    BatchQ8Int8SwiGluSplitK: c"batch_q8_int8_swiglu_split_k",
     BatchF32: c"batch_f32",
     Norm: c"norm",
     Residual: c"residual",
