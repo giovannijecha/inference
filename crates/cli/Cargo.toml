@@ -11,5 +11,8 @@ publish.workspace = true
 name = "inference"
 path = "src/main.rs"
 
+[features]
+cuda = ["inference-core/cuda"]
+
 [dependencies]
 inference-core = { path = "../core" }

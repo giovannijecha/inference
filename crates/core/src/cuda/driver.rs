@@ -1,0 +1,102 @@
+//! Auditable CUDA Driver ABI. Device functions are loaded from the OS driver.
+
+use std::ffi::{CStr, c_char, c_void};
+
+use super::library::Library;
+use crate::{Error, Result};
+
+type Handle = *mut c_void;
+type Status = i32;
+type Pointer = u64;
+
+macro_rules! driver_functions {
+    ($($(#[$meta:meta])* $field:ident: $name:literal, ($($arg:ty),*) $(,)?;)*) => {
+        pub(super) struct Driver {
+            $(
+                $(#[$meta])*
+                pub(super) $field: unsafe extern "system" fn($($arg),*) -> Status,
+            )*
+            // Must outlive the function pointers.
+            _library: Library,
+        }
+
+        impl Driver {
+            pub(super) fn load() -> Result<Self> {
+                let library = Library::open()?;
+                Ok(Self {
+                    $(
+                        $(#[$meta])*
+                        // SAFETY: each declared CUDA Driver API ABI matches
+                        // its exact exported name, including version suffix.
+                        $field: unsafe {
+                            std::mem::transmute::<
+                                *mut c_void, unsafe extern "system" fn($($arg),*) -> Status
+                            >(library.symbol(CStr::from_bytes_with_nul(concat!($name, "\0").as_bytes())
+                                .expect("terminated CUDA symbol"))?)
+                        },
+                    )*
+                    _library: library,
+                })
+            }
+        }
+    };
+}
+
+driver_functions! {
+    init: "cuInit", (u32);
+    get_device: "cuDeviceGet", (*mut i32, i32);
+    attribute: "cuDeviceGetAttribute", (*mut i32, i32, i32);
+    driver_version: "cuDriverGetVersion", (*mut i32);
+    create: "cuCtxCreate_v2", (*mut Handle, u32, i32);
+    destroy: "cuCtxDestroy_v2", (Handle);
+    push: "cuCtxPushCurrent_v2", (Handle);
+    pop: "cuCtxPopCurrent_v2", (*mut Handle);
+    synchronize: "cuCtxSynchronize", ();
+    module_load: "cuModuleLoadData", (*mut Handle, *const c_void);
+    function: "cuModuleGetFunction", (*mut Handle, Handle, *const c_char);
+    alloc: "cuMemAlloc_v2", (*mut Pointer, usize);
+    free: "cuMemFree_v2", (Pointer);
+    zero: "cuMemsetD8_v2", (Pointer, u8, usize);
+    upload: "cuMemcpyHtoD_v2", (Pointer, *const c_void, usize);
+    download: "cuMemcpyDtoH_v2", (*mut c_void, Pointer, usize);
+    memory_info: "cuMemGetInfo_v2", (*mut usize, *mut usize);
+    launch: "cuLaunchKernel", (Handle, u32, u32, u32, u32, u32, u32, u32, Handle, *mut Handle, *mut Handle);
+    error_name: "cuGetErrorName", (Status, *mut *const c_char);
+    error_string: "cuGetErrorString", (Status, *mut *const c_char);
+    #[cfg(feature = "cuda-timing")]
+    event_create: "cuEventCreate", (*mut Handle, u32);
+    #[cfg(feature = "cuda-timing")]
+    event_record: "cuEventRecord", (Handle, Handle);
+    #[cfg(feature = "cuda-timing")]
+    event_wait: "cuEventSynchronize", (Handle);
+    #[cfg(feature = "cuda-timing")]
+    event_elapsed: "cuEventElapsedTime", (*mut f32, Handle, Handle);
+}
+
+impl Driver {
+    pub(super) fn check(&self, status: Status, operation: &str) -> Result<()> {
+        if status == 0 {
+            return Ok(());
+        }
+        let mut name = std::ptr::null();
+        let mut description = std::ptr::null();
+        // SAFETY: valid output pointers; driver owns the returned static texts.
+        unsafe {
+            (self.error_name)(status, &mut name);
+            (self.error_string)(status, &mut description);
+        }
+        let message = |p: *const c_char| {
+            if p.is_null() {
+                String::new()
+            } else {
+                // SAFETY: returned by the driver as a terminated static string.
+                unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+            }
+        };
+        Err(Error::device(format!(
+            "{operation}: {} ({status}) {}",
+            message(name),
+            message(description)
+        )))
+    }
+}

@@ -1,10 +1,14 @@
-//! Original, local CPU inference for explicit GGUF model profiles.
+//! Original, local native inference for explicit GGUF model profiles.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod cpu;
 #[cfg(feature = "cpu-timing")]
 pub mod cpu_timing;
+#[cfg(feature = "cuda")]
+mod cuda;
+#[cfg(feature = "cuda-timing")]
+pub mod cuda_timing;
 mod gguf;
 mod lfm3;
 mod ops;
@@ -21,6 +25,29 @@ use std::{fmt, io};
 /// Version shared by all client interfaces.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Explicit placement. CUDA never falls back to a CPU kernel.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Device {
+    Cpu(CpuKernel),
+    Cuda(u32),
+}
+
+impl Default for Device {
+    fn default() -> Self {
+        Self::Cpu(CpuKernel::Scalar)
+    }
+}
+
+/// CUDA allocation accounting in bytes. Free/total refer to the whole device;
+/// allocated/peak_allocated count buffers owned by this loaded model.
+#[derive(Clone, Copy, Debug)]
+pub struct DeviceMemory {
+    pub allocated: usize,
+    pub peak_allocated: usize,
+    pub free: usize,
+    pub total: usize,
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// A model I/O, compatibility, or inference error.
@@ -29,6 +56,7 @@ pub enum Error {
     Io(io::Error),
     Invalid(String),
     Unsupported(String),
+    Device(String),
 }
 
 impl Error {
@@ -38,6 +66,11 @@ impl Error {
 
     fn unsupported(message: impl Into<String>) -> Self {
         Self::Unsupported(message.into())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn device(message: impl Into<String>) -> Self {
+        Self::Device(message.into())
     }
 }
 
@@ -53,6 +86,7 @@ impl fmt::Display for Error {
             Self::Io(error) => write!(f, "model I/O: {error}"),
             Self::Invalid(message) => write!(f, "invalid input or checkpoint: {message}"),
             Self::Unsupported(message) => write!(f, "unsupported checkpoint or request: {message}"),
+            Self::Device(message) => write!(f, "native device: {message}"),
         }
     }
 }

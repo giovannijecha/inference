@@ -11,6 +11,8 @@ same execution core across models, devices, and clients.
 | `crates/core/src/gguf.rs` | Bounded GGUF v3 catalog, metadata and tensor loading. |
 | `crates/core/src/tokenizer/` | Byte BPE and architecture-specific pre-tokenizers. |
 | `crates/core/src/cpu/` | Scalar numerical primitives, quantized projection kernels, attention and causal convolution. |
+| `crates/core/src/ops.rs` | Shared device operation semantics, shapes and associated storage. |
+| `crates/core/src/cuda/` | Native driver binding, device memory, kernel dispatch and original CUDA C++ operations. |
 | `crates/core/src/qwen3.rs`, `lfm3.rs` | Architecture validation, tensor binding and forward execution. |
 | `crates/core/src/runtime.rs` | Model dispatch, sessions, context state and generation. |
 | `crates/cli/` | Local command-line client. |
@@ -33,7 +35,16 @@ shares the applicable primitives and adds gated short convolutions and
 layer-specific global or sliding attention. See [Models](MODELS.md) for
 the verified configurations.
 
-The library exposes `Model`, `Session`, `Tokenizer`, `CpuKernel`,
+The LFM3 layer recipe is statically dispatched over the device operation
+contract; both a one-token decode and a causal prefill tile use that recipe.
+The CPU adapter preserves the selected projection kernel. CUDA owns weights,
+activation scratch, convolution history, F32 KV, rotary coefficients and
+logit computation on the selected device. Only token IDs, validated model
+framing/metadata, session control and the requested full logits cross the
+host boundary. A device or evaluation error is explicit and never changes
+placement; a session whose state may have been partially advanced is invalid.
+
+The library exposes `Model`, `Session`, `Tokenizer`, `Device`, `CpuKernel`,
 `Generation`, and `GenerationEvent` through its public API. The CLI uses
 these contracts rather than implementing a separate inference path.
 
@@ -47,6 +58,11 @@ CPU kernel selection is explicit and checked against processor capabilities.
 The packed AVX2 LFM3 path keeps scalar accumulation order. Other accelerated
 selectors remain available for evaluation, including an approximate
 activation path using AVX-VNNI. They are not silently selected as the default.
+
+The CUDA path retains F32 activations and sequence state with the original
+Q8_0 scale and coefficient values. Reduction order can differ from the scalar
+oracle; trained-checkpoint full-logit and exact-ID gates are run alongside
+synthetic operation and session tests.
 
 ## Extension boundaries
 
@@ -63,11 +79,13 @@ than duplicating the complete runtime for every architecture:
 | Evaluation | Deterministic oracles, quality checks, and repeatable performance workloads. |
 | Clients | CLI and future service interfaces sharing the core. |
 
-The present implementation is CPU-only. Native accelerator support, beginning
-with CUDA, is a planned extension, not an existing backend. Platform drivers
-and hardware APIs belong at the device boundary; external inference programs
-may be used as independent verification tools, never as hidden native
-dependencies.
+The optional `cuda` build compiles the original CUDA C++ device program to
+PTX with Clang's NVPTX backend and loads it through the system CUDA driver.
+No CUDA runtime inference library or CPU placement fallback is used. Device
+execution is enabled explicitly and limited to the implemented LFM3 profile
+and compute capability 12.0. CPU-only builds require neither the CUDA driver
+nor a device compiler. External inference programs may be used as independent
+verification tools, never as hidden native dependencies.
 
 Keep unsupported configurations explicit, validate artifacts before execution,
 and measure populated context separately from configured capacity. Numerical

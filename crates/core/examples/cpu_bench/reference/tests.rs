@@ -11,7 +11,14 @@ fn launcher_uses_local_cpu_options_and_private_scratch() {
     let scratch = Scratch::new().unwrap();
     let dir = scratch.0.clone();
     let model = Path::new("model.gguf");
-    let cmd = server_command(Path::new("llama-server"), model, 768, 49152, &dir);
+    let cmd = server_command(
+        Path::new("llama-server"),
+        model,
+        768,
+        49152,
+        &dir,
+        Device::Cpu(inference_core::CpuKernel::Scalar),
+    );
     assert_eq!(cmd.get_current_dir(), Some(dir.as_path()));
     assert_eq!(cmd.get_program(), "llama-server");
     assert!(cmd.get_args().eq([
@@ -57,6 +64,37 @@ fn launcher_uses_local_cpu_options_and_private_scratch() {
 }
 
 #[test]
+fn launcher_uses_full_cuda_placement_and_f32_kv() {
+    let scratch = Scratch::new().unwrap();
+    let cmd = server_command(
+        Path::new("llama-server"),
+        Path::new("model.gguf"),
+        512,
+        49152,
+        &scratch.0,
+        Device::Cuda(0),
+    );
+    let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+    let pair = |flag, value| args.windows(2).any(|items| items == [flag, value]);
+    for (flag, value) in [
+        ("--device", "CUDA0"),
+        ("-ngl", "all"),
+        ("--fit", "off"),
+        ("-c", "512"),
+        ("-ctk", "f32"),
+        ("-ctv", "f32"),
+        ("-fa", "on"),
+        ("-b", "512"),
+        ("-ub", "512"),
+    ] {
+        assert!(pair(flag, value), "missing {flag} {value}");
+    }
+    assert!(args.contains(&"--offline"));
+    assert!(args.contains(&"--no-cache-prompt"));
+    assert!(!args.contains(&"--no-repack"));
+}
+
+#[test]
 fn rejects_remote_model_and_notices_early_child_exit() {
     let exe = env::current_exe().unwrap();
     assert_eq!(
@@ -74,7 +112,12 @@ fn rejects_remote_model_and_notices_early_child_exit() {
     );
 
     // The Rust test harness rejects the server's command-line options and exits.
-    let Err(error) = Reference::start(&exe, &exe, 256) else {
+    let Err(error) = Reference::start(
+        &exe,
+        &exe,
+        256,
+        Device::Cpu(inference_core::CpuKernel::Scalar),
+    ) else {
         panic!("a non-server executable became ready");
     };
     assert!(

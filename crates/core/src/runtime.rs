@@ -2,8 +2,11 @@
 
 use std::path::Path;
 
+#[cfg(feature = "cuda")]
+use crate::cuda::Cuda;
 use crate::{
-    CpuKernel, Error, Result, Tokenizer, cpu::Cpu, gguf::Gguf, lfm3, qwen3, tokenizer::Profile,
+    CpuKernel, Device, DeviceMemory, Error, Result, Tokenizer, cpu::Cpu, gguf::Gguf, lfm3, qwen3,
+    tokenizer::Profile,
 };
 
 #[derive(Clone, Copy)]
@@ -30,6 +33,8 @@ impl Architecture {
 enum Network {
     Qwen3(qwen3::Network),
     Lfm3(lfm3::Network<Cpu>),
+    #[cfg(feature = "cuda")]
+    CudaLfm3(lfm3::Network<Cuda>),
 }
 
 /// A loaded single-file checkpoint. Sessions share its immutable weights.
@@ -46,25 +51,53 @@ impl Model {
 
     /// Loads a supported checkpoint with an explicit CPU projection kernel.
     pub fn load_with_kernel(path: impl AsRef<Path>, kernel: CpuKernel) -> Result<Self> {
-        if !kernel.is_available() {
-            return Err(Error::unsupported(format!(
-                "CPU kernel {kernel:?} on this CPU"
-            )));
+        Self::load_on(path, Device::Cpu(kernel))
+    }
+
+    /// Loads a supported checkpoint on the selected device, or returns an
+    /// error. Device selection is never an implicit fallback.
+    pub fn load_on(path: impl AsRef<Path>, device: Device) -> Result<Self> {
+        #[cfg(not(feature = "cuda"))]
+        if matches!(device, Device::Cuda(_)) {
+            return Err(Error::unsupported("this build has no CUDA feature"));
         }
         let mut gguf = Gguf::open(path.as_ref())?;
-        gguf.set_kernel(kernel);
         let architecture = Architecture::read(&gguf)?;
-        let tile_size = kernel.tile_size();
-        if tile_size.is_some() && !matches!(architecture, Architecture::Lfm3) {
-            return Err(Error::unsupported(
-                "tiled CPU prefill is only verified for LFM3",
-            ));
+        match device {
+            Device::Cpu(kernel) => {
+                if !kernel.is_available() {
+                    return Err(Error::unsupported(format!(
+                        "CPU kernel {kernel:?} on this CPU"
+                    )));
+                }
+                if kernel.tile_size().is_some() && !matches!(architecture, Architecture::Lfm3) {
+                    return Err(Error::unsupported(
+                        "tiled CPU prefill is only verified for LFM3",
+                    ));
+                }
+                gguf.set_kernel(kernel);
+            }
+            Device::Cuda(_) if !matches!(architecture, Architecture::Lfm3) => {
+                return Err(Error::unsupported(
+                    "CUDA execution is only verified for LFM3",
+                ));
+            }
+            Device::Cuda(_) => (),
         }
         let tokenizer = read_tokenizer(&mut gguf, architecture)?;
         let vocab = tokenizer.vocab_size();
-        let network = match architecture {
-            Architecture::Qwen3 => Network::Qwen3(qwen3::Network::load(gguf, vocab)?),
-            Architecture::Lfm3 => Network::Lfm3(lfm3::Network::load(gguf, vocab, Cpu(kernel))?),
+        let network = match (architecture, device) {
+            (Architecture::Qwen3, Device::Cpu(_)) => {
+                Network::Qwen3(qwen3::Network::load(gguf, vocab)?)
+            }
+            (Architecture::Lfm3, Device::Cpu(kernel)) => {
+                Network::Lfm3(lfm3::Network::load(gguf, vocab, Cpu(kernel))?)
+            }
+            #[cfg(feature = "cuda")]
+            (Architecture::Lfm3, Device::Cuda(ordinal)) => {
+                Network::CudaLfm3(lfm3::Network::load(gguf, vocab, Cuda::open(ordinal)?)?)
+            }
+            _ => return Err(Error::unsupported("selected model/device combination")),
         };
         Ok(Self { network, tokenizer })
     }
@@ -79,6 +112,17 @@ impl Model {
         match &self.network {
             Network::Qwen3(model) => model.context_limit(),
             Network::Lfm3(model) => model.context_limit(),
+            #[cfg(feature = "cuda")]
+            Network::CudaLfm3(model) => model.context_limit(),
+        }
+    }
+
+    /// Native accelerator allocation accounting, when using CUDA.
+    pub fn device_memory(&self) -> Result<Option<DeviceMemory>> {
+        match &self.network {
+            #[cfg(feature = "cuda")]
+            Network::CudaLfm3(net) => net.device().memory().map(Some),
+            _ => Ok(None),
         }
     }
 
@@ -87,6 +131,8 @@ impl Model {
         let forward = match &self.network {
             Network::Qwen3(net) => Forward::Qwen3(net, Box::new(net.workspace(context)?)),
             Network::Lfm3(net) => Forward::Lfm3(net, Box::new(net.workspace(context)?)),
+            #[cfg(feature = "cuda")]
+            Network::CudaLfm3(net) => Forward::CudaLfm3(net, Box::new(net.workspace(context)?)),
         };
         Ok(Session {
             forward,
@@ -207,6 +253,8 @@ pub struct Generation {
 enum Forward<'a> {
     Qwen3(&'a qwen3::Network, Box<qwen3::Workspace>),
     Lfm3(&'a lfm3::Network<Cpu>, Box<lfm3::Workspace<Cpu>>),
+    #[cfg(feature = "cuda")]
+    CudaLfm3(&'a lfm3::Network<Cuda>, Box<lfm3::Workspace<Cuda>>),
 }
 
 /// An incremental, single-sequence context.
@@ -235,8 +283,17 @@ impl Session<'_> {
                 "token id {bad} is outside the vocabulary"
             )));
         }
-        if let Forward::Lfm3(net, work) = &mut self.forward {
-            let result = net.evaluate(tokens, self.position, work, Some(&mut self.logits));
+        let result = match &mut self.forward {
+            Forward::Lfm3(net, work) => {
+                Some(net.evaluate(tokens, self.position, work, Some(&mut self.logits)))
+            }
+            #[cfg(feature = "cuda")]
+            Forward::CudaLfm3(net, work) => {
+                Some(net.evaluate(tokens, self.position, work, Some(&mut self.logits)))
+            }
+            Forward::Qwen3(..) => None,
+        };
+        if let Some(result) = result {
             self.complete(result, true)?;
             self.position += tokens.len();
             return Ok(&self.logits);
@@ -279,6 +336,10 @@ impl Session<'_> {
                 Ok(())
             }
             Forward::Lfm3(net, work) => {
+                net.evaluate(std::slice::from_ref(&token), self.position, work, logits)
+            }
+            #[cfg(feature = "cuda")]
+            Forward::CudaLfm3(net, work) => {
                 net.evaluate(std::slice::from_ref(&token), self.position, work, logits)
             }
         };

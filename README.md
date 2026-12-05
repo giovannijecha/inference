@@ -8,17 +8,18 @@ of other inference runtimes and has no external Rust dependencies.
 
 ## Status
 
-Early development. The engine currently supports single-threaded CPU inference
+Early development. The engine currently supports native inference
 and deterministic text generation with two verified GGUF checkpoints:
 
 | Model | Weights | Execution |
 |---|---|---|
-| [LFM3-1.7B](docs/MODELS.md#lfm3-17b) | Q8_0 | Scalar, accelerated AVX2 |
+| [LFM3-1.7B](docs/MODELS.md#lfm3-17b) | Q8_0 | Scalar, accelerated AVX2, native CUDA |
 | [Qwen3-0.6B](docs/MODELS.md#qwen3-06b) | Q8_0 | Scalar |
 
-Both checkpoints have been verified on Windows x86-64 and Linux x86-64
-under WSL. Compatibility is specific to the documented artifacts and
-configurations, not every model packaged in GGUF.
+Both CPU checkpoints have been verified on Windows x86-64 and Linux x86-64
+under WSL. CUDA has been checked on Windows x86-64 on compute capability
+12.0. Compatibility is specific to the documented artifacts and configurations,
+not every model packaged in GGUF.
 
 ## Quick start
 
@@ -47,6 +48,15 @@ For LFM3, select `--kernel avx2-packed` on x86-64 processors with AVX2 and
 F16C to use the verified packed CPU path. The portable scalar path is the
 default. Run the CLI with `--help` for the available options.
 
+For native LFM3 CUDA execution, build with Clang 22 and its NVPTX target
+available (`INFERENCE_CUDA_CLANG` can select the device compiler). A CUDA
+driver supporting PTX 8.7 and a compute capability 12.0 device are required.
+The CPU-only build does not require either. CUDA placement is explicit:
+
+```sh
+cargo run --release --locked --offline -p inference-cli --features cuda -- run "/path/to/LFM3-1.7B-Q8_0.gguf" "The capital of Italy is" --device cuda --max-new-tokens 8 --context 128
+```
+
 ## Design
 
 - One shared engine, with model-specific architecture adapters.
@@ -61,7 +71,7 @@ the boundaries for future device backends.
 ## Verification and performance
 
 The workspace includes self-contained correctness tests, trained-checkpoint
-verification tools, and a fixed-workload CPU benchmark. The tests create
+verification tools, and a fixed-workload native benchmark. The tests create
 their own small checkpoints; they do not need model downloads.
 
 ```sh
@@ -71,6 +81,9 @@ cargo clippy --locked --offline --workspace --all-targets -- -D warnings
 cargo test --locked --offline --workspace --all-targets
 ```
 
+For an enabled CUDA build, the explicit device tests run with
+`cargo test --release --locked --offline --workspace --features cuda -- --ignored --test-threads=1`.
+
 [Performance](docs/PERFORMANCE.md) documents reproducible measurements,
 including the exact workload, prefill latency, decode throughput, memory,
 and numerical checks. Results are scoped to the measured configuration.
@@ -79,7 +92,7 @@ and numerical checks. Results are scoped to the measured configuration.
 
 Text-only, greedy generation; single-file GGUF v3 with supported architectures
 and tensor encodings; at most 1,024 session tokens, subject to the checkpoint
-and memory budget. GPU execution, chat interfaces, serving, additional formats,
+and memory budget. Chat interfaces, serving, additional formats,
 long-context execution beyond this limit, and multimodal support are not yet
 implemented.
 

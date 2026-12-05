@@ -5,7 +5,7 @@ use std::{
     process::ExitCode,
 };
 
-use inference_core::{CpuKernel, Model, Tokenizer};
+use inference_core::{CpuKernel, Device, Model, Tokenizer};
 
 const DEFAULT_NEW_TOKENS: usize = 8;
 const DEFAULT_CONTEXT: usize = 256;
@@ -16,9 +16,11 @@ Usage:
   inference [--help | --version]
   inference tokenize <model.gguf> <prompt>
   inference run <model.gguf> <prompt> [--max-new-tokens N] [--context N]
+    [--device cpu|cuda[:index]]
     [--kernel scalar|avx2|avx2-batch|avx2-wide|vnni-precise|avx2-packed]
 
-Run a supported Qwen3 or LFM3 GGUF v3 model on the CPU (scalar by default).
+Run a supported GGUF v3 model on the selected device (scalar CPU by default).
+CUDA requires a CUDA-enabled build and a supported LFM3 checkpoint/device.
 Prompts are raw text, without a chat template. Run writes only the continuation.
 Defaults: 8 new tokens, context of 256 (or the model's limit, if lower).";
 
@@ -56,8 +58,8 @@ fn dispatch(args: &[OsString]) -> Result<(), CliError> {
         }
         [arg, model, input, options @ ..] if arg == "run" => {
             let input = prompt(input)?;
-            let (new_tokens, context, kernel) = run_options(options)?;
-            let model = Model::load_with_kernel(model, kernel)?;
+            let (new_tokens, context, device) = run_options(options)?;
+            let model = Model::load_on(model, device)?;
             let context = context.unwrap_or_else(|| DEFAULT_CONTEXT.min(model.context_limit()));
             let result = model.generate(input, new_tokens, context)?;
             stdout.write_all(result.text.as_bytes())?;
@@ -74,10 +76,11 @@ fn prompt(input: &OsStr) -> Result<&str, CliError> {
         .ok_or(CliError::Usage("The prompt must be UTF-8."))
 }
 
-fn run_options(options: &[OsString]) -> Result<(usize, Option<usize>, CpuKernel), CliError> {
+fn run_options(options: &[OsString]) -> Result<(usize, Option<usize>, Device), CliError> {
     let mut new_tokens = None;
     let mut context = None;
     let mut kernel = None;
+    let mut placement = None;
     let mut pairs = options.chunks_exact(2);
     for pair in &mut pairs {
         if pair[0] == "--kernel" {
@@ -87,6 +90,22 @@ fn run_options(options: &[OsString]) -> Result<(usize, Option<usize>, CpuKernel)
                 .parse()
                 .map_err(CliError::Usage)?;
             if kernel.replace(value).is_some() {
+                return Err(CliError::Usage("Duplicate run option."));
+            }
+            continue;
+        }
+        if pair[0] == "--device" {
+            let name = pair[1].to_str().unwrap_or("");
+            let selected = match name {
+                "cpu" => Device::Cpu(CpuKernel::Scalar),
+                "cuda" => Device::Cuda(0),
+                _ => name
+                    .strip_prefix("cuda:")
+                    .and_then(|value| value.parse().ok())
+                    .map(Device::Cuda)
+                    .ok_or(CliError::Usage("Device must be cpu or cuda[:index]."))?,
+            };
+            if placement.replace(selected).is_some() {
                 return Err(CliError::Usage("Duplicate run option."));
             }
             continue;
@@ -108,11 +127,16 @@ fn run_options(options: &[OsString]) -> Result<(usize, Option<usize>, CpuKernel)
     if !pairs.remainder().is_empty() {
         return Err(CliError::Usage("Missing value for run option."));
     }
-    Ok((
-        new_tokens.unwrap_or(DEFAULT_NEW_TOKENS),
-        context,
-        kernel.unwrap_or_default(),
-    ))
+    let device = match placement {
+        Some(Device::Cuda(ordinal)) => {
+            if kernel.is_some() {
+                return Err(CliError::Usage("--kernel is only valid on the CPU."));
+            }
+            Device::Cuda(ordinal)
+        }
+        _ => Device::Cpu(kernel.unwrap_or_default()),
+    };
+    Ok((new_tokens.unwrap_or(DEFAULT_NEW_TOKENS), context, device))
 }
 
 enum CliError {

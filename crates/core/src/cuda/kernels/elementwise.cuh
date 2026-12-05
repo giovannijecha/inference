@@ -1,0 +1,51 @@
+// F32 activation transforms and rotary coefficients.
+#pragma once
+#include "common.cuh"
+
+KERNEL void norm(const float *input, const float *weights, float *out,
+                 u32 width, u32 first, float epsilon) {
+    SHARED float reduction[1];
+    const float *source = input + (block_x() + first) * width;
+    float *dst = out + block_x() * width;
+    const float scale = ordered_rms(source, width, epsilon, reduction);
+    for (u32 i = thread_x(); i < width; i += block_size())
+        dst[i] = source[i] * scale * weights[i];
+}
+
+KERNEL void residual(float *input, float *branch, const float *weights,
+                     u32 width, float epsilon) {
+    SHARED float reduction[1];
+    float *src = branch + block_x() * width;
+    float *dst = input + block_x() * width;
+    const float scale = ordered_rms(src, width, epsilon, reduction);
+    for (u32 i = thread_x(); i < width; i += block_size()) {
+        const float normalized = src[i] * scale * weights[i];
+        src[i] = normalized;
+        dst[i] += normalized;
+    }
+}
+
+KERNEL void swiglu(float *gate, const float *up, u32 len) {
+    const u32 i = block_x() * block_size() + thread_x();
+    if (i < len) {
+        const float g = gate[i];
+        gate[i] = (g / (1.0f + exponential(-g))) * up[i];
+    }
+}
+
+KERNEL void rotations(const float *frequencies, float *out, u32 pairs,
+                      u32 start, u32 count) {
+    const u32 i = block_x() * block_size() + thread_x();
+    if (i >= count * pairs) return;
+    const float angle = static_cast<float>(start + i / pairs) * frequencies[i % pairs];
+    // A F64 range reduction avoids losing the low bits of the F32 input
+    // angle at later positions. CUDA's native trig then acts on [-pi,pi].
+    const double a = static_cast<double>(angle);
+    const int turns = static_cast<int>(a * 0.15915494309189533577 + 0.5);
+    const float reduced = static_cast<float>(a - static_cast<double>(turns) * 6.2831853071795864769);
+    float s, c;
+    asm("sin.approx.f32 %0, %1;" : "=f"(s) : "f"(reduced));
+    asm("cos.approx.f32 %0, %1;" : "=f"(c) : "f"(reduced));
+    out[i * 2] = s;
+    out[i * 2 + 1] = c;
+}

@@ -1,9 +1,9 @@
 //! Fixed-workload comparison settings.
 
-use inference_core::CpuKernel;
+use inference_core::{CpuKernel, Device};
 use std::{ffi::OsString, io, path::PathBuf};
 
-pub(super) const USAGE: &str = "Usage: cpu_bench <model.gguf> [--cpu N] [--context N]\n  [--prompts N,N] [--new-tokens N] [--repeat N] [--kernel scalar|avx2|avx2-batch|avx2-wide|vnni-precise|avx2-packed]\n  [--reference /path/to/llama-server]\nDefaults: CPU 0, context 512, prompt lengths 32,128, 8 new tokens, 3 repetitions, scalar kernel.";
+pub(super) const USAGE: &str = "Usage: cpu_bench <model.gguf> [--device cpu|cuda|cuda:N] [--cpu N] [--context N]\n  [--workload short|sliding | --prompts N,N --new-tokens N] [--repeat N]\n  [--kernel scalar|avx2|avx2-batch|avx2-wide|vnni-precise|avx2-packed]\n  [--reference /path/to/llama-server]\nDefaults: CPU 0, context 512, short (32,128 + 8), 3 repetitions, scalar kernel.\nSliding: 256,384 + 64 at context 512. CUDA requires the cuda feature.\nEach engine runs one 5+2-token warmup before measured samples.";
 
 pub(super) struct Args {
     pub model: PathBuf,
@@ -13,6 +13,7 @@ pub(super) struct Args {
     pub new_tokens: usize,
     pub repeat: usize,
     pub kernel: CpuKernel,
+    pub cuda: Option<u32>,
     pub reference: Option<PathBuf>,
 }
 
@@ -32,8 +33,13 @@ impl Args {
             new_tokens: 8,
             repeat: 3,
             kernel: CpuKernel::Scalar,
+            cuda: None,
             reference: None,
         };
+        let mut explicit_kernel = false;
+        let mut explicit_prompts = false;
+        let mut explicit_new = false;
+        let mut workload = None;
         while let Some(flag) = args.next() {
             let value = args.next().ok_or_else(|| invalid("option needs a value"))?;
             if flag == "--reference" {
@@ -50,15 +56,53 @@ impl Args {
                     .map_err(|_| invalid("expected an unsigned integer"))
             };
             match flag.to_str() {
+                Some("--device") => {
+                    parsed.cuda = match value {
+                        "cpu" => None,
+                        "cuda" => Some(0),
+                        _ => Some(
+                            value
+                                .strip_prefix("cuda:")
+                                .and_then(|index| index.parse::<u32>().ok())
+                                .ok_or_else(|| invalid("device must be cpu, cuda, or cuda:N"))?,
+                        ),
+                    }
+                }
                 Some("--cpu") => parsed.cpu = parse(value)?,
                 Some("--context") => parsed.context = parse(value)?,
                 Some("--prompts") => {
+                    explicit_prompts = true;
                     parsed.prompts = value.split(',').map(parse).collect::<io::Result<_>>()?
                 }
-                Some("--new-tokens") => parsed.new_tokens = parse(value)?,
+                Some("--new-tokens") => {
+                    explicit_new = true;
+                    parsed.new_tokens = parse(value)?
+                }
                 Some("--repeat") => parsed.repeat = parse(value)?,
-                Some("--kernel") => parsed.kernel = value.parse().map_err(invalid)?,
+                Some("--kernel") => {
+                    explicit_kernel = true;
+                    parsed.kernel = value.parse().map_err(invalid)?
+                }
+                Some("--workload") => workload = Some(value.to_owned()),
                 _ => return Err(invalid("unknown cpu_bench option")),
+            }
+        }
+        if parsed.cuda.is_some() && explicit_kernel {
+            return Err(invalid("--kernel applies only to CPU placement"));
+        }
+        if let Some(workload) = workload {
+            if explicit_prompts || explicit_new {
+                return Err(invalid(
+                    "--workload cannot be combined with prompt overrides",
+                ));
+            }
+            match workload.as_str() {
+                "short" => (),
+                "sliding" => {
+                    parsed.prompts = vec![256, 384];
+                    parsed.new_tokens = 64;
+                }
+                _ => return Err(invalid("workload must be short or sliding")),
             }
         }
         if !(2..=128).contains(&parsed.new_tokens)
@@ -75,6 +119,10 @@ impl Args {
             ));
         }
         Ok(Some(parsed))
+    }
+
+    pub(super) fn device(&self) -> Device {
+        self.cuda.map_or(Device::Cpu(self.kernel), Device::Cuda)
     }
 }
 
@@ -98,5 +146,26 @@ mod tests {
         assert_eq!(parse("16,32").unwrap().unwrap().prompts, [16, 32]);
         assert!(parse("16,33").is_err());
         assert!(parse("0").is_err());
+    }
+
+    #[test]
+    fn selects_fixed_sliding_workloads_and_rejects_ambiguous_cuda_options() {
+        let parse = |values: &[&str]| {
+            Args::parse(values.iter().map(OsString::from))
+                .unwrap()
+                .unwrap()
+        };
+        let selected = parse(&["x.gguf", "--device", "cuda", "--workload", "sliding"]);
+        assert_eq!(selected.device(), Device::Cuda(0));
+        assert_eq!(selected.prompts, [256, 384]);
+        assert_eq!(selected.new_tokens, 64);
+        assert!(
+            Args::parse(
+                ["x.gguf", "--device", "cuda", "--kernel", "scalar"]
+                    .into_iter()
+                    .map(OsString::from)
+            )
+            .is_err()
+        );
     }
 }

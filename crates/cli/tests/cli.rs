@@ -1,4 +1,7 @@
 mod common;
+#[cfg(feature = "cuda")]
+#[path = "cuda/gates.rs"]
+mod cuda;
 
 use std::process::Command;
 
@@ -45,6 +48,41 @@ fn unsupported_arguments_fail_explicitly() {
             .unwrap()
             .contains("positive integer")
     );
+}
+
+#[test]
+fn cuda_rejects_a_cpu_kernel_option() {
+    let output = inference()
+        .args([
+            "run",
+            "not-opened.gguf",
+            "prompt",
+            "--device",
+            "cuda:0",
+            "--kernel",
+            "scalar",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--kernel is only valid on the CPU"));
+}
+
+#[cfg(not(feature = "cuda"))]
+#[test]
+fn cuda_without_the_feature_fails_before_model_open() {
+    use inference_core::Device;
+
+    let error = Model::load_on("not-opened.gguf", Device::Cuda(0))
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("no CUDA feature"));
+    let output = inference()
+        .args(["run", "not-opened.gguf", "prompt", "--device", "cuda"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no CUDA feature"));
 }
 
 #[test]

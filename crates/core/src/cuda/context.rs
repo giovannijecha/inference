@@ -1,0 +1,226 @@
+//! Context lifetime, kernel dispatch and allocation accounting.
+
+use std::{
+    ffi::{CStr, c_void},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+use super::driver::Driver;
+use crate::{Error, Result};
+
+const PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kernels.ptx"));
+
+macro_rules! kernels {
+    ($($variant:ident: $name:literal),+ $(,)?) => {
+        #[derive(Clone, Copy)]
+        #[repr(usize)]
+        pub(super) enum Kernel { $($variant),+ }
+        const KERNEL_NAMES: &[&CStr] = &[
+            $($name),+
+        ];
+    };
+}
+
+kernels! {
+    Embed: c"embed",
+    ProjectQ8: c"project_q8",
+    ProjectF32: c"project_f32",
+    BatchQ8: c"batch_q8",
+    BatchF32: c"batch_f32",
+    Norm: c"norm",
+    Residual: c"residual",
+    SwiGlu: c"swiglu",
+    Rotations: c"rotations",
+    ShortConv: c"short_conv",
+    PrepareAttention: c"prepare_attention",
+    Attention: c"attention",
+}
+
+pub(super) struct Context {
+    pub(super) api: Driver,
+    // Opaque CUDA handles. The driver permits use by multiple host threads
+    // after making the context current on that thread.
+    raw: usize,
+    functions: Vec<usize>,
+    allocated: AtomicUsize,
+    peak: AtomicUsize,
+    #[cfg(feature = "cuda-timing")]
+    profile: std::sync::Mutex<super::profiling::Profile>,
+}
+
+impl Context {
+    pub(super) fn open(ordinal: u32) -> Result<Arc<Self>> {
+        let api = Driver::load()?;
+        let ordinal = i32::try_from(ordinal).map_err(|_| Error::invalid("CUDA device index"))?;
+        let mut device = 0;
+        let mut major = 0;
+        let mut minor = 0;
+        let mut version = 0;
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: scalar outputs have the CUDA Driver ABI types. No handles
+        // are used before the corresponding call succeeds.
+        unsafe {
+            api.check((api.init)(0), "initialize CUDA")?;
+            api.check((api.get_device)(&mut device, ordinal), "select CUDA device")?;
+            api.check(
+                (api.attribute)(&mut major, 75, device),
+                "CUDA capability major",
+            )?;
+            api.check(
+                (api.attribute)(&mut minor, 76, device),
+                "CUDA capability minor",
+            )?;
+            api.check((api.driver_version)(&mut version), "CUDA driver version")?;
+            if (major, minor) != (12, 0) || version < 12080 {
+                return Err(Error::unsupported(format!(
+                    "CUDA requires compute capability 12.0 and driver API >= 12.8, found {major}.{minor}, {version}"
+                )));
+            }
+            api.check((api.create)(&mut raw, 0, device), "create CUDA context")?;
+        }
+        let mut context = Self {
+            api,
+            raw: raw as usize,
+            functions: Vec::with_capacity(KERNEL_NAMES.len()),
+            allocated: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            #[cfg(feature = "cuda-timing")]
+            profile: Default::default(),
+        };
+        context.load_program()?;
+        context.pop()?;
+        Ok(Arc::new(context))
+    }
+
+    fn load_program(&mut self) -> Result<()> {
+        let mut module = std::ptr::null_mut();
+        // SAFETY: the newly created context is current; PROGRAM is a
+        // NUL-terminated PTX image embedded by the build script.
+        unsafe {
+            self.api.check(
+                (self.api.module_load)(&mut module, PROGRAM.as_ptr().cast()),
+                "load native CUDA kernels",
+            )?;
+            for name in KERNEL_NAMES {
+                let mut handle = std::ptr::null_mut();
+                self.api.check(
+                    (self.api.function)(&mut handle, module, name.as_ptr()),
+                    &format!("load CUDA kernel {}", name.to_string_lossy()),
+                )?;
+                self.functions.push(handle as usize);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn enter(&self) -> Result<Current<'_>> {
+        // SAFETY: context is live through the returned guard.
+        self.api.check(
+            unsafe { (self.api.push)(self.raw as *mut c_void) },
+            "enter CUDA context",
+        )?;
+        Ok(Current(self, std::marker::PhantomData))
+    }
+
+    fn pop(&self) -> Result<()> {
+        let mut popped = std::ptr::null_mut();
+        // SAFETY: every pop balances creation or a successful push.
+        self.api
+            .check(unsafe { (self.api.pop)(&mut popped) }, "leave CUDA context")?;
+        if popped as usize != self.raw {
+            return Err(Error::device("unexpected CUDA context on thread"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn synchronize(&self) -> Result<()> {
+        // SAFETY: the context is current within the operation scope.
+        self.api
+            .check(unsafe { (self.api.synchronize)() }, "synchronize CUDA")
+    }
+
+    pub(super) unsafe fn launch<const N: usize>(
+        &self,
+        kernel: Kernel,
+        grid: [u32; 3],
+        block: [u32; 3],
+        mut args: [*mut c_void; N],
+    ) -> Result<()> {
+        #[cfg(feature = "cuda-timing")]
+        let (profile, started) = {
+            let mut profile = self.profile.lock().expect("CUDA timing lock");
+            let started = profile.begin(&self.api)?;
+            (profile, started)
+        };
+        // SAFETY: callers supply matching scalar parameter layouts and
+        // bounds-checked device buffers from this context. CUDA copies the
+        // parameter values before returning. The legacy default stream
+        // orders launches and copies; buffers outlive queued work.
+        let status = unsafe {
+            (self.api.launch)(
+                self.functions[kernel as usize] as *mut c_void,
+                grid[0],
+                grid[1],
+                grid[2],
+                block[0],
+                block[1],
+                block[2],
+                0,
+                std::ptr::null_mut(),
+                args.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        let name = KERNEL_NAMES[kernel as usize].to_str().unwrap();
+        self.api.check(status, name)?;
+        #[cfg(feature = "cuda-timing")]
+        profile.finish(&self.api, name, started)?;
+        Ok(())
+    }
+
+    pub(super) fn account_allocation(&self, bytes: usize) {
+        let total = self.allocated.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        self.peak.fetch_max(total, Ordering::Relaxed);
+    }
+
+    pub(super) fn account_free(&self, bytes: usize) {
+        self.allocated.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
+    pub(super) fn memory(&self) -> Result<crate::DeviceMemory> {
+        let _guard = self.enter()?;
+        let mut free = 0;
+        let mut total = 0;
+        // SAFETY: current context and valid size_t outputs.
+        self.api.check(
+            unsafe { (self.api.memory_info)(&mut free, &mut total) },
+            "CUDA memory info",
+        )?;
+        Ok(crate::DeviceMemory {
+            allocated: self.allocated.load(Ordering::Relaxed),
+            peak_allocated: self.peak.load(Ordering::Relaxed),
+            free,
+            total,
+        })
+    }
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        // SAFETY: all owned buffers retain the context, and have dropped
+        // before this last reference. Destroy also releases its loaded module.
+        unsafe { (self.api.destroy)(self.raw as *mut c_void) };
+    }
+}
+
+/// A current-context scope belongs to the invoking host thread.
+pub(crate) struct Current<'a>(&'a Context, std::marker::PhantomData<std::rc::Rc<()>>);
+
+impl Drop for Current<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.pop();
+    }
+}

@@ -21,7 +21,7 @@ const QUERY: usize = 64;
 const KV: usize = 32;
 const LAYERS: usize = 2;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum Encoding {
     F32,
     Q8,

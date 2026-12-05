@@ -1,0 +1,159 @@
+//! Opt-in CUDA gates over the generated LFM3 checkpoints.
+
+use super::{Checkpoint, Encoding, FileFixture, VOCAB, common, inference};
+use inference_core::{CpuKernel, Device, Model};
+
+const MAX_LOGIT_ERROR: f32 = 3e-5;
+
+fn winner(scores: &[f32]) -> usize {
+    let mut best = 0;
+    for index in 1..scores.len() {
+        if scores[index] > scores[best] {
+            best = index;
+        }
+    }
+    best
+}
+
+fn compare(reference: &[f32], actual: &[f32], case: &str) {
+    assert_eq!(reference.len(), VOCAB);
+    assert_eq!(actual.len(), VOCAB);
+    assert_eq!(winner(actual), winner(reference), "{case}: greedy ID");
+    for (id, (&cpu, &cuda)) in reference.iter().zip(actual).enumerate() {
+        assert!(
+            cpu.is_finite() && cuda.is_finite(),
+            "{case}: non-finite logit {id}"
+        );
+        let error = (cpu - cuda).abs();
+        assert!(
+            error <= MAX_LOGIT_ERROR,
+            "{case}: logit {id} differs by {error:.8e} (CPU {cpu}, CUDA {cuda})"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires an explicitly selected CUDA GPU"]
+fn cuda_lfm3_matches_scalar_for_f32_and_q8_stateful_paths() {
+    // The tiny checkpoint has a two-token attention window and a three-tap
+    // convolution. The split positions also exercise nonaligned appends.
+    let prefix = b"ABCADEFBACDEAFBCADBEACDFBECD".map(u32::from);
+    for encoding in [Encoding::F32, Encoding::Q8] {
+        let file = FileFixture::write(&common::lfm3::checkpoint(encoding, [0, 2, 2]).bytes());
+        let cpu = Model::load_on(file.path(), Device::Cpu(CpuKernel::Scalar)).unwrap();
+        let gpu = Model::load_on(file.path(), Device::Cuda(0)).unwrap();
+        let mut cpu_steps = cpu.session(32).unwrap();
+        let mut gpu_steps = gpu.session(32).unwrap();
+        let mut cpu_split = cpu.session(32).unwrap();
+        let mut gpu_split = gpu.session(32).unwrap();
+        let mut gpu_full = gpu.session(32).unwrap();
+        let mut step_scores = Vec::new();
+        for (position, &id) in prefix.iter().enumerate() {
+            let reference = cpu_steps.step(id).unwrap();
+            let actual = gpu_steps.step(id).unwrap();
+            compare(reference, actual, &format!("{encoding:?} step {position}"));
+            step_scores.push(reference.to_vec());
+        }
+
+        let mut start = 0;
+        for end in [1, 5, 14, 22, 25, prefix.len()] {
+            let reference = cpu_split.prefill(&prefix[start..end]).unwrap();
+            let actual = gpu_split.prefill(&prefix[start..end]).unwrap();
+            compare(reference, actual, &format!("{encoding:?} split {end}"));
+            compare(
+                &step_scores[end - 1],
+                actual,
+                &format!("{encoding:?} step/split {end}"),
+            );
+            start = end;
+        }
+        let full = gpu_full.prefill(&prefix).unwrap();
+        compare(
+            &step_scores[prefix.len() - 1],
+            full,
+            &format!("{encoding:?} full"),
+        );
+
+        for (label, session) in [
+            ("steps", &mut gpu_steps),
+            ("split", &mut gpu_split),
+            ("full", &mut gpu_full),
+        ] {
+            let actual = session.step(u32::from(b'A')).unwrap();
+            let mut reference = cpu.session(32).unwrap();
+            reference.prefill(&prefix).unwrap();
+            compare(reference.step(u32::from(b'A')).unwrap(), actual, label);
+        }
+        let cpu_ids = cpu.generate_ids(&prefix[..5], 4, 9, |_| {}).unwrap().tokens;
+        let gpu_ids = gpu.generate_ids(&prefix[..5], 4, 9, |_| {}).unwrap().tokens;
+        assert_eq!(gpu_ids, cpu_ids, "{encoding:?}: generated IDs");
+    }
+}
+
+#[test]
+#[ignore = "requires an explicitly selected CUDA GPU"]
+fn cuda_rejected_input_preserves_session_and_failed_evaluation_poisoning() {
+    let file = FileFixture::write(&common::lfm3::checkpoint(Encoding::Q8, [0, 2, 2]).bytes());
+    let gpu = Model::load_on(file.path(), Device::Cuda(0)).unwrap();
+    let mut session = gpu.session(3).unwrap();
+    assert!(session.prefill(&[65, VOCAB as u32]).is_err());
+    assert!(session.prefill(&[65, 66, 67, 68]).is_err());
+    let actual = session.prefill(&[65, 66]).unwrap();
+    let cpu = Model::load(file.path()).unwrap();
+    compare(
+        cpu.session(3).unwrap().prefill(&[65, 66]).unwrap(),
+        actual,
+        "after rejected input",
+    );
+    compare(
+        cpu.session(3).unwrap().prefill(&[65, 66, 67]).unwrap(),
+        session.step(67).unwrap(),
+        "after rejected capacity",
+    );
+    assert!(session.step(65).is_err());
+
+    let mut damaged = common::lfm3::checkpoint(Encoding::F32, [0, 2, 2]);
+    let embedding = damaged
+        .tensors
+        .iter_mut()
+        .find(|tensor| tensor.name == "token_embd.weight")
+        .unwrap();
+    let offset = usize::from(b'A') * embedding.shape[0] as usize * 4;
+    embedding.bytes[offset..offset + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+    let damaged_file = FileFixture::write(&damaged.bytes());
+    let damaged_gpu = Model::load_on(damaged_file.path(), Device::Cuda(0)).unwrap();
+    let mut damaged_session = damaged_gpu.session(4).unwrap();
+    assert!(
+        damaged_session
+            .prefill(&[65, 66])
+            .unwrap_err()
+            .to_string()
+            .contains("non-finite")
+    );
+    assert!(
+        damaged_session
+            .step(67)
+            .unwrap_err()
+            .to_string()
+            .contains("cannot be reused")
+    );
+}
+
+#[test]
+fn cuda_rejects_unverified_qwen3_before_opening_a_device() {
+    let file = FileFixture::write(&Checkpoint::new(Encoding::Q8, None).bytes());
+    let error = Model::load_on(file.path(), Device::Cuda(0)).err().unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("CUDA execution is only verified for LFM3")
+    );
+    let output = inference()
+        .arg("run")
+        .arg(file.path())
+        .args(["A", "--device", "cuda", "--max-new-tokens", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("only verified for LFM3"));
+}

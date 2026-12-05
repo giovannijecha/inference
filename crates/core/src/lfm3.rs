@@ -88,6 +88,11 @@ impl<D: Ops> Network<D> {
     pub(crate) fn context_limit(&self) -> usize {
         self.config.context_limit
     }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn device(&self) -> &D {
+        &self.device
+    }
 }
 
 fn matrix<D: Ops>(

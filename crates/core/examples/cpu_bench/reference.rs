@@ -1,3 +1,4 @@
+use inference_core::Device;
 use std::env;
 use std::fs;
 use std::io::{self, ErrorKind};
@@ -45,14 +46,19 @@ pub(super) struct Measurement {
 }
 
 impl Reference {
-    pub(super) fn start(exe: &Path, model: &Path, context: usize) -> io::Result<Self> {
+    pub(super) fn start(
+        exe: &Path,
+        model: &Path,
+        context: usize,
+        device: Device,
+    ) -> io::Result<Self> {
         let context = positive_i32(context, "context size")?;
         let exe = local_file(exe)?;
         let model = local_file(model)?;
         let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = reservation.local_addr()?.port();
         let scratch = Scratch::new()?;
-        let mut command = server_command(&exe, &model, context, port, &scratch.0);
+        let mut command = server_command(&exe, &model, context, port, &scratch.0, device);
 
         // The server takes a port number, not a listening socket. Release it as
         // late as possible; a competing bind can still make startup fail.
@@ -85,7 +91,14 @@ impl Reference {
     }
 }
 
-fn server_command(exe: &Path, model: &Path, context: i32, port: u16, scratch: &Path) -> Command {
+fn server_command(
+    exe: &Path,
+    model: &Path,
+    context: i32,
+    port: u16,
+    scratch: &Path,
+    device: Device,
+) -> Command {
     let mut command = Command::new(exe);
     // Do not inherit profiles, model URLs, proxy settings or thread overrides.
     command.env_clear();
@@ -107,33 +120,41 @@ fn server_command(exe: &Path, model: &Path, context: i32, port: u16, scratch: &P
         .args(["--no-webui", "--no-warmup", "-m"])
         .arg(model)
         .arg("-c")
-        .arg(context.to_string())
-        .args([
-            "-lm",
-            "none",
-            "--device",
-            "none",
-            "-ngl",
-            "0",
-            "-np",
-            "1",
-            "-t",
-            "1",
-            "-tb",
-            "1",
-            "-ctk",
-            "f32",
-            "-ctv",
-            "f32",
-            "-fa",
-            "off",
-            "--no-repack",
-            "--no-cache-prompt",
-            "--cache-reuse",
-            "0",
-            "--cache-ram",
-            "0",
-        ]);
+        .arg(context.to_string());
+    match device {
+        Device::Cpu(_) => {
+            command.args(["-lm", "none", "--device", "none", "-ngl", "0"]);
+        }
+        Device::Cuda(ordinal) => {
+            command.args(["-lv", "4", "-b", "512", "-ub", "512", "-lm", "none"]);
+            command.args([
+                "--device",
+                &format!("CUDA{ordinal}"),
+                "-ngl",
+                "all",
+                "--fit",
+                "off",
+            ]);
+        }
+    }
+    command.args([
+        "-np", "1", "-t", "1", "-tb", "1", "-ctk", "f32", "-ctv", "f32",
+    ]);
+    match device {
+        Device::Cpu(_) => {
+            command.args(["-fa", "off", "--no-repack"]);
+        }
+        Device::Cuda(_) => {
+            command.args(["-fa", "on"]);
+        }
+    }
+    command.args([
+        "--no-cache-prompt",
+        "--cache-reuse",
+        "0",
+        "--cache-ram",
+        "0",
+    ]);
     command
 }
 

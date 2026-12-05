@@ -3,7 +3,7 @@
 #[path = "cpu_bench/os.rs"]
 mod os;
 
-use inference_core::{CpuKernel, Model};
+use inference_core::{CpuKernel, Device, Model};
 use std::{env, fs, io, path::Path};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -14,6 +14,9 @@ const WINDOW: [(usize, u32); 4] = [(255, 1131), (256, 34), (257, 529), (260, 20)
 // the verified AVX2 baseline, which previously only checked the short IDs.
 const TOLERANCE: f32 = 3e-5;
 const SHORT_BASELINE_MAX: f32 = 4.088_878_6e-5;
+// Predeclared CUDA full-logit limit with unchanged F32 state/activations.
+// Parallel F32 reductions need not preserve scalar addition order.
+const CUDA_TOLERANCE: f32 = 1e-4;
 
 struct Oracle<'a> {
     root: &'a Path,
@@ -21,6 +24,10 @@ struct Oracle<'a> {
 }
 
 impl Oracle<'_> {
+    fn cuda(&self) -> bool {
+        self.kernel == "cuda"
+    }
+
     fn path(&self, kernel: &str, label: &str) -> std::path::PathBuf {
         self.root.join(format!("{kernel}-{label}.f32"))
     }
@@ -47,8 +54,12 @@ impl Oracle<'_> {
                 .fold(0.0, f32::max);
             if control.iter().any(|score| !score.is_finite())
                 || id != winner(&control)
-                || (label.starts_with("window-") && error >= TOLERANCE)
-                || (label.starts_with("short-") && error > SHORT_BASELINE_MAX)
+                || if self.cuda() {
+                    error > CUDA_TOLERANCE
+                } else {
+                    (label.starts_with("window-") && error >= TOLERANCE)
+                        || (label.starts_with("short-") && error > SHORT_BASELINE_MAX)
+                }
             {
                 return Err(io::Error::other(format!(
                     "{label}: ID {id} vs {}, max absolute logit error {error:.8e}",
@@ -62,11 +73,41 @@ impl Oracle<'_> {
         }
         let bytes: Vec<_> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
         fs::write(self.path(self.kernel, label), bytes)?;
+        let runner_up = logits
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != id as usize)
+            .map(|(_, &v)| v)
+            .fold(f32::NEG_INFINITY, f32::max);
         println!(
-            "{label}: next={id}, logits={}, max_abs={error:.8e}",
-            logits.len()
+            "{label}: next={id}, logits={}, max_abs={error:.8e}, margin={:.8e}",
+            logits.len(),
+            logits[id as usize] - runner_up
         );
         Ok(id)
+    }
+
+    fn check_crossing(&self, label: &str, before: &[u8]) -> Result<()> {
+        let after = fs::read(self.path(self.kernel, label))?;
+        let same = if self.cuda() {
+            before.len() == after.len()
+                && before
+                    .chunks_exact(4)
+                    .zip(after.chunks_exact(4))
+                    .all(|(a, b)| {
+                        let (a, b) = (
+                            f32::from_le_bytes(a.try_into().unwrap()),
+                            f32::from_le_bytes(b.try_into().unwrap()),
+                        );
+                        (a - b).abs() <= CUDA_TOLERANCE
+                    })
+        } else {
+            before == after
+        };
+        if !same {
+            return Err(io::Error::other(format!("crossing tile changed {label}")).into());
+        }
+        Ok(())
     }
 }
 
@@ -116,15 +157,11 @@ fn window(model: &Model, oracle: &Oracle<'_>) -> Result<()> {
             let before = fs::read(oracle.path(oracle.kernel, &label))?;
             let scores = session.prefill(&ids[from..to])?;
             oracle.scores(&label, scores, Some(expected))?;
-            if fs::read(oracle.path(oracle.kernel, &label))? != before {
-                return Err(io::Error::other(format!("crossing tile changed {label}")).into());
-            }
+            oracle.check_crossing(&label, &before)?;
         }
         let before = fs::read(oracle.path(oracle.kernel, "window-261"))?;
         oracle.scores("window-261", session.step(20)?, None)?;
-        if fs::read(oracle.path(oracle.kernel, "window-261"))? != before {
-            return Err(io::Error::other("crossing tile changed subsequent decode").into());
-        }
+        oracle.check_crossing("window-261", &before)?;
         println!("crossing append: 1 + 256 + 3 tokens, then one decode");
     }
     Ok(())
@@ -167,17 +204,24 @@ fn short(model: &Model, oracle: &Oracle<'_>) -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let [model, kernel, root] = args.as_slice() else {
-        return Err(io::Error::other("usage: cpu_verify <LFM3.gguf> <kernel> <oracle-dir>").into());
+        return Err(io::Error::other(
+            "usage: cpu_verify <LFM3.gguf> <cpu-kernel|cuda> <oracle-dir>",
+        )
+        .into());
     };
     let kernel = kernel
         .to_str()
         .ok_or_else(|| io::Error::other("kernel must be UTF-8"))?;
-    let selection: CpuKernel = kernel.parse().map_err(io::Error::other)?;
+    let selection = if kernel == "cuda" {
+        Device::Cuda(0)
+    } else {
+        Device::Cpu(kernel.parse::<CpuKernel>().map_err(io::Error::other)?)
+    };
     let root = Path::new(root);
     fs::create_dir_all(root)?;
     os::pin(0)?;
     os::verify(std::process::id(), 0)?;
-    let model = Model::load_with_kernel(model, selection)?;
+    let model = Model::load_on(model, selection)?;
     let oracle = Oracle { root, kernel };
     window(&model, &oracle)?;
     short(&model, &oracle)?;

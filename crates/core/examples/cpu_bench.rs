@@ -8,12 +8,14 @@ mod os;
 #[path = "cpu_bench/reference.rs"]
 mod reference;
 
-use inference_core::{CpuKernel, GenerationEvent, Model};
+use inference_core::{CpuKernel, Device, DeviceMemory, GenerationEvent, Model};
 use std::{env, io, time::Instant};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const HEADER: &str = "engine,repeat,cpu,context,prompt_tokens,new_tokens,load_ms,tokenize_ms,prefill_ms,ttft_ms,decode_ms,decode_tok_s,resident_bytes,peak_resident_bytes,input_id_fingerprint,output_ids";
+// CUDA allocated/peak are owned by this model; free/total sample the entire device
+// after the request. Empty fields mean no native CUDA accounting is available.
+const HEADER: &str = "engine,repeat,cpu,context,prompt_tokens,new_tokens,load_ms,tokenize_ms,prefill_ms,ttft_ms,decode_ms,decode_tok_s,resident_bytes,peak_resident_bytes,input_id_fingerprint,output_ids,cuda_allocated_bytes,cuda_peak_allocated_bytes,cuda_free_bytes,cuda_total_bytes";
 const WARMUP: &str = "The capital of Italy is";
 
 struct Workload {
@@ -45,7 +47,7 @@ fn workload(model: &Model, length: usize) -> Result<Workload> {
 }
 
 struct Sample<'a> {
-    engine: &'a str,
+    engine: String,
     repeat: usize,
     cpu: usize,
     context: usize,
@@ -57,6 +59,7 @@ struct Sample<'a> {
     ttft_ms: f64,
     decode_ms: f64,
     memory: os::Memory,
+    device_memory: Option<DeviceMemory>,
 }
 
 impl Sample<'_> {
@@ -68,8 +71,18 @@ impl Sample<'_> {
             .collect::<Vec<_>>()
             .join(" ");
         let tok_s = self.ids.len().saturating_sub(1) as f64 * 1000.0 / self.decode_ms;
+        // Owned CUDA buffers and whole-device free/total are separate measures.
+        let cuda = self.device_memory.map_or_else(
+            || ",,,".to_owned(),
+            |memory| {
+                format!(
+                    "{},{},{},{}",
+                    memory.allocated, memory.peak_allocated, memory.free, memory.total
+                )
+            },
+        );
         println!(
-            "{},{},{},{},{},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{},{},{:016x},{}",
+            "{},{},{},{},{},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{},{},{:016x},{},{}",
             self.engine,
             self.repeat,
             self.cpu,
@@ -85,7 +98,8 @@ impl Sample<'_> {
             self.memory.resident,
             self.memory.peak_resident,
             fingerprint(self.prompt),
-            ids
+            ids,
+            cuda
         );
     }
 }
@@ -119,6 +133,8 @@ fn native_sample<'a>(
     }
     #[cfg(feature = "cpu-timing")]
     inference_core::cpu_timing::take_projections();
+    #[cfg(feature = "cuda-timing")]
+    inference_core::cuda_timing::take();
     let start = Instant::now();
     let mut prefill_start = start;
     let mut prefill_end = start;
@@ -126,6 +142,8 @@ fn native_sample<'a>(
     let mut last = start;
     #[cfg(feature = "cpu-timing")]
     let mut prefill_stats = inference_core::cpu_timing::Projections::default();
+    #[cfg(feature = "cuda-timing")]
+    let mut cuda_prefill = Vec::new();
     let result = model.generate_ids(&prompt, args.new_tokens, args.context, |event| {
         let now = Instant::now();
         match event {
@@ -135,6 +153,10 @@ fn native_sample<'a>(
                 #[cfg(feature = "cpu-timing")]
                 {
                     prefill_stats = inference_core::cpu_timing::take_projections();
+                }
+                #[cfg(feature = "cuda-timing")]
+                {
+                    cuda_prefill = inference_core::cuda_timing::take();
                 }
             }
             GenerationEvent::Token(_) => {
@@ -170,14 +192,35 @@ fn native_sample<'a>(
             );
         }
     }
+    #[cfg(feature = "cuda-timing")]
+    {
+        let cuda_decode = inference_core::cuda_timing::take();
+        for (phase, elapsed, stats) in [
+            ("prefill", ms(prefill_start, prefill_end), cuda_prefill),
+            ("decode", ms(first, last), cuda_decode),
+        ] {
+            for kernel in stats {
+                eprintln!(
+                    "cuda_profile prefix={} repeat={} phase={phase} loop_ms={elapsed:.6} kernel={} calls={} device_ms={:.6} wall_ms={:.6}",
+                    prompt.len(),
+                    repeat,
+                    kernel.name,
+                    kernel.calls,
+                    kernel.device_ms,
+                    kernel.wall_ms
+                );
+            }
+        }
+    }
     Ok(Sample {
-        engine: match args.kernel {
-            CpuKernel::Scalar => "native-scalar",
-            CpuKernel::Avx2 => "native-avx2",
-            CpuKernel::Avx2Batch => "native-avx2-batch",
-            CpuKernel::Avx2Wide => "native-avx2-wide",
-            CpuKernel::VnniPrecise => "native-vnni-precise",
-            CpuKernel::Avx2Packed => "native-avx2-packed",
+        engine: match args.device() {
+            Device::Cpu(CpuKernel::Scalar) => "native-scalar".to_owned(),
+            Device::Cpu(CpuKernel::Avx2) => "native-avx2".to_owned(),
+            Device::Cpu(CpuKernel::Avx2Batch) => "native-avx2-batch".to_owned(),
+            Device::Cpu(CpuKernel::Avx2Wide) => "native-avx2-wide".to_owned(),
+            Device::Cpu(CpuKernel::VnniPrecise) => "native-vnni-precise".to_owned(),
+            Device::Cpu(CpuKernel::Avx2Packed) => "native-avx2-packed".to_owned(),
+            Device::Cuda(ordinal) => format!("native-cuda{ordinal}"),
         },
         repeat,
         cpu: args.cpu,
@@ -190,6 +233,7 @@ fn native_sample<'a>(
         ttft_ms: ms(start, first),
         decode_ms: ms(first, last),
         memory: os::memory(std::process::id())?,
+        device_memory: model.device_memory()?,
     })
 }
 
@@ -198,7 +242,7 @@ fn main() -> Result<()> {
         println!("{}", args::USAGE);
         return Ok(());
     };
-    if cfg!(feature = "cpu-timing") && args.reference.is_some() {
+    if (cfg!(feature = "cpu-timing") || cfg!(feature = "cuda-timing")) && args.reference.is_some() {
         return Err(io::Error::other(
             "use a non-instrumented build for reference performance comparisons",
         )
@@ -209,7 +253,7 @@ fn main() -> Result<()> {
         reference::require_build(executable)?;
     }
     let started = Instant::now();
-    let model = Model::load_with_kernel(&args.model, args.kernel)?;
+    let model = Model::load_on(&args.model, args.device())?;
     let load_ms = ms(started, Instant::now());
     if args.context > model.context_limit() {
         return Err(
@@ -221,7 +265,7 @@ fn main() -> Result<()> {
         .iter()
         .map(|&len| workload(&model, len))
         .collect::<Result<Vec<_>>>()?;
-    model.generate(WARMUP, 2, args.context)?;
+    let warmup_ids = model.generate(WARMUP, 2, args.context)?.tokens;
     let warmup = model.tokenizer().encode(WARMUP)?;
     println!("{HEADER}");
     let mut expected = Vec::with_capacity(workloads.len());
@@ -242,12 +286,15 @@ fn main() -> Result<()> {
     }
     drop(model);
     if let Some(executable) = &args.reference {
-        let external = reference::Reference::start(executable, &args.model, args.context)?;
+        let external =
+            reference::Reference::start(executable, &args.model, args.context, args.device())?;
         os::verify(external.pid(), args.cpu)?;
         if warmup != external.tokenize(WARMUP)? {
             return Err(io::Error::other("reference warmup tokenization mismatch").into());
         }
-        external.run(&warmup, 2)?;
+        if external.run(&warmup, 2)?.ids != warmup_ids {
+            return Err(io::Error::other("reference warmup output mismatch").into());
+        }
         for (work, ids) in workloads.iter().zip(expected) {
             for repeat in 1..=args.repeat {
                 let tokenize = Instant::now();
@@ -255,8 +302,8 @@ fn main() -> Result<()> {
                 let tokenize_ms = ms(tokenize, Instant::now());
                 if token_ids != work.ids {
                     return Err(io::Error::other(format!(
-                        "reference tokenization mismatch at {} input tokens",
-                        work.ids.len()
+                        "reference tokenization mismatch at {} input tokens: native fingerprint {:016x}, reference fingerprint {:016x}",
+                        work.ids.len(), fingerprint(&work.ids), fingerprint(&token_ids)
                     ))
                     .into());
                 }
@@ -271,7 +318,10 @@ fn main() -> Result<()> {
                     return Err(io::Error::other(format!("reference mismatch: actual prompt {}, expected {}; output {:?}, expected {:?}", sample.prompt_tokens, work.ids.len(), sample.ids, ids)).into());
                 }
                 Sample {
-                    engine: "llama.cpp-b12973",
+                    engine: match args.device() {
+                        Device::Cpu(_) => "llama.cpp-b12973".to_owned(),
+                        Device::Cuda(ordinal) => format!("llama.cpp-b12973-cuda{ordinal}"),
+                    },
                     repeat,
                     cpu: args.cpu,
                     context: args.context,
@@ -283,6 +333,7 @@ fn main() -> Result<()> {
                     ttft_ms: sample.ttft_ms,
                     decode_ms: sample.decode_ms,
                     memory: os::memory(external.pid())?,
+                    device_memory: None,
                 }
                 .print();
             }

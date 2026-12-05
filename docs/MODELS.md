@@ -34,6 +34,12 @@ IDs are `[2501, 36848, 277, 39211, 3292]`, and the generated IDs are
 The scalar backend and the exact-order `avx2-packed` path were checked on the
 pinned artifact. The accelerated path requires x86-64 AVX2 and F16C.
 
+The native CUDA backend was checked on the pinned artifact on Windows x86-64
+with a GeForce RTX 5070 Ti Laptop GPU (compute capability 12.0). It retains
+F32 activations and KV, the original Q8_0 weights, greedy IDs, and causal
+state through the 256-token window. Select a CUDA-enabled build and
+`--device cuda`; other architecture/device combinations fail explicitly.
+
 ## Qwen3-0.6B
 
 | Field | Value |
@@ -71,8 +77,8 @@ it does not fetch or convert weights.
   not override these engine limits.
 - F32 activations and KV state; raw UTF-8 byte-BPE input and greedy generation.
   No automatic BOS or chat template, and no interpretation of control markers.
-- Text only. No GPU, vision, tool execution, or model serving in the current
-  implementation.
+- Text only. CUDA is restricted to the verified LFM3 profile and device
+  capability. No vision, tool execution, or model serving.
 
 These are implementation limits, not claims about the models' full published
 capabilities. Model licenses remain separate from the engine license.
