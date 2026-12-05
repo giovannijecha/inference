@@ -47,30 +47,120 @@ fn causal_convolution_preserves_history_across_batches() {
 #[test]
 #[ignore = "requires a compute capability 12.0 CUDA device"]
 fn grouped_attention_and_window_match_scalar_across_appends() {
-    let d = gpu();
-    let _guard = d.enter().unwrap();
-    let c = Cpu(CpuKernel::Scalar);
     let h = Heads {
         query: 4,
         kv: 2,
         width: 18,
     };
+    let short = &[1, 3, 7, 1, 5][..];
+    let long = &[128, 128, 1, 3, 1][..];
+    let crossing = &[1, 299, 1, 3, 1][..];
+    verify_attention(
+        h,
+        &[
+            (24, None, short),
+            (24, Some(4), short),
+            (300, None, long),
+            (300, Some(256), long),
+            (512, Some(256), crossing),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "requires a compute capability 12.0 CUDA device"]
+fn shared_attention_panels_respect_causal_tails_and_wrapped_history() {
+    let h = Heads {
+        query: 4,
+        kv: 2,
+        width: 128,
+    };
+    verify_attention(
+        h,
+        &[
+            (96, None, &[1, 33, 49, 1]),
+            (96, Some(31), &[1, 33, 49, 1]),
+            (512, Some(256), &[1, 299, 37, 1]),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "requires a compute capability 12.0 CUDA device"]
+fn shared_attention_never_uses_masked_nonfinite_keys_or_values() {
+    let d = gpu();
+    let _guard = d.enter().unwrap();
+    let h = Heads {
+        query: 2,
+        kv: 1,
+        width: 128,
+    };
+    let batch = Batch {
+        start: 0,
+        count: 35,
+    };
+    let ids = cursor(&d, batch);
+    let sequence = Sequence { batch, ids: &ids };
+    let norm = d.vector(vec![1.0; h.width]).unwrap();
+    let freq = d.vector(vec![0.125; h.width / 2]).unwrap();
+    let mut rotations = d.rotation_buffer(batch.count * h.width / 2).unwrap();
+    d.rotations(&freq, sequence, &mut rotations).unwrap();
+    let gates = d.vector(vec![0.0; batch.count * h.query]).unwrap();
+    let mut scores = d.attention_scratch(64, h).unwrap();
+    let prefix = (batch.count - 1) * h.query_width();
+    for window in [None, Some(31)] {
+        let mut expected = Vec::new();
+        for poison in [false, true] {
+            let mut cache = d.kv_state_window(64, h, window).unwrap();
+            let mut q = d.vector(values(batch.count * h.query_width(), 1)).unwrap();
+            let mut kv = values(batch.count * h.kv_width(), 2);
+            if poison {
+                kv[(batch.count - 1) * h.kv_width()..].fill(f32::NAN);
+            }
+            let mut k = d.vector(kv.clone()).unwrap();
+            let v = d.vector(kv).unwrap();
+            let mut output = d.scratch(batch.count * h.query_width()).unwrap();
+            d.attention(
+                &mut cache,
+                Attention {
+                    sequence,
+                    heads: h,
+                    window,
+                    epsilon: 1e-5,
+                    q_norm: &norm,
+                    k_norm: &norm,
+                    rotations: &rotations,
+                    q: &mut q,
+                    k: &mut k,
+                    v: &v,
+                    gates: &gates,
+                    output: &mut output,
+                    scores: &mut scores,
+                },
+            )
+            .unwrap();
+            let actual = download(&output, batch.count * h.query_width());
+            if poison {
+                close(&actual[..prefix], &expected, 0.0);
+                assert!(actual[prefix..].iter().all(|v| !v.is_finite()));
+            } else {
+                expected = actual[..prefix].to_vec();
+            }
+        }
+    }
+}
+
+fn verify_attention(h: Heads, cases: &[(usize, Option<usize>, &[usize])]) {
+    let d = gpu();
+    let _guard = d.enter().unwrap();
+    let c = Cpu(CpuKernel::Scalar);
     let q_norm = values(h.width, 5);
     let k_norm = values(h.width, 6);
     let frequencies: Vec<_> = (0..h.width / 2).map(|i| 0.9_f32.powi(i as i32)).collect();
     let d_q_norm = d.vector(q_norm.clone()).unwrap();
     let d_k_norm = d.vector(k_norm.clone()).unwrap();
     let d_freqs = d.vector(frequencies.clone()).unwrap();
-    let short = &[1, 3, 7, 1, 5][..];
-    let long = &[128, 128, 1, 3, 1][..];
-    let crossing = &[1, 299, 1, 3, 1][..];
-    for (context, window, counts) in [
-        (24, None, short),
-        (24, Some(4), short),
-        (300, None, long),
-        (300, Some(256), long),
-        (512, Some(256), crossing),
-    ] {
+    for &(context, window, counts) in cases {
         let mut cache = c.kv_state(context, h).unwrap();
         let mut d_cache = d.kv_state_window(context, h, window).unwrap();
         let capacity = window.map_or(context, |size| context.min(size));

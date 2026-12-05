@@ -391,6 +391,12 @@ impl Ops for Cuda {
             launch!(self, AttentionMerge, [dim(h.query), 1, 1], 128;
                 args.scores.pointer(), args.gates.pointer(), args.output.pointer(),
                 dim(width), dim(chunks), digits, scales, flags)?;
+        } else if width == 128 && batch.count >= 32 {
+            launch!(self, AttentionBatch128, [dim(h.query), dim(batch.count.div_ceil(8)), 1], 256;
+                args.q.pointer(), args.k.pointer(), args.v.pointer(), cache.keys.pointer(),
+                cache.values.pointer(), args.gates.pointer(), args.output.pointer(),
+                args.sequence.ids.pointer(), dim(h.query), dim(h.kv), dim(width),
+                dim(args.window.unwrap_or(0)), dim(cache.capacity), ring_mask, dim(batch.count))?;
         } else {
             launch!(self, Attention, [dim(batch.count * h.query), 1, 1], 128;
                 args.q.pointer(), args.k.pointer(), args.v.pointer(), cache.keys.pointer(),

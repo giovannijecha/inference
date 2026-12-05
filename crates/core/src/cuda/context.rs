@@ -81,6 +81,7 @@ kernels! {
     ShortConvCommit: c"short_conv_commit",
     PrepareAttention: c"prepare_attention",
     Attention: c"attention",
+    AttentionBatch128: c"attention_batch_width128",
     AttentionPartial: c"attention_partial",
     AttentionMerge: c"attention_merge",
     CommitAttention: c"commit_attention",

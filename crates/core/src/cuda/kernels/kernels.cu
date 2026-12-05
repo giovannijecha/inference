@@ -9,4 +9,5 @@
 #include "quantized_vector_encoded.cuh"
 #include "elementwise.cuh"
 #include "sequence.cuh"
+#include "attention_batch.cuh"
 #include "greedy.cuh"
