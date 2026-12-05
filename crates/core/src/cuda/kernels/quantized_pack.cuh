@@ -8,28 +8,9 @@ DEVICE u32 qpack_bits(float value) {
     return bits;
 }
 
-DEVICE float qpack_abs(float value) {
-    float result;
-    const u32 bits = qpack_bits(value) & 0x7fffffff;
-    asm("mov.b32 %0, %1;" : "=f"(result) : "r"(bits));
-    return result;
-}
-
 DEVICE u32 qpack_warp_or(u32 value) {
-    #pragma unroll
-    for (u32 bit = 16; bit != 0; bit >>= 1) {
-        u32 other;
-        asm("shfl.sync.bfly.b32 %0, %1, %2, 31, -1;"
-            : "=r"(other) : "r"(value), "r"(bit));
-        value |= other;
-    }
-    return value;
-}
-
-DEVICE float qpack_broadcast(float value) {
-    float result;
-    asm("shfl.sync.idx.b32 %0, %1, 0, 31, -1;"
-        : "=f"(result) : "f"(value));
+    u32 result;
+    asm("redux.sync.or.b32 %0, %1, -1;" : "=r"(result) : "r"(value));
     return result;
 }
 
@@ -54,25 +35,31 @@ struct Q16Code {
 // Every lane in the warp supplies one F32 value from the same 32-value block.
 // This can be called by a future fused producer before storing activations.
 DEVICE Q16Code qpack_vector_value(float original) {
-    const u32 exponent = (qpack_bits(original) >> 23) & 255;
-    const bool nonfinite = qpack_warp_or(exponent == 255) != 0;
-    const float maximum = warp_max(qpack_abs(original));
-    const u32 max_exponent = (qpack_bits(maximum) >> 23) & 255;
+    // Nonnegative IEEE F32 bit patterns are ordered by magnitude. Infinity
+    // and NaNs are above all finite patterns, so this single native integer
+    // reduction detects the original nonfinite condition as well.
+    const u32 magnitude = qpack_bits(original) & 0x7fffffff;
+    u32 maximum_bits;
+    asm("redux.sync.max.u32 %0, %1, -1;"
+        : "=r"(maximum_bits) : "r"(magnitude));
+    float maximum;
+    asm("mov.b32 %0, %1;" : "=f"(maximum) : "r"(maximum_bits));
+    const u32 max_exponent = (maximum_bits >> 23) & 255;
+    const bool nonfinite = max_exponent == 255;
     // Keep scale, reciprocal, and reconstructed products in normal finite F32.
     const bool range = !nonfinite && (maximum == 0.0f ||
         (max_exponent >= 1 && max_exponent <= 254
         && static_cast<int>(max_exponent) - 127 >= -90
         && static_cast<int>(max_exponent) - 127 <= 90));
-    const u32 lane = thread_x() % 32;
     float scale = 0.0f, inverse = 0.0f;
-    if (lane == 0 && range && maximum != 0.0f) {
+    if (range && maximum != 0.0f) {
         scale = maximum / 32639.0f;
         inverse = scale != 0.0f ? 1.0f / scale : 0.0f;
     }
-    scale = qpack_broadcast(scale);
-    inverse = qpack_broadcast(inverse);
-    const bool unsafe = qpack_warp_or(nonfinite || !range ||
-        (maximum != 0.0f && (!qpack_normal(scale) || !qpack_normal(inverse)))) != 0;
+    // The magnitude, scale and inverse are warp-uniform. No additional
+    // lane reduction or broadcast is required.
+    const bool unsafe = nonfinite || !range ||
+        (maximum != 0.0f && (!qpack_normal(scale) || !qpack_normal(inverse)));
     const int fixed = !unsafe && scale != 0.0f
         ? qpack_round(original * inverse) : 0;
     const int low = static_cast<int>((static_cast<u32>(fixed + 128) & 255)) - 128;

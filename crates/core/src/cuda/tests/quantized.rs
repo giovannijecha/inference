@@ -177,6 +177,54 @@ fn two_component_exceptional_blocks_keep_f32_and_nonfinite_inputs() {
 
 #[test]
 #[ignore = "requires a compute capability 12.0 CUDA device"]
+fn fused_batch_corrects_exceptional_gate_values_before_swiglu() {
+    let d = Cuda::open(0, CudaCompute::Q16).unwrap();
+    let _guard = d.enter().unwrap();
+    let (columns, rows, count) = (64, 32, 64);
+    let selector = |selected| {
+        (0..rows)
+            .flat_map(|_| {
+                (0..2).flat_map(move |block| {
+                    0x3000_u16
+                        .to_le_bytes()
+                        .into_iter()
+                        .chain((0..32).map(move |i| u8::from(block == selected && i == 0)))
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let gate_bytes = selector(0);
+    let up_bytes = selector(1);
+    let gate = d
+        .matrix(WeightType::Q8_0, columns, rows, gate_bytes.clone())
+        .unwrap();
+    let up = d
+        .matrix(WeightType::Q8_0, columns, rows, up_bytes.clone())
+        .unwrap();
+    let mut source = vec![0.0; count * columns];
+    for token in source.chunks_exact_mut(columns) {
+        token[0] = 1.0;
+        token[32] = 2.0;
+    }
+    source[(count - 1) * columns] = 1e30;
+    let x = d.projection_input(columns, count).unwrap();
+    x.upload_f32(&source).unwrap();
+    let mut y = d.scratch(count * rows).unwrap();
+    let mut panel = d.scratch(rows).unwrap();
+    d.gated_projection([&gate, &up], &x, &mut y, &mut panel, count, count * rows)
+        .unwrap();
+    let actual = download(&y, count * rows);
+    let g = scalar(&gate_bytes, &source, columns, rows);
+    let u = scalar(&up_bytes, &source, columns, rows);
+    for ((actual, gate), up) in actual.iter().zip(g).zip(u) {
+        let expected = (gate / (1.0 + (-gate).exp())) * up;
+        assert!((actual - expected).abs() <= 1e-6 * expected.abs() + 1e-7);
+    }
+    assert!(actual[(count - 1) * rows] > 1e28);
+}
+
+#[test]
+#[ignore = "requires a compute capability 12.0 CUDA device"]
 fn two_component_group_reuses_only_the_current_vector() {
     let d = Cuda::open(0, CudaCompute::Q16).unwrap();
     let _guard = d.enter().unwrap();
