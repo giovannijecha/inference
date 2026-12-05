@@ -57,13 +57,6 @@ DEVICE float shuffle_xor(float value, u32 bit) {
     return out;
 }
 
-DEVICE float shuffle_index(float value, u32 lane) {
-    float out;
-    asm("shfl.sync.idx.b32 %0, %1, %2, 31, -1;"
-        : "=f"(out) : "f"(value), "r"(lane));
-    return out;
-}
-
 DEVICE float warp_sum(float value) {
     #pragma unroll
     for (u32 bit = 16; bit != 0; bit >>= 1)
@@ -154,11 +147,26 @@ DEVICE float sigmoid(float x) {
 }
 
 DEVICE const u16 *q8_scales(const u8 *weights, u32 columns, u32 rows) {
-    return reinterpret_cast<const u16 *>(weights + rows * columns);
+    const u32 padded_rows = (rows + 15) / 16 * 16;
+    return reinterpret_cast<const u16 *>(weights + padded_rows * columns);
+}
+
+// One 512-byte fragment contains all 16 rows of a 32-column Q8 block.
+// Its four words per lane follow the m16n8k32 A-fragment mapping.
+DEVICE i8 q8_coefficient(const u8 *weights, u32 columns, u32 row, u32 column) {
+    const u32 tile = (row / 16) * (columns / 32) + column / 32;
+    const u32 k = column % 32;
+    const u32 lane = (row % 8) * 4 + (k % 16) / 4;
+    const u32 word = (row % 16 >= 8 ? 1 : 0) + (k / 16) * 2;
+    return static_cast<i8>(weights[tile * 512 + lane * 16 + word * 4 + k % 4]);
+}
+
+DEVICE float q8_scale(const u8 *weights, u32 columns, u32 rows, u32 row, u32 block) {
+    const u32 tile = (row / 16) * (columns / 32) + block;
+    return half_value(q8_scales(weights, columns, rows)[tile * 16 + row % 16]);
 }
 
 DEVICE float q8_weight(const u8 *weights, u32 columns, u32 rows, u32 row, u32 column) {
-    const u16 *scales = q8_scales(weights, columns, rows);
-    const float scale = half_value(scales[row * (columns / 32) + column / 32]);
-    return scale * static_cast<float>(static_cast<i8>(weights[row * columns + column]));
+    return q8_scale(weights, columns, rows, row, column / 32)
+        * static_cast<float>(q8_coefficient(weights, columns, row, column));
 }

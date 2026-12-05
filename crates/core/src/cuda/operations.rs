@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use super::{
-    Conv, Cuda, Kv, Matrix,
+    ActivationPacking, Conv, Cuda, Kv, Matrix,
     buffer::Buffer,
     context::{Current, Kernel},
 };
@@ -50,6 +50,47 @@ impl Cuda {
             .ok_or_else(|| Error::invalid("CUDA buffer size overflow"))?;
         Buffer::new(&self.context, bytes, zero)
     }
+
+    fn project_fixed(
+        &self,
+        matrix: &Matrix,
+        input: &Buffer,
+        output: &mut Buffer,
+        count: usize,
+    ) -> Result<()> {
+        let columns = matrix.columns;
+        let capacity = count.next_multiple_of(8) * columns;
+        // This reusable scratch is shared only within the model's ordered
+        // default stream. The lock covers both dependent launches, so
+        // separate sessions cannot interleave preparation and consumption.
+        let mut packing = self
+            .packing
+            .lock()
+            .map_err(|_| Error::device("CUDA packing lock"))?;
+        if packing
+            .as_ref()
+            .is_none_or(|scratch| scratch.capacity < capacity)
+        {
+            let groups = capacity / 32;
+            *packing = Some(ActivationPacking {
+                capacity,
+                digits: Buffer::new(&self.context, capacity * 5, false)?,
+                scales: self.allocate(groups, false)?,
+                residuals: self.allocate(capacity, false)?,
+                flags: self.allocate(groups, false)?,
+            });
+        }
+        let scratch = packing.as_ref().expect("activation scratch");
+        let tiles = count.div_ceil(8) * (columns / 32);
+        launch!(self, PackActivations, [dim(tiles).div_ceil(8), 1, 1], 256;
+            input.pointer(), scratch.digits.pointer(), scratch.scales.pointer(),
+            scratch.residuals.pointer(), scratch.flags.pointer(), dim(columns), dim(count))?;
+        let threads = if count <= 32 { 128 } else { 256 };
+        launch!(self, BatchQ8Int8, [dim(matrix.rows).div_ceil(16), dim(count).div_ceil(threads / 4), 1], threads;
+            matrix.data.pointer(), scratch.digits.pointer(), scratch.scales.pointer(),
+            scratch.residuals.pointer(), scratch.flags.pointer(), output.pointer(),
+            dim(columns), dim(matrix.rows), dim(count))
+    }
 }
 
 impl Ops for Cuda {
@@ -88,10 +129,14 @@ impl Ops for Cuda {
         let raw = Buffer::new(&self.context, bytes.len(), false)?;
         raw.upload_bytes(&bytes)?;
         let data = if kind == WeightType::Q8_0 {
-            let packed = Buffer::new(&self.context, bytes.len(), false)?;
-            let blocks = rows * (columns / 32);
-            let grid = [dim(blocks * 32).div_ceil(256).min(65_535), 1, 1];
-            launch!(self, PackQ8, grid, 256; raw.pointer(), packed.pointer(), dim(blocks))?;
+            let padded = rows.next_multiple_of(16);
+            let packed_len = padded
+                .checked_mul(row_bytes)
+                .ok_or_else(|| Error::invalid("CUDA packed matrix size"))?;
+            let packed = Buffer::new(&self.context, packed_len, false)?;
+            let tiles = padded / 16 * (columns / 32);
+            let grid = [dim(tiles).div_ceil(8).min(65_535), 1, 1];
+            launch!(self, PackQ8, grid, 256; raw.pointer(), packed.pointer(), dim(columns), dim(rows))?;
             self.context.synchronize()?;
             packed
         } else {
@@ -197,15 +242,16 @@ impl Ops for Cuda {
         let rows = dim(matrix.rows);
         match (matrix.kind, count) {
             (WeightType::Q8_0, 1) => {
-                launch!(self, ProjectQ8, [rows.div_ceil(8), 1, 1], 256; w, x, y, columns, rows)
+                launch!(self, ProjectQ8, [rows.div_ceil(16), 1, 1], 256; w, x, y, columns, rows)
             }
             (WeightType::F32, 1) => {
                 launch!(self, ProjectF32, [rows.div_ceil(4), 1, 1], 128; w, x, y, columns, rows)
             }
-            (WeightType::Q8_0, _) => {
+            (WeightType::Q8_0, 2..=7) => {
                 launch!(self, BatchQ8, [rows.div_ceil(32), dim(count).div_ceil(32), 1], 256;
                     w, x, y, columns, rows, dim(count))
             }
+            (WeightType::Q8_0, _) => self.project_fixed(matrix, input, output, count),
             (WeightType::F32, _) => {
                 launch!(self, BatchF32, [rows.div_ceil(32), dim(count).div_ceil(32), 1], 256;
                     w, x, y, columns, rows, dim(count))

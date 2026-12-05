@@ -75,7 +75,8 @@ fn projections_and_embedding_match_scalar() {
             d.project(&matrix, &input, &mut output, count).unwrap();
             close(&download(&output, expected.len()), &expected, 5e-5);
         }
-        for tokens in [&[13_u32][..], &[0, 7, 38][..]] {
+        let every_row: Vec<_> = (0..rows as u32).collect();
+        for tokens in [&[13_u32][..], &[0, 7, 38][..], &every_row] {
             let mut output = d.scratch(tokens.len() * columns).unwrap();
             let mut ids = d.ids(tokens.len()).unwrap();
             let mut expected = vec![0.0; tokens.len() * columns];
@@ -87,6 +88,48 @@ fn projections_and_embedding_match_scalar() {
             close(&download(&output, expected.len()), &expected, 0.0);
         }
     }
+}
+
+#[test]
+#[ignore = "requires a compute capability 12.0 CUDA device"]
+fn compensated_projection_keeps_tiny_and_extreme_f32_values() {
+    let d = gpu();
+    let _guard = d.enter().unwrap();
+    let columns = 32;
+    let rows = 4;
+    let count = 8;
+    let bytes: Vec<_> = (0..rows)
+        .flat_map(|row| {
+            0x3c00_u16
+                .to_le_bytes()
+                .into_iter()
+                .chain((0..columns).map(move |column| u8::from(column == row)))
+        })
+        .collect();
+    let oracle =
+        CpuMatrix::new(WeightType::Q8_0, columns, bytes.clone(), CpuKernel::Scalar).unwrap();
+    let matrix = d.matrix(WeightType::Q8_0, columns, rows, bytes).unwrap();
+    let mut source = vec![0.0; count * columns];
+    for (i, row) in source.chunks_exact_mut(columns).enumerate() {
+        row[..4].copy_from_slice(&match i {
+            0 => [1.0, 1e-20, f32::from_bits(1), -1e-16],
+            1 => [f32::MIN_POSITIVE, -f32::from_bits(1), 1e-38, 0.0],
+            2 => [f32::MAX, 1.0, 1e-20, -1.0],
+            3 => [-1.0, 1e-20, -f32::from_bits(1), 1e-16],
+            _ => [0.0, -2.0, 0.125, 3.75],
+        });
+    }
+    let input = d.vector(source.clone()).unwrap();
+    let mut output = d.scratch(count * rows).unwrap();
+    d.project(&matrix, &input, &mut output, count).unwrap();
+    let mut expected = vec![0.0; count * rows];
+    for (from, to) in source
+        .chunks_exact(columns)
+        .zip(expected.chunks_exact_mut(rows))
+    {
+        oracle.project(from, to);
+    }
+    close(&download(&output, expected.len()), &expected, 0.0);
 }
 
 #[test]

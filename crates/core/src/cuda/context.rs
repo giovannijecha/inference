@@ -30,6 +30,8 @@ kernels! {
     ProjectQ8: c"project_q8",
     ProjectF32: c"project_f32",
     BatchQ8: c"batch_q8",
+    PackActivations: c"pack_activations",
+    BatchQ8Int8: c"batch_q8_int8",
     BatchF32: c"batch_f32",
     Norm: c"norm",
     Residual: c"residual",

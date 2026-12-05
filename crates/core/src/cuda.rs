@@ -8,7 +8,7 @@ mod operations;
 #[cfg(feature = "cuda-timing")]
 mod profiling;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use buffer::Buffer;
 use context::Context;
@@ -17,18 +17,28 @@ use crate::{DeviceMemory, Result, ops::WeightType};
 
 pub(crate) struct Cuda {
     context: Arc<Context>,
+    packing: Mutex<Option<ActivationPacking>>,
 }
 
 impl Cuda {
     pub(crate) fn open(ordinal: u32) -> Result<Self> {
         Ok(Self {
             context: Context::open(ordinal)?,
+            packing: Mutex::new(None),
         })
     }
 
     pub(crate) fn memory(&self) -> Result<DeviceMemory> {
         self.context.memory()
     }
+}
+
+struct ActivationPacking {
+    capacity: usize,
+    digits: Buffer,
+    scales: Buffer,
+    residuals: Buffer,
+    flags: Buffer,
 }
 
 pub(crate) struct Matrix {
