@@ -18,7 +18,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 // CUDA allocated/peak are owned by this model; free/total sample the entire device
 // after the request. Empty fields mean no native CUDA accounting is available.
-const HEADER: &str = "engine,repeat,cpu,context,prompt_tokens,new_tokens,load_ms,tokenize_ms,prefill_ms,ttft_ms,decode_ms,decode_tok_s,resident_bytes,peak_resident_bytes,input_id_fingerprint,output_ids,cuda_allocated_bytes,cuda_peak_allocated_bytes,cuda_free_bytes,cuda_total_bytes";
+const HEADER: &str = "engine,repeat,cpu,context,prompt_tokens,new_tokens,load_ms,tokenize_ms,prefill_ms,ttft_ms,decode_ms,decode_tok_s,resident_bytes,peak_resident_bytes,input_id_fingerprint,output_ids,cuda_allocated_bytes,cuda_peak_allocated_bytes,cuda_free_bytes,cuda_total_bytes,threads,affinity";
 const WARMUP: &str = "The capital of Italy is";
 
 fn phase_utc(name: &str) {
@@ -92,6 +92,8 @@ struct Sample<'a> {
     decode_ms: f64,
     memory: os::Memory,
     device_memory: Option<DeviceMemory>,
+    threads: Option<usize>,
+    affinity: String,
 }
 
 impl Sample<'_> {
@@ -114,7 +116,7 @@ impl Sample<'_> {
             },
         );
         println!(
-            "{},{},{},{},{},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{},{},{:016x},{},{}",
+            "{},{},{},{},{},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{},{},{:016x},{},{},{},{}",
             self.engine,
             self.repeat,
             self.cpu
@@ -132,7 +134,10 @@ impl Sample<'_> {
             self.memory.peak_resident,
             fingerprint(self.prompt),
             ids,
-            cuda
+            cuda,
+            self.threads
+                .map_or_else(String::new, |threads| threads.to_string()),
+            self.affinity,
         );
     }
 }
@@ -215,13 +220,14 @@ fn native_sample<'a>(
             ("decode", ms(first, last), decode_stats),
         ] {
             eprintln!(
-                "projection_profile prefix={} repeat={} phase={phase} loop_ms={elapsed:.6} calls={} q8_ms={:.6} f32_ms={:.6} activation_prep_ms={:.6}",
+                "projection_profile prefix={} repeat={} phase={phase} loop_ms={elapsed:.6} calls={} q8_ms={:.6} f32_ms={:.6} activation_prep_ms={:.6} attention_ms={:.6}",
                 prompt.len(),
                 repeat,
                 stats.calls,
                 stats.q8.as_secs_f64() * 1000.0,
                 stats.f32.as_secs_f64() * 1000.0,
-                stats.activation_preparation.as_secs_f64() * 1000.0
+                stats.activation_preparation.as_secs_f64() * 1000.0,
+                stats.attention.as_secs_f64() * 1000.0
             );
         }
     }
@@ -271,6 +277,17 @@ fn native_sample<'a>(
         decode_ms: ms(first, last),
         memory: os::memory(std::process::id())?,
         device_memory: model.device_memory()?,
+        threads: Some(args.threads.unwrap_or(1)),
+        affinity: args
+            .affinity
+            .as_ref()
+            .map(|list| {
+                list.iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default(),
     })
 }
 
@@ -296,7 +313,10 @@ fn main() -> Result<()> {
     }
     phase_utc("native_start");
     let started = Instant::now();
-    let model = Model::load_on(&args.model, args.device())?;
+    let model = match args.cpu_config() {
+        Some(config) => Model::load_cpu(&args.model, config)?,
+        None => Model::load_on(&args.model, args.device())?,
+    };
     let load_ms = ms(started, Instant::now());
     if args.context > model.context_limit() {
         return Err(
@@ -424,6 +444,8 @@ fn main() -> Result<()> {
                     decode_ms: sample.decode_ms,
                     memory: os::memory(external.pid())?,
                     device_memory: None,
+                    threads: None,
+                    affinity: String::new(),
                 }
                 .print();
             }

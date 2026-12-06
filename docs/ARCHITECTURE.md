@@ -11,17 +11,17 @@ same execution core across models, devices, and clients.
 | `crates/core/src/gguf.rs` | Bounded GGUF v3 catalog, metadata and tensor loading. |
 | `crates/core/src/tokenizer/` | Byte BPE and architecture-specific pre-tokenization. |
 | `crates/core/src/chat_template.rs` | Verified model-specific text framing and control IDs. |
-| `crates/core/src/cpu/` | Scalar numerical primitives, quantized projection kernels, attention and causal convolution. |
-| `crates/core/src/ops.rs` | Shared device operation semantics, shapes and associated storage. |
+| `crates/core/src/cpu/` | Scalar and packed numerical kernels, persistent compute team and CPU affinity. |
+| `crates/core/src/ops.rs`, `ops/` | Shared device operation semantics, shapes and independent-sequence storage. |
 | `crates/core/src/cuda/` | Native driver binding, device memory, kernel dispatch and original CUDA C++ operations. |
 | `crates/core/src/lfm3.rs`, `lfm3/` | Architecture validation, tensor binding and forward execution. |
-| `crates/core/src/runtime.rs` | Model dispatch, checked sessions and sequence state. |
+| `crates/core/src/runtime.rs`, `runtime/` | Model dispatch, checked sessions, sequence state and decode cohorts. |
 | `crates/core/src/generation.rs` | Shared greedy/sampled token generation and streaming events. |
 | `crates/core/src/sampling.rs`, `stream.rs` | Seeded sampling and incremental UTF-8 decoding. |
-| `crates/core/src/conversation.rs` | Persistent conversation, exact transcript IDs and context accounting. |
+| `crates/core/src/conversation.rs`, `conversation/` | Persistent conversations, exact transcript IDs and resumable turns. |
 | `crates/wire/` | Bounded JSON parsing and loopback HTTP/SSE transport; JSON shared with the reference benchmark. |
 | `crates/cli/` | Local command-line client and service adapter over the core. |
-| `crates/cli/src/server/` | Request validation, Responses and native session contracts, retained conversations. |
+| `crates/cli/src/server/` | Request validation, bounded admission and scheduling, Responses and native session contracts. |
 | `crates/core/examples/` | Reproducible benchmarks and trained-checkpoint verification. |
 
 The workspace uses Rust's standard library and original implementations.
@@ -41,8 +41,9 @@ attention, and a gated feed-forward path using shared device operations.
 See [Models](MODELS.md) for the verified configuration.
 
 The LFM3 layer recipe is statically dispatched over the device operation
-contract; both a one-token decode and a causal prefill tile use that recipe.
-The CPU adapter preserves the selected projection kernel. CUDA owns weights,
+contract. A one-token decode, a causal prefill tile, and an independent
+decode cohort use that recipe with different row and state semantics. The
+CPU adapter preserves the selected projection kernel. CUDA owns weights,
 activation scratch, convolution history, F32 KV, rotary coefficients and
 logit computation and deterministic greedy selection on the selected device.
 Token IDs, validated model framing/metadata, session control and requested
@@ -51,6 +52,17 @@ probabilistic sampling reads full logits into the shared host sampler. The
 model's forward computation does not change placement. A device or
 evaluation error is explicit; a session whose state may have been partially
 advanced is invalid.
+
+The packed CPU backend can own a persistent team of compute threads,
+configured by `CpuConfig`. Its thread budget includes the calling thread.
+One evaluation acquires the team; independent output-row groups of a
+projection use the same in-row accumulation order as the serial kernel.
+Workers reuse private scratch and read a single prepared input panel.
+At longer contexts, independent attention heads and token/head pairs may
+also use the team after the causal tile's KV entries have been staged.
+Each query still attends only to its permitted history. Small operations
+remain serial. Optional affinity maps the caller and each worker to distinct
+logical CPUs; it does not infer a heterogeneous processor's topology.
 CUDA can capture the same single-token recipe as a device graph. The Q16
 profile also reuses a captured prefill recipe when a whole-tile shape
 repeats; its first evaluation runs directly. Sequence position and token
@@ -62,6 +74,18 @@ One idle workspace may be recycled at the same capacity: convolution
 history is zeroed and KV positions become visible only after being
 overwritten. Other live sessions own distinct allocations. Profiling
 executes direct launches.
+
+CUDA decode cohorts use independent rows from two to eight live sessions
+on the same loaded model. The shared projection kernels reuse weight
+fragments across these rows; convolution, rotary position, causal
+attention and KV writes use per-lane controls and state. The separate
+cohort graph and scratch are cached lazily by lane count and maximum
+capacity. Layer-state pointers and token IDs/positions are refreshed for
+each evaluation; captured kernels reference the control buffers, not a
+particular session's state. A one-lane cohort takes the original
+single-sequence path. Cohort logits and greedy IDs are read per lane;
+sampling remains per request. Cross-request prefill fusion is not part of
+this execution path.
 
 CUDA global attention supports the bounded longer context through a larger
 score-buffer kernel and a block-wide merge of 64-token partials. Short
@@ -89,6 +113,15 @@ ID on the output-limit path is retained too; a selected end token is not emitted
 and the canonical closing frame is retained once. A fresh replay of those
 same IDs is the correctness oracle for cached turns.
 
+A conversation turn can be advanced through bounded prefill, single-token
+decode, and closing-frame commit steps. The synchronous conversation API
+and the service scheduler advance the same state machine.
+`Model::decode_batch` checks ownership, positions, capacities and token IDs
+before evaluating independent sessions. `Model::decode_turn_batch` advances
+ready conversations while retaining their own sampling and streaming state.
+An uncertain device evaluation invalidates every affected lane; an observer
+or sampling failure after successful evaluation invalidates its own lane.
+
 The input, requested output and closing frame must fit before evaluation.
 Unexpected generated non-text IDs fail in plain chat; raw continuation keeps
 its decoding policy.
@@ -102,7 +135,8 @@ only complete UTF-8 chunks. The chunk concatenation matches the final decoded
 text, including the raw decoder's replacement policy for invalid bytes.
 `Generation` reports new input tokens, generated IDs, text, and stop reason.
 The library exposes these contracts, `Conversation`, `Model`, `Session`,
-`Tokenizer`, `Device` and `CpuKernel`; the CLI remains a thin client.
+`Tokenizer`, `Device`, `CpuKernel`, `CpuConfig`, and independent decode
+steps; the CLI remains a thin client.
 
 ## Local service
 
@@ -119,9 +153,25 @@ in the recognized template, then evaluates the entire prefix in a single
 generation request. Text supplied by a client is encoded as text; it is not
 assumed to reproduce the original sampled token segmentation. Explicit native
 sessions instead retain exact engine-owned token IDs and reuse incremental KV
-state. The service owns at most two retained conversations, processes one
-connection at a time, and invalidates a retained session if a generation or
-its terminal delivery fails. Reset and release are explicit.
+state. By default, the service retains at most two conversations and
+processes one connection at a time. Concurrent mode is explicit. One
+compute owner admits bounded work, alternates ready decode with a bounded
+prefill quantum, and completes closing frames before successful terminal
+delivery. Multiple ready CUDA decode lanes can run as a real cohort;
+CPU requests share the same compute team and advance cooperatively.
+There is no deliberate batch-formation delay for a lone ready request.
+Retained sessions permit only one active turn. Reset and release are
+explicit; a failed generation or uncertain delivery invalidates retained
+state.
+
+Admission accounts for per-session state and scratch, lazily shared CUDA
+cohorts, and an idle workspace reservation in addition to the one loaded
+model. It enforces configured active, retained, queued and workspace bounds,
+and checks current host/device memory headroom before allocating another
+workspace. Independent, bounded I/O workers and per-connection frame queues
+keep socket reads and writes off the compute owner. Overload, response
+backpressure, expiry and disconnection are failure paths, not implicit
+placement or precision changes.
 
 The wire boundary has bounded reads and writes, no external dependencies, and
 no access to model placement or weights. The adapter never implements model
@@ -134,7 +184,8 @@ use validated shapes and explicit encodings; Q8_0 projections operate on
 quantized weights. The scalar backend is the correctness oracle.
 
 CPU kernel selection is explicit and checked against processor capabilities.
-The packed AVX2 LFM3 path keeps scalar accumulation order. Other accelerated
+The packed AVX2 LFM3 path keeps scalar accumulation order in serial and
+multicore execution. Other accelerated
 selectors remain available for evaluation, including an approximate
 activation path using AVX-VNNI. They are not silently selected as the default.
 

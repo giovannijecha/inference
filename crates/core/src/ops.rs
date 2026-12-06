@@ -4,6 +4,11 @@ use std::ops::Range;
 
 use crate::Result;
 
+#[cfg(feature = "cuda")]
+mod cohort;
+#[cfg(feature = "cuda")]
+pub(crate) use cohort::{Cohort, CohortOps, LaneOutput, StateRef};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WeightType {
     F32,
@@ -77,8 +82,8 @@ pub(crate) struct LayerScratch<D: Ops> {
     pub(crate) up: D::Buffer,
 }
 
-pub(crate) struct Attention<'a, D: Ops> {
-    pub(crate) sequence: Sequence<'a, D>,
+pub(crate) struct Attention<'a, D: Ops, S = Sequence<'a, D>> {
+    pub(crate) sequence: S,
     pub(crate) heads: Heads,
     pub(crate) window: Option<usize>,
     pub(crate) epsilon: f32,
@@ -91,6 +96,26 @@ pub(crate) struct Attention<'a, D: Ops> {
     pub(crate) gates: &'a D::Buffer,
     pub(crate) output: &'a mut D::Buffer,
     pub(crate) scores: &'a mut D::Buffer,
+}
+
+impl<'a, D: Ops, S> Attention<'a, D, S> {
+    pub(crate) fn with_sequence<T>(self, sequence: T) -> Attention<'a, D, T> {
+        Attention {
+            sequence,
+            heads: self.heads,
+            window: self.window,
+            epsilon: self.epsilon,
+            q_norm: self.q_norm,
+            k_norm: self.k_norm,
+            rotations: self.rotations,
+            q: self.q,
+            k: self.k,
+            v: self.v,
+            gates: self.gates,
+            output: self.output,
+            scores: self.scores,
+        }
+    }
 }
 
 /// Storage and computation for a layer-major causal batch, including count

@@ -6,7 +6,8 @@ use std::{
     str::FromStr,
 };
 
-use inference_core::{CpuKernel, CudaCompute, Device, GenerationOptions};
+use inference_cli::server::SchedulingConfig;
+use inference_core::{CpuConfig, CpuKernel, CudaCompute, Device, GenerationOptions};
 
 use super::CliError;
 
@@ -21,9 +22,11 @@ pub(super) struct Options<'a> {
     pub(super) generation: GenerationOptions,
     pub(super) context: Option<usize>,
     pub(super) device: Device,
+    pub(super) cpu_config: Option<CpuConfig>,
     pub(super) system: Option<&'a str>,
     pub(super) port: u16,
     pub(super) model_id: &'a str,
+    pub(super) scheduling: SchedulingConfig,
 }
 
 impl<'a> Options<'a> {
@@ -36,9 +39,12 @@ impl<'a> Options<'a> {
         let mut system = None;
         let mut port = 8080;
         let mut model_id = "lfm3-1.7b-q8_0";
+        let mut scheduling = SchedulingConfig::default();
         let mut kernel = None;
         let mut placement = None;
         let mut compute = None;
+        let mut threads = None;
+        let mut affinity = None;
         let mut seen = HashSet::new();
         let mut pairs = args.chunks_exact(2);
         for pair in &mut pairs {
@@ -79,6 +85,28 @@ impl<'a> Options<'a> {
                         .to_str()
                         .ok_or(CliError::Usage("Model ID must be UTF-8."))?;
                 }
+                Some("--max-active") if mode == Mode::Serve => {
+                    scheduling.max_active = positive(value)?
+                }
+                Some("--max-batch") if mode == Mode::Serve => {
+                    scheduling.max_batch = positive(value)?
+                }
+                Some("--max-retained") if mode == Mode::Serve => {
+                    scheduling.max_retained = positive(value)?
+                }
+                Some("--max-pending") if mode == Mode::Serve => {
+                    scheduling.max_pending =
+                        parse(value, "Pending limit must be a nonnegative integer.")?
+                }
+                Some("--workspace-mib") if mode == Mode::Serve => {
+                    scheduling.workspace_mib = positive(value)?
+                }
+                Some("--prefill-quantum") if mode == Mode::Serve => {
+                    scheduling.prefill_quantum = Some(positive(value)?)
+                }
+                Some("--timing") if mode == Mode::Serve => {
+                    scheduling.timing = parse(value, "Timing must be true or false.")?
+                }
                 Some("--kernel") => {
                     kernel = Some(
                         value
@@ -87,6 +115,22 @@ impl<'a> Options<'a> {
                             .parse::<CpuKernel>()
                             .map_err(CliError::Usage)?,
                     )
+                }
+                Some("--threads") => threads = Some(positive(value)?),
+                Some("--affinity") => {
+                    let list = value
+                        .to_str()
+                        .ok_or(CliError::Usage("CPU affinity must be UTF-8."))?;
+                    let parsed = list
+                        .split(',')
+                        .map(str::parse::<usize>)
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|_| {
+                            CliError::Usage(
+                                "CPU affinity must be comma-separated logical CPU indices.",
+                            )
+                        })?;
+                    affinity = Some(parsed);
                 }
                 Some("--cuda-compute") => {
                     compute = Some(
@@ -109,6 +153,11 @@ impl<'a> Options<'a> {
                 if kernel.is_some() {
                     return Err(CliError::Usage("--kernel is only valid on the CPU."));
                 }
+                if threads.is_some() || affinity.is_some() {
+                    return Err(CliError::Usage(
+                        "CPU threads and affinity require CPU placement.",
+                    ));
+                }
                 Device::Cuda {
                     ordinal,
                     compute: compute.unwrap_or_default(),
@@ -121,6 +170,34 @@ impl<'a> Options<'a> {
                 Device::Cpu(kernel.unwrap_or_default())
             }
         };
+        if affinity.is_some() && threads.is_none() {
+            return Err(CliError::Usage("--affinity requires --threads."));
+        }
+        if threads.is_some_and(|count| count > 1) && device != Device::Cpu(CpuKernel::Avx2Packed) {
+            return Err(CliError::Usage(
+                "Multicore CPU requires --kernel avx2-packed.",
+            ));
+        }
+        if scheduling.max_batch > scheduling.max_active
+            || (matches!(device, Device::Cpu(_)) && scheduling.max_batch > 1)
+        {
+            return Err(CliError::Usage(
+                "Decode batching requires CUDA and cannot exceed the active limit.",
+            ));
+        }
+        if scheduling.max_active == 1 && scheduling.prefill_quantum.is_some() {
+            return Err(CliError::Usage(
+                "Prefill quantum requires concurrent serving.",
+            ));
+        }
+        let cpu_config = threads.map(|threads| CpuConfig {
+            kernel: match device {
+                Device::Cpu(kernel) => kernel,
+                _ => unreachable!(),
+            },
+            threads,
+            affinity,
+        });
         // Numeric sampling ranges independent of a concrete tokenizer can be
         // rejected before opening a model. The vocabulary check follows load.
         if !generation.sampling.temperature.is_finite() || generation.sampling.temperature < 0.0 {
@@ -138,9 +215,11 @@ impl<'a> Options<'a> {
             generation,
             context,
             device,
+            cpu_config,
             system,
             port,
             model_id,
+            scheduling,
         })
     }
 }
@@ -171,5 +250,35 @@ fn device(value: &OsStr) -> Result<Device, CliError> {
             .and_then(|value| value.parse().ok())
             .map(Device::cuda)
             .ok_or(CliError::Usage("Device must be cpu or cuda[:index].")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_team_options_are_explicit_and_reject_cuda() {
+        let parse = |values: &[&str]| {
+            let args = values.iter().map(OsString::from).collect::<Vec<_>>();
+            Options::parse(&args, Mode::Run).map(|options| options.cpu_config)
+        };
+        let configured = match parse(&[
+            "--kernel",
+            "avx2-packed",
+            "--threads",
+            "4",
+            "--affinity",
+            "2,4,6,8",
+        ]) {
+            Ok(Some(configured)) => configured,
+            _ => panic!("expected a valid CPU configuration"),
+        };
+        assert_eq!(configured.kernel, CpuKernel::Avx2Packed);
+        assert_eq!(configured.threads, 4);
+        assert_eq!(configured.affinity, Some(vec![2, 4, 6, 8]));
+        assert!(parse(&["--affinity", "0,1"]).is_err());
+        assert!(parse(&["--threads", "0"]).is_err());
+        assert!(parse(&["--device", "cuda", "--threads", "2"]).is_err());
     }
 }

@@ -2,13 +2,66 @@
 
 use std::ops::Range;
 
-use super::{self as cpu, CpuKernel, KvCache, Matrix, ShortConv};
+use super::{self as cpu, CpuConfig, CpuKernel, KvCache, Matrix, ShortConv};
 use crate::{
     Result,
     ops::{Attention, Heads, Ops, Sequence, TileSize, WeightType},
 };
 
-pub(crate) struct Cpu(pub(crate) CpuKernel);
+pub(crate) struct Cpu {
+    kernel: CpuKernel,
+    #[cfg(target_arch = "x86_64")]
+    team: Option<std::sync::Arc<super::team::Team>>,
+}
+
+impl Cpu {
+    pub(crate) fn kernel(&self) -> CpuKernel {
+        self.kernel
+    }
+    pub(crate) fn serial(kernel: CpuKernel) -> Self {
+        Self {
+            kernel,
+            #[cfg(target_arch = "x86_64")]
+            team: None,
+        }
+    }
+
+    pub(crate) fn configured(config: CpuConfig) -> Result<Self> {
+        if !config.kernel.is_available() {
+            return Err(crate::Error::unsupported(format!(
+                "CPU kernel {:?} on this CPU",
+                config.kernel
+            )));
+        }
+        if config.threads == 1 {
+            if config.affinity.is_some() {
+                return Err(crate::Error::invalid(
+                    "CPU affinity requires at least two threads; use process affinity for one thread",
+                ));
+            }
+            return Ok(Self::serial(config.kernel));
+        }
+        if config.kernel != CpuKernel::Avx2Packed {
+            return Err(crate::Error::unsupported(
+                "multicore CPU requires the avx2-packed kernel",
+            ));
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let team = super::team::Team::new(config.threads, config.affinity)?;
+            Ok(Self {
+                kernel: config.kernel,
+                team: Some(std::sync::Arc::new(team)),
+            })
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            Err(crate::Error::unsupported(
+                "multicore CPU requires x86-64 AVX2 and F16C",
+            ))
+        }
+    }
+}
 
 impl Ops for Cpu {
     type Matrix = Matrix;
@@ -20,15 +73,25 @@ impl Ops for Cpu {
     type Kv = KvCache;
     type Logits = ();
     type Schedule = ();
+    #[cfg(target_arch = "x86_64")]
+    type Guard<'a> = Option<super::team::Evaluation<'a>>;
+    #[cfg(not(target_arch = "x86_64"))]
     type Guard<'a> = ();
 
-    fn enter(&self) -> Result<()> {
-        Ok(())
+    fn enter(&self) -> Result<Self::Guard<'_>> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.team.as_ref().map(|team| team.enter()).transpose()
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            Ok(())
+        }
     }
 
     fn tile_size(&self, context: usize) -> TileSize {
-        let partial = self.0.partial_tiles();
-        let size = self.0.tile_size().unwrap_or(1);
+        let partial = self.kernel.partial_tiles();
+        let size = self.kernel.tile_size().unwrap_or(1);
         TileSize {
             capacity: if partial {
                 size.min(context)
@@ -53,7 +116,16 @@ impl Ops for Cpu {
         _rows: usize,
         bytes: Vec<u8>,
     ) -> Result<Matrix> {
-        Matrix::new(kind, columns, bytes, self.0)
+        Matrix::new_with_team(kind, columns, bytes, self.kernel, {
+            #[cfg(target_arch = "x86_64")]
+            {
+                self.team.clone()
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                None
+            }
+        })
     }
 
     fn vector(&self, values: Vec<f32>) -> Result<Vec<f32>> {
@@ -127,12 +199,7 @@ impl Ops for Cpu {
     ) -> Result<()> {
         let x = &input[..count * matrix.columns()];
         let y = &mut output[..count * matrix.rows()];
-        if count == 1 {
-            matrix.project(x, y);
-        } else {
-            matrix.project_tile(x, y);
-        }
-        Ok(())
+        matrix.project_checked(x, y, count)
     }
 
     fn norm(
@@ -199,31 +266,71 @@ impl Ops for Cpu {
     }
 
     fn attention(&self, cache: &mut KvCache, args: Attention<'_, Self>) -> Result<()> {
+        #[cfg(feature = "cpu-timing")]
+        let started = std::time::Instant::now();
         let h = args.heads;
-        for i in 0..args.sequence.batch.count {
-            let position = args.sequence.batch.start + i;
-            let q = row_mut(args.q, h.query_width(), i);
-            let k = row_mut(args.k, h.kv_width(), i);
-            let v = row(args.v, h.kv_width(), i);
-            let gates = row(args.gates, h.query, i);
-            let out = row_mut(args.output, h.query_width(), i);
-            let rotations = row(args.rotations, h.width / 2, i);
-            cpu::rms_norm_heads(q, args.q_norm, args.epsilon);
-            cpu::rms_norm_heads(k, args.k_norm, args.epsilon);
-            let first = args
-                .window
-                .map_or(0, |window| (position + 1).saturating_sub(window));
-            cpu::rope(q, rotations);
-            cpu::rope(k, rotations);
-            cache.store(position, k, v);
-            h.attend(cache, first, q, &mut args.scores[first..=position], out);
-            for (head, gate) in out.chunks_exact_mut(h.width).zip(gates) {
-                let scale = (1.0 + (-*gate).exp()).recip();
-                for value in head {
-                    *value *= scale;
+        let batch = args.sequence.batch;
+        #[cfg(target_arch = "x86_64")]
+        let team = self
+            .team
+            .as_ref()
+            .filter(|team| team.should_attend(batch.start, batch.count, h));
+        #[cfg(not(target_arch = "x86_64"))]
+        let team: Option<&()> = None;
+        if let Some(team) = team {
+            for i in 0..batch.count {
+                let position = batch.start + i;
+                let q = row_mut(args.q, h.query_width(), i);
+                let k = row_mut(args.k, h.kv_width(), i);
+                let v = row(args.v, h.kv_width(), i);
+                let rotations = row(args.rotations, h.width / 2, i);
+                cpu::rms_norm_heads(q, args.q_norm, args.epsilon);
+                cpu::rms_norm_heads(k, args.k_norm, args.epsilon);
+                cpu::rope(q, rotations);
+                cpu::rope(k, rotations);
+                cache.store(position, k, v);
+            }
+            #[cfg(target_arch = "x86_64")]
+            team.attend(
+                cache,
+                h,
+                batch.start,
+                batch.count,
+                args.window,
+                &args.q[..batch.count * h.query_width()],
+                &args.gates[..batch.count * h.query],
+                &mut args.output[..batch.count * h.query_width()],
+            )?;
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = team;
+        } else {
+            for i in 0..batch.count {
+                let position = args.sequence.batch.start + i;
+                let q = row_mut(args.q, h.query_width(), i);
+                let k = row_mut(args.k, h.kv_width(), i);
+                let v = row(args.v, h.kv_width(), i);
+                let gates = row(args.gates, h.query, i);
+                let out = row_mut(args.output, h.query_width(), i);
+                let rotations = row(args.rotations, h.width / 2, i);
+                cpu::rms_norm_heads(q, args.q_norm, args.epsilon);
+                cpu::rms_norm_heads(k, args.k_norm, args.epsilon);
+                let first = args
+                    .window
+                    .map_or(0, |window| (position + 1).saturating_sub(window));
+                cpu::rope(q, rotations);
+                cpu::rope(k, rotations);
+                cache.store(position, k, v);
+                h.attend(cache, first, q, &mut args.scores[first..=position], out);
+                for (head, gate) in out.chunks_exact_mut(h.width).zip(gates) {
+                    let scale = (1.0 + (-*gate).exp()).recip();
+                    for value in head {
+                        *value *= scale;
+                    }
                 }
             }
         }
+        #[cfg(feature = "cpu-timing")]
+        crate::cpu_timing::record_attention(started.elapsed());
         Ok(())
     }
 
@@ -234,8 +341,7 @@ impl Ops for Cpu {
         _scratch: &mut (),
         host: &mut [f32],
     ) -> Result<()> {
-        matrix.project(&input[..matrix.columns()], host);
-        Ok(())
+        matrix.project_checked(&input[..matrix.columns()], host, 1)
     }
 
     fn synchronize(&self) -> Result<()> {

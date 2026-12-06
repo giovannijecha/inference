@@ -1,10 +1,20 @@
 //! Layer-major causal execution shared by prefill and single-token decode.
 
-use super::{Network, config::Config, mixer};
+use super::{
+    Network,
+    config::Config,
+    mixer,
+    rows::{Rows, TileRows},
+};
 use crate::{
     Error, Result,
     ops::{Batch, Ops, Sequence, TileSize},
 };
+
+#[cfg(feature = "cuda")]
+mod cohort;
+#[cfg(feature = "cuda")]
+pub(super) use cohort::CohortWorkspace;
 
 pub(crate) struct Workspace<D: Ops> {
     // Captured schedules must be released before scratch, state, and logits.
@@ -22,10 +32,20 @@ pub(crate) struct Workspace<D: Ops> {
     logits: D::Logits,
 }
 
+impl<D: Ops> Workspace<D> {
+    pub(crate) fn tile_capacity(&self) -> usize {
+        self.tile.capacity
+    }
+}
+
 struct WorkBuffers<D: Ops> {
     capacity: usize,
-    mixer: mixer::Scratch<D>,
     ids: D::Ids,
+    activations: Activations<D>,
+}
+
+struct Activations<D: Ops> {
+    mixer: mixer::Scratch<D>,
     tokens: D::Buffer,
     normalized: D::Buffer,
     branch: D::Buffer,
@@ -33,11 +53,20 @@ struct WorkBuffers<D: Ops> {
 
 impl<D: Ops> WorkBuffers<D> {
     fn new(device: &D, config: &Config, context: usize, size: usize) -> Result<Self> {
-        let rows = |width| device.scratch(size * width);
+        let mixer = mixer::Scratch::new(device, config, context, size)?;
         Ok(Self {
             capacity: size,
-            mixer: mixer::Scratch::new(device, config, context, size)?,
             ids: device.ids(size)?,
+            activations: Activations::new(device, config, size, mixer)?,
+        })
+    }
+}
+
+impl<D: Ops> Activations<D> {
+    fn new(device: &D, config: &Config, size: usize, mixer: mixer::Scratch<D>) -> Result<Self> {
+        let rows = |width| device.scratch(size * width);
+        Ok(Self {
+            mixer,
             tokens: rows(config.width)?,
             normalized: device.normalized_input(config.width, size)?,
             branch: rows(config.width)?,
@@ -234,6 +263,7 @@ impl<D: Ops> Network<D> {
         host: &mut [f32],
     ) -> Result<()> {
         let d = &self.device;
+        let buffers = &mut buffers.activations;
         d.norm(
             &buffers.tokens,
             count - 1..count,
@@ -251,30 +281,35 @@ impl<D: Ops> Network<D> {
         memories: &mut [mixer::State<D>],
         buffers: &mut WorkBuffers<D>,
     ) -> Result<()> {
-        let d = &self.device;
-        let epsilon = self.config.epsilon;
-        let count = batch.count;
         let sequence = Sequence {
             batch,
             ids: &buffers.ids,
         };
+        self.eval_rows(
+            tokens,
+            &mut TileRows { sequence, memories },
+            &mut buffers.activations,
+        )
+    }
+
+    fn eval_rows<R: Rows<D>>(
+        &self,
+        tokens: &[u32],
+        rows: &mut R,
+        buffers: &mut Activations<D>,
+    ) -> Result<()> {
+        let d = &self.device;
+        let epsilon = self.config.epsilon;
+        let count = rows.count();
         d.embedding(
             &self.embedding,
             self.config.width,
             tokens,
-            &buffers.ids,
+            rows.ids(),
             &mut buffers.tokens,
         )?;
-        d.rotations(
-            &self.global_freqs,
-            sequence,
-            &mut buffers.mixer.global_rotations,
-        )?;
-        d.rotations(
-            &self.sliding_freqs,
-            sequence,
-            &mut buffers.mixer.sliding_rotations,
-        )?;
+        rows.rotations(d, &self.global_freqs, &mut buffers.mixer.global_rotations)?;
+        rows.rotations(d, &self.sliding_freqs, &mut buffers.mixer.sliding_rotations)?;
         d.norm(
             &buffers.tokens,
             0..count,
@@ -282,12 +317,12 @@ impl<D: Ops> Network<D> {
             epsilon,
             &mut buffers.normalized,
         )?;
-        for (index, (layer, memory)) in self.layers.iter().zip(memories).enumerate() {
+        for (index, layer) in self.layers.iter().enumerate() {
             layer.mixer.forward(
                 d,
-                memory,
+                rows,
+                index,
                 &self.config,
-                sequence,
                 &buffers.normalized,
                 &mut buffers.branch,
                 &mut buffers.mixer,
@@ -300,19 +335,19 @@ impl<D: Ops> Network<D> {
                 count,
                 &mut buffers.normalized,
             )?;
-            d.gated_projection(
+            rows.gated_projection(
+                d,
                 [&layer.gate, &layer.up],
                 &buffers.normalized,
                 &mut buffers.mixer.layers.gate,
                 &mut buffers.mixer.layers.up,
-                count,
                 count * self.config.hidden,
             )?;
-            d.project(
+            rows.project(
+                d,
                 &layer.down,
                 &buffers.mixer.layers.gate,
                 &mut buffers.branch,
-                count,
             )?;
             if let Some(next) = self.layers.get(index + 1) {
                 d.residual_norm(

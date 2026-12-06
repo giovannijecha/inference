@@ -2,27 +2,29 @@
 
 use std::{
     io,
-    net::TcpStream,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use inference_core::{Generation, GenerationOptions, StopReason};
-use inference_wire::{http, json};
+use inference_wire::json;
 
-use super::error::ApiError;
+use super::{
+    error::ApiError,
+    frames::{Frame, Sink},
+};
 
-pub(super) struct ResponsesInfo<'a> {
-    model: &'a str,
+pub(super) struct ResponsesInfo {
+    model: String,
     id: String,
     item_id: String,
     created_at: u64,
     options: GenerationOptions,
 }
 
-impl<'a> ResponsesInfo<'a> {
-    pub(super) fn new(model: &'a str, serial: u64, options: GenerationOptions) -> Self {
+impl ResponsesInfo {
+    pub(super) fn new(model: &str, serial: u64, options: GenerationOptions) -> Self {
         Self {
-            model,
+            model: model.to_owned(),
             id: format!("resp_{serial}"),
             item_id: format!("msg_{serial}"),
             created_at: SystemTime::now()
@@ -77,7 +79,7 @@ impl<'a> ResponsesInfo<'a> {
             ),
             self.id,
             self.created_at,
-            json::quote(self.model),
+            json::quote(&self.model),
             self.options.max_new_tokens,
             self.options.sampling.temperature,
             self.options.sampling.top_p,
@@ -145,47 +147,56 @@ fn native_reply(
     )
 }
 
-pub(super) enum ReplyKind<'a> {
+pub(super) enum ReplyKind {
     Native {
-        id: &'a str,
+        id: String,
         cached: usize,
         capacity: usize,
     },
-    Responses(ResponsesInfo<'a>),
+    Responses(ResponsesInfo),
 }
 
-pub(super) struct Emitter<'a> {
-    stream: &'a mut TcpStream,
-    kind: ReplyKind<'a>,
+pub(super) struct Emitter<S: Sink> {
+    sink: S,
+    kind: ReplyKind,
     streaming: bool,
     started: bool,
     sequence: u64,
+    queue_wait_us: Option<u64>,
 }
 
-impl<'a> Emitter<'a> {
-    pub(super) fn new(stream: &'a mut TcpStream, kind: ReplyKind<'a>, streaming: bool) -> Self {
+impl<S: Sink> Emitter<S> {
+    pub(super) fn new(sink: S, kind: ReplyKind, streaming: bool) -> Self {
         Self {
-            stream,
+            sink,
             kind,
             streaming,
             started: false,
             sequence: 0,
+            queue_wait_us: None,
         }
     }
 
-    fn event(&mut self, name: &str, fields: &str) -> io::Result<()> {
+    pub(super) fn set_queue_wait(&mut self, us: u64) {
+        self.queue_wait_us = Some(us);
+    }
+
+    fn event(&mut self, name: &'static str, fields: &str) -> io::Result<()> {
         let seq = self.sequence;
-        self.sequence += 1;
         let body = format!("{{\"type\":\"{name}\",\"sequence_number\":{seq}{fields}}}");
-        http::write_sse(self.stream, Some(name), &body)
+        self.sink.send(Frame::Event { name, body })?;
+        self.sequence += 1;
+        Ok(())
     }
 
     pub(super) fn start(&mut self) -> io::Result<()> {
         if !self.streaming {
             return Ok(());
         }
+        self.sink.send(Frame::Start {
+            queue_wait_us: self.queue_wait_us,
+        })?;
         self.started = true;
-        http::start_sse(self.stream)?;
         match &self.kind {
             ReplyKind::Native { id, .. } => self.event(
                 "session.started",
@@ -231,7 +242,11 @@ impl<'a> Emitter<'a> {
                 if self.streaming {
                     self.event("session.completed", &format!(",\"result\":{body}"))?;
                 } else {
-                    return http::write_json(self.stream, 200, &body);
+                    return self.sink.send(Frame::Json {
+                        status: 200,
+                        body,
+                        queue_wait_us: self.queue_wait_us,
+                    });
                 }
             }
             ReplyKind::Responses(info) => {
@@ -242,7 +257,11 @@ impl<'a> Emitter<'a> {
                 };
                 let response = info.object(status, Some(generation), None);
                 if !self.streaming {
-                    return http::write_json(self.stream, 200, &response);
+                    return self.sink.send(Frame::Json {
+                        status: 200,
+                        body: response,
+                        queue_wait_us: self.queue_wait_us,
+                    });
                 }
                 let done = format!(
                     ",\"item_id\":\"{}\",\"output_index\":0,\"content_index\":0,\"text\":{},\"logprobs\":[]",
@@ -271,12 +290,12 @@ impl<'a> Emitter<'a> {
                 )?;
             }
         }
-        http::finish_sse(self.stream)
+        self.sink.send(Frame::Finish)
     }
 
     pub(super) fn fail(&mut self, error: ApiError) -> io::Result<()> {
         if !self.started {
-            return http::write_json(self.stream, error.status, &error.json());
+            return self.sink.send(Frame::json(error.status, error.json()));
         }
         match &self.kind {
             ReplyKind::Native { .. } => {
@@ -290,6 +309,6 @@ impl<'a> Emitter<'a> {
                 ),
             )?,
         }
-        http::finish_sse(self.stream)
+        self.sink.send(Frame::Finish)
     }
 }

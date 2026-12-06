@@ -412,6 +412,8 @@ fn normalization_residual_activation_and_rotary_match_scalar() {
     close(&download(&rotations, expected.len()), &expected, 1e-6);
 }
 
+mod cohort;
+mod cohort_projection;
 mod quantized;
 mod quantized_long;
 mod sequence;

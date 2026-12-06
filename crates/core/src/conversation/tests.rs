@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    GenerationEvent, SamplingOptions,
+    GenerationEvent, SamplingOptions, StopReason,
     test_support::{Encoding, FileFixture, chat},
 };
 
@@ -19,6 +19,67 @@ fn options(max_new_tokens: usize) -> GenerationOptions {
 
 fn synthetic<'a>(model: &'a Model, template: &'a ChatTemplate) -> Conversation<'a> {
     Conversation::new(model, template, 256, Some("Guide")).unwrap()
+}
+
+#[test]
+fn cooperative_turn_commits_only_after_closing_and_matches_sync_reply() {
+    let (_file, model) = load(Some(u32::from(b'!')));
+    let template = ChatTemplate::from_tokenizer(model.tokenizer()).unwrap();
+    let mut serial = synthetic(&model, &template);
+    let expected = serial.reply("A", options(4), |_| Ok(())).unwrap();
+    let mut stepped = synthetic(&model, &template);
+    stepped.start_turn(&[], "A", options(4)).unwrap();
+    assert!(stepped.start_turn(&[], "B", options(4)).is_err());
+    let mut streamed = String::new();
+    let mut started = 0;
+    let mut finished = 0;
+    let mut observer = |event: StreamEvent<'_>| {
+        match event {
+            StreamEvent::Generation(GenerationEvent::PrefillStarted) => started += 1,
+            StreamEvent::Generation(GenerationEvent::PrefillFinished) => finished += 1,
+            StreamEvent::Text(text) => streamed.push_str(text),
+            _ => (),
+        }
+        Ok(())
+    };
+    while stepped.turn_phase() == Some(TurnPhase::Prefill) {
+        assert!(stepped.advance_turn(1, &mut observer).unwrap().is_none());
+        assert_eq!(stepped.position(), 0);
+    }
+    while stepped.turn_phase() == Some(TurnPhase::Decode) {
+        let result = model
+            .decode_turn_batch(&mut [&mut stepped], |_, event| observer(event))
+            .unwrap();
+        assert!(result[0].is_ok());
+        assert_eq!(stepped.position(), 0);
+    }
+    assert_eq!(stepped.turn_phase(), Some(TurnPhase::Commit));
+    let actual = stepped.advance_turn(1, &mut observer).unwrap().unwrap();
+    assert_eq!(actual.tokens, expected.tokens);
+    assert_eq!(actual.text, expected.text);
+    assert_eq!(streamed, expected.text);
+    assert_eq!(actual.stop_reason, expected.stop_reason);
+    assert_eq!(stepped.history(), serial.history());
+    assert_eq!((started, finished), (1, 1));
+    assert_eq!(stepped.turn_phase(), None);
+}
+
+#[test]
+fn cancelling_partial_turn_requires_reset_without_committing_history() {
+    let (_file, model) = load(Some(u32::from(b'!')));
+    let template = ChatTemplate::from_tokenizer(model.tokenizer()).unwrap();
+    let mut conversation = synthetic(&model, &template);
+    conversation.reply("A", options(1), |_| Ok(())).unwrap();
+    let prior = conversation.history().to_vec();
+    conversation.start_turn(&[], "B", options(3)).unwrap();
+    conversation.advance_turn(1, |_| Ok(())).unwrap();
+    conversation.cancel_turn();
+    assert_eq!(conversation.history(), prior);
+    assert!(!conversation.is_valid());
+    assert!(conversation.start_turn(&[], "C", options(1)).is_err());
+    conversation.reset().unwrap();
+    assert!(conversation.is_valid());
+    assert_eq!(conversation.position(), 0);
 }
 
 #[test]

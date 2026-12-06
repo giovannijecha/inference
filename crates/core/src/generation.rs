@@ -1,8 +1,8 @@
 //! Shared greedy and sampled generation over an incremental session.
 
 use crate::{
-    Error, Model, Result, SamplingOptions, Session, Tokenizer, sampling::Sampler,
-    stream::Utf8Stream,
+    DecodeMode, DecodeStep, Error, Model, Result, SamplingOptions, Session, Tokenizer,
+    sampling::Sampler, stream::Utf8Stream,
 };
 
 /// Per-generation output budget and sampling policy. The seed initializes a
@@ -181,18 +181,81 @@ pub(crate) fn prepare(
     Sampler::new(options.sampling, vocab)
 }
 
-struct TokenGeneration {
+pub(crate) struct TokenCursor {
     tokens: Vec<u32>,
-    stop_reason: StopReason,
+    stop_reason: Option<StopReason>,
+    budget: usize,
+    sampler: Sampler,
 }
 
-impl TokenGeneration {
-    fn finish(self, input_tokens: usize, text: String) -> Generation {
+impl TokenCursor {
+    pub(crate) fn new(budget: usize, sampler: Sampler) -> Self {
+        Self {
+            tokens: Vec::with_capacity(budget),
+            stop_reason: None,
+            budget,
+            sampler,
+        }
+    }
+
+    pub(crate) fn select(&mut self, session: &mut Session<'_>, tokens: &[u32]) -> Result<u32> {
+        session.select(tokens, &mut self.sampler)
+    }
+
+    pub(crate) fn decode_mode(&self) -> DecodeMode {
+        if self.sampler.is_greedy() {
+            DecodeMode::Greedy
+        } else {
+            DecodeMode::Logits
+        }
+    }
+
+    pub(crate) fn read_decoded(&mut self, step: &DecodeStep<'_, '_>) -> Result<u32> {
+        if self.sampler.is_greedy() {
+            step.selected()
+                .ok_or_else(|| Error::invalid("missing greedy cohort result"))
+        } else {
+            self.sampler.sample(
+                step.scores()
+                    .ok_or_else(|| Error::invalid("missing cohort logits"))?,
+            )
+        }
+    }
+
+    pub(crate) fn pending(&self) -> Option<u32> {
+        self.stop_reason
+            .is_none()
+            .then(|| self.tokens.last().copied())
+            .flatten()
+    }
+
+    pub(crate) fn accept(
+        &mut self,
+        tokenizer: &Tokenizer,
+        token: u32,
+        mut observe: impl FnMut(GenerationEvent) -> Result<()>,
+    ) -> Result<()> {
+        debug_assert!(self.stop_reason.is_none());
+        if tokenizer.is_stop(token) {
+            self.stop_reason = Some(StopReason::EndOfSequence);
+        } else {
+            self.tokens.push(token);
+            observe(GenerationEvent::Token(token))?;
+            if self.tokens.len() == self.budget {
+                // A stateful turn retains the final emitted but unevaluated
+                // token with its closing frame before it commits history.
+                self.stop_reason = Some(StopReason::TokenLimit);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self, input_tokens: usize, text: String) -> Generation {
         Generation {
             input_tokens,
             tokens: self.tokens,
             text,
-            stop_reason: self.stop_reason,
+            stop_reason: self.stop_reason.expect("completed token generation"),
         }
     }
 }
@@ -202,30 +265,46 @@ fn generate_tokens(
     tokenizer: &Tokenizer,
     prompt: &[u32],
     max_new_tokens: usize,
-    mut sampler: Sampler,
+    sampler: Sampler,
     mut observe: impl FnMut(GenerationEvent) -> Result<()>,
-) -> Result<TokenGeneration> {
+) -> Result<TokenCursor> {
+    let mut cursor = TokenCursor::new(max_new_tokens, sampler);
     observe(GenerationEvent::PrefillStarted)?;
-    let mut token = session.select(prompt, &mut sampler)?;
+    let token = cursor.select(session, prompt)?;
     observe(GenerationEvent::PrefillFinished)?;
-    let mut tokens = Vec::with_capacity(max_new_tokens);
-    let stop_reason = loop {
-        if tokenizer.is_stop(token) {
-            break StopReason::EndOfSequence;
+    cursor.accept(tokenizer, token, &mut observe)?;
+    while let Some(pending) = cursor.pending() {
+        let token = cursor.select(session, std::slice::from_ref(&pending))?;
+        cursor.accept(tokenizer, token, &mut observe)?;
+    }
+    Ok(cursor)
+}
+
+pub(crate) fn stream_event(
+    tokenizer: &Tokenizer,
+    decoder: &mut Utf8Stream,
+    event: GenerationEvent,
+    plain_chat: bool,
+    observe: &mut impl FnMut(StreamEvent<'_>) -> Result<()>,
+) -> Result<()> {
+    if let GenerationEvent::Token(id) = event {
+        let bytes = tokenizer.token_bytes(id)?;
+        if plain_chat && bytes.is_none() {
+            return Err(Error::unsupported(format!(
+                "plain chat cannot emit non-text token id {id}"
+            )));
         }
-        tokens.push(token);
-        observe(GenerationEvent::Token(token))?;
-        if tokens.len() == max_new_tokens {
-            // One-shot callers need no extra evaluation of the final ID.
-            // Stateful callers retain it with the closing frame afterwards.
-            break StopReason::TokenLimit;
+        observe(StreamEvent::Generation(event))?;
+        if let Some(bytes) = bytes {
+            let chunk = decoder.push(bytes);
+            if !chunk.is_empty() {
+                observe(StreamEvent::Text(chunk))?;
+            }
         }
-        token = session.select(std::slice::from_ref(&token), &mut sampler)?;
-    };
-    Ok(TokenGeneration {
-        tokens,
-        stop_reason,
-    })
+    } else {
+        observe(StreamEvent::Generation(event))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn stream_generation(
@@ -243,18 +322,7 @@ pub(crate) fn stream_generation(
         prompt,
         max_new_tokens,
         sampler,
-        |event| {
-            observe(StreamEvent::Generation(event))?;
-            if let GenerationEvent::Token(id) = event
-                && let Some(bytes) = tokenizer.token_bytes(id)?
-            {
-                let chunk = decoder.push(bytes);
-                if !chunk.is_empty() {
-                    observe(StreamEvent::Text(chunk))?;
-                }
-            }
-            Ok(())
-        },
+        |event| stream_event(tokenizer, &mut decoder, event, false, &mut observe),
     )?;
     let tail = decoder.finish();
     if !tail.is_empty() {

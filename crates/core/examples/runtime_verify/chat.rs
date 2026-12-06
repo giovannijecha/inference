@@ -113,7 +113,7 @@ pub(super) fn options(max_new_tokens: usize) -> GenerationOptions {
 
 pub(super) fn run(path: &Path, profile: Profile) -> VerifyResult<()> {
     let load_start = Instant::now();
-    let model = Model::load_on(path, profile.device)?;
+    let model = profile.load(path)?;
     println!(
         "profile={} load_ms={:.1}",
         profile.name,

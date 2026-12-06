@@ -90,16 +90,16 @@ fn capture(session: &mut Session<'_>, ids: &[u32]) -> VerifyResult<Vec<Snapshot>
     Ok(snapshots)
 }
 
-fn run_profile(path: &Path, profile: Profile, ids: &[u32]) -> VerifyResult<Vec<Snapshot>> {
+fn run_profile(path: &Path, profile: &Profile, ids: &[u32]) -> VerifyResult<Vec<Snapshot>> {
     let load_start = Instant::now();
-    let model = Model::load_on(path, profile.device)?;
+    let model = profile.load(path)?;
     let load_ms = milliseconds(load_start.elapsed());
     run_loaded(model, profile, ids, load_ms)
 }
 
 fn run_loaded(
     model: Model,
-    profile: Profile,
+    profile: &Profile,
     ids: &[u32],
     load_ms: f64,
 ) -> VerifyResult<Vec<Snapshot>> {
@@ -142,7 +142,7 @@ fn run_loaded(
     Ok(snapshots)
 }
 
-fn compare(reference: &[Snapshot], actual: &[Snapshot], profile: Profile) -> VerifyResult<()> {
+fn compare(reference: &[Snapshot], actual: &[Snapshot], profile: &Profile) -> VerifyResult<()> {
     require(reference.len() == actual.len(), "checkpoint count differs")?;
     let mut worst = (0.0_f32, 0_usize, 0_usize);
     for (expected, observed) in reference.iter().zip(actual) {
@@ -219,7 +219,7 @@ fn print_input(ids: &[u32]) {
 pub(super) fn fingerprints(path: &Path, profiles: &[Profile]) -> VerifyResult<()> {
     let ids = tokens(&Tokenizer::from_gguf(path)?)?;
     print_input(&ids);
-    for &profile in profiles {
+    for profile in profiles {
         run_profile(path, profile, &ids)?;
     }
     Ok(())
@@ -227,9 +227,11 @@ pub(super) fn fingerprints(path: &Path, profiles: &[Profile]) -> VerifyResult<()
 
 pub(super) fn run(path: &Path, profiles: &[Profile]) -> VerifyResult<()> {
     let oracle = Profile {
-        name: "scalar",
+        name: "scalar".to_owned(),
         device: Device::Cpu(CpuKernel::Scalar),
         tolerance: None,
+        threads: 1,
+        affinity: None,
     };
     let load_start = Instant::now();
     let model = Model::load_on(path, oracle.device)?;
@@ -244,8 +246,8 @@ pub(super) fn run(path: &Path, profiles: &[Profile]) -> VerifyResult<()> {
     )?;
     let ids = tokens(model.tokenizer())?;
     print_input(&ids);
-    let reference = run_loaded(model, oracle, &ids, load_ms)?;
-    for &profile in profiles {
+    let reference = run_loaded(model, &oracle, &ids, load_ms)?;
+    for profile in profiles {
         let actual = run_profile(path, profile, &ids)?;
         compare(&reference, &actual, profile)?;
     }

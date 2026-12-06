@@ -2,6 +2,8 @@
 
 mod arena;
 mod buffer;
+mod cohort;
+mod cohort_projection;
 mod context;
 mod dispatch;
 mod driver;

@@ -1,15 +1,19 @@
 //! Real loopback API verification against the pinned verified text checkpoint.
 //!
 //! Build the CLI binary and this example, then run:
-//! api_verify <model.gguf> cpu-packed|cuda-f32|cuda-q16 <inference-bin> [long]
+//! api_verify <model.gguf> cpu-packed|cuda-f32|cuda-q16 <inference-bin> [long|concurrent]
 //! This program loads the model once for library/API comparisons. It drops that
 //! load before starting the CLI process for its separate readiness check.
 //! The explicit long mode checks the 4096-token session without a CLI reload.
+//! Concurrent mode compares one real CLI server with direct isolated oracle
+//! results, then checks admission, delivery and workspace limits.
 
 #[path = "api_verify/checks.rs"]
 mod checks;
 #[path = "api_verify/cli.rs"]
 mod cli;
+#[path = "api_verify/concurrent.rs"]
+mod concurrent;
 #[path = "api_verify/http.rs"]
 mod http;
 #[path = "api_verify/long.rs"]
@@ -76,15 +80,24 @@ fn main() -> VerifyResult<()> {
     let model_path = PathBuf::from(args.next().ok_or("missing model path")?);
     let profile = Profile::parse(&args.next().ok_or("missing profile")?.to_string_lossy())?;
     let cli_path = PathBuf::from(args.next().ok_or("missing inference binary path")?);
-    let long = match args.next() {
-        None => false,
-        Some(value) if value == "long" => true,
-        Some(_) => return Err(io::Error::other("expected optional long mode").into()),
+    let mode = match args.next() {
+        None => "default",
+        Some(value) if value == "long" => "long",
+        Some(value) if value == "concurrent" => "concurrent",
+        Some(_) => {
+            return Err(io::Error::other("expected optional long or concurrent mode").into());
+        }
     };
     require(
         args.next().is_none(),
-        "usage: api_verify <model.gguf> <profile> <inference-bin> [long]",
+        "usage: api_verify <model.gguf> <profile> <inference-bin> [long|concurrent]",
     )?;
+    if mode == "concurrent" {
+        concurrent::run(&model_path, &cli_path, profile)?;
+        println!("Concurrent API verification passed");
+        return Ok(());
+    }
+    let long = mode == "long";
     {
         let model = Model::load_on(&model_path, profile.device())?;
         require(

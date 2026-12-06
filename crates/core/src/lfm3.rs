@@ -2,10 +2,14 @@
 
 mod config;
 mod execution;
+mod memory;
 mod mixer;
+mod rows;
 
 use crate::{Error, Result, gguf::Gguf, ops::Ops};
 use config::Config;
+#[cfg(feature = "cuda")]
+use execution::CohortWorkspace;
 pub(crate) use execution::Workspace;
 use mixer::Mixer;
 
@@ -24,6 +28,10 @@ pub(crate) struct Network<D: Ops> {
     // A dormant device workspace owns its captured schedule; drop it
     // before releasing the model weights referenced by that schedule.
     pool: std::sync::Mutex<Option<Box<Workspace<D>>>>,
+    // Cohort graphs bind their own scratch/control addresses, not any
+    // particular session. Keep at most one workspace per live lane count.
+    #[cfg(feature = "cuda")]
+    cohorts: std::sync::Mutex<[Option<Box<CohortWorkspace<D>>>; 7]>,
     device: D,
     config: Config,
     vocab: usize,
@@ -80,6 +88,8 @@ impl<D: Ops> Network<D> {
         drop(guard);
         Ok(Self {
             pool: Default::default(),
+            #[cfg(feature = "cuda")]
+            cohorts: Default::default(),
             device,
             config,
             vocab,

@@ -2,10 +2,15 @@
 
 use std::path::Path;
 
+mod batch;
+mod memory;
+pub use batch::{DecodeMode, DecodeStep};
+pub use memory::WorkspaceMemory;
+
 #[cfg(feature = "cuda")]
 use crate::cuda::Cuda;
 use crate::{
-    CpuKernel, Device, DeviceMemory, Error, Result, Tokenizer,
+    CpuConfig, CpuKernel, Device, DeviceMemory, Error, Result, Tokenizer,
     chat_template::ChatTemplate,
     cpu::Cpu,
     gguf::Gguf,
@@ -50,8 +55,18 @@ impl Model {
         Self::load_on(path, Device::Cpu(kernel))
     }
 
+    /// Loads a CPU model with an explicit bounded compute team.
+    pub fn load_cpu(path: impl AsRef<Path>, config: CpuConfig) -> Result<Self> {
+        let cpu = Cpu::configured(config)?;
+        Self::load_impl(path, Device::Cpu(cpu.kernel()), Some(cpu))
+    }
+
     /// Loads on the selected device. Placement never falls back implicitly.
     pub fn load_on(path: impl AsRef<Path>, device: Device) -> Result<Self> {
+        Self::load_impl(path, device, None)
+    }
+
+    fn load_impl(path: impl AsRef<Path>, device: Device, cpu: Option<Cpu>) -> Result<Self> {
         #[cfg(not(feature = "cuda"))]
         if matches!(device, Device::Cuda { .. }) {
             return Err(Error::unsupported("this build has no CUDA feature"));
@@ -70,9 +85,11 @@ impl Model {
             ChatTemplate::recognize(&tokenizer, gguf.text("tokenizer.chat_template").ok());
         let vocab = tokenizer.vocab_size();
         let network = match device {
-            Device::Cpu(kernel) => {
-                Network::Cpu(Box::new(lfm3::Network::load(gguf, vocab, Cpu(kernel))?))
-            }
+            Device::Cpu(kernel) => Network::Cpu(Box::new(lfm3::Network::load(
+                gguf,
+                vocab,
+                cpu.unwrap_or_else(|| Cpu::serial(kernel)),
+            )?)),
             #[cfg(feature = "cuda")]
             Device::Cuda { ordinal, compute } => Network::Cuda(Box::new(lfm3::Network::load(
                 gguf,
@@ -246,7 +263,7 @@ impl Session<'_> {
         self.failed = true;
     }
 
-    fn append(&mut self, tokens: &[u32], output: Output) -> Result<Option<u32>> {
+    fn validate_append(&self, tokens: &[u32]) -> Result<()> {
         self.check_state()?;
         if tokens.is_empty() {
             return Err(Error::invalid("empty tokenized prompt"));
@@ -259,6 +276,19 @@ impl Session<'_> {
                 "token id {bad} is outside the vocabulary"
             )));
         }
+        Ok(())
+    }
+
+    pub(crate) fn prefill_quantum(&self) -> usize {
+        match &self.forward {
+            Forward::Cpu(_, work) => work.tile_capacity(),
+            #[cfg(feature = "cuda")]
+            Forward::Cuda(_, work) => work.as_deref().expect("live workspace").tile_capacity(),
+        }
+    }
+
+    fn append(&mut self, tokens: &[u32], output: Output) -> Result<Option<u32>> {
+        self.validate_append(tokens)?;
         let wants_logits = output != Output::State;
         let host = wants_logits.then_some(self.logits.as_mut_slice());
         let greedy = output == Output::Greedy;

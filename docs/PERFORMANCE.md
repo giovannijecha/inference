@@ -352,3 +352,508 @@ platforms. Native HTTP long sessions on both CUDA profiles retained 1,347
 tokens, evaluated only 24 new input tokens on the next turn, and filled all
 4,096 committed positions with exact direct reply IDs and explicit rejection,
 reset and release. See [Local API](API.md) for the client-facing scope.
+
+## Multicore CPU scaling
+
+The scalability work retains the pinned LFM3-1.7B Q8_0 artifact and the
+scalar accumulation order of packed AVX2. On the measured Core Ultra 9
+275HX, the packed Q8 projection dominated short prefill and decode; at
+longer prefixes attention became a substantial part of prefill. The
+persistent team distributes independent output-row groups and, at longer
+contexts, independent attention work. Projection input preparation is
+shared, not duplicated per worker.
+
+The short one-thread intrusive profile attributed roughly 94–98% of model
+evaluation time to Q8 projections. With the first eight-P-core candidate
+and 1,024 populated inputs, the prefill timing build observed approximately
+4.46 s in Q8 projection and 4.08 s in attention out of 9.20 s total.
+That motivated parallel independent attention work as a separate
+experiment. A read-bandwidth proxy also saturated before all cores
+were active; neither its bandwidth nor the timing-build durations are
+production throughput measurements.
+
+Select the compute budget explicitly. For example, the measured Windows
+all-core configuration and the selected WSL guest configuration:
+
+```sh
+cargo run --release --locked --offline -p inference-core --example cpu_bench -- "/path/to/LFM3-1.7B-Q8_0.gguf" --context 512 --prompts 32,128 --new-tokens 8 --repeat 9 --kernel avx2-packed --threads 24 --affinity 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23
+cargo run --release --locked --offline -p inference-core --example cpu_bench -- "/path/to/LFM3-1.7B-Q8_0.gguf" --context 512 --prompts 32,128 --new-tokens 8 --repeat 9 --kernel avx2-packed --threads 16 --affinity 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+```
+
+Use logical CPU IDs valid for the target process. The one-thread reference
+command above uses `--cpu 0`; the compute budget includes the caller.
+The Windows IDs of the eight measured performance cores were
+`0,1,10,11,12,13,22,23`; the eight-efficiency-core experiment used
+`2,3,4,5,6,7,8,9`. WSL logical IDs denote guest vCPUs, not a verified
+mapping to the host's P- and E-cores.
+
+A five-repeat scaling sweep (development measurements, medians) showed
+why core count alone is not a tuning policy. The Windows sweep preceded
+the final inlining of the shared attention primitive; the final selected
+profiles were then separately remeasured.
+
+| Platform / compute profile | Prefill 32 / 128 (ms) | Decode 32 / 128 (IDs/s) |
+|---|---:|---:|
+| Windows, 1 | 774.8 / 3045.3 | 14.01 / 13.77 |
+| Windows, 2 P | 440.3 / 1933.6 | 19.97 / 19.77 |
+| Windows, 4 P | 242.7 / 1100.2 | 26.99 / 26.27 |
+| Windows, 8 P | 198.1 / 798.2 | 28.81 / 28.97 |
+| Windows, 8 E | 352.9 / 1264.6 | 27.11 / 26.55 |
+| Windows, 16 mixed | 202.8 / 750.2 | 33.65 / 31.29 |
+| Windows, 24 | 169.5 / 648.6 | 34.94 / 31.93 |
+| Windows, 8 unbound | 210.2 / 889.4 | 31.26 / 29.96 |
+| WSL Linux, 1 | 866.5 / 3239.6 | 13.04 / 13.14 |
+| WSL Linux, 2 | 431.0 / 1748.4 | 18.42 / 18.04 |
+| WSL Linux, 4 | 246.5 / 1025.0 | 24.40 / 23.74 |
+| WSL Linux, 8 | 159.9 / 710.4 | 28.82 / 26.86 |
+| WSL Linux, 16 | 175.4 / 711.1 | 30.52 / 29.31 |
+| WSL Linux, 24 | 162.1 / 749.0 | 32.95 / 29.02 |
+| WSL Linux, 8 unbound | 163.7 / 758.0 | 28.76 / 27.59 |
+
+The final paired gate used fresh baseline and candidate processes,
+two reversed-order campaigns of nine measured runs per shape, exact input
+fingerprints and output IDs, and the previously published source
+`136cb74` with one thread on CPU 0 as the baseline. Values below are
+pooled medians, with the same 512 capacity and eight generated IDs:
+
+| Platform / selected team | Input | Prefill baseline → team (ms) | TTFT baseline → team (ms) | Decode baseline → team (IDs/s) | Prefill / decode gain |
+|---|---:|---:|---:|---:|---:|
+| Windows / 24 | 32 | 752.77 → 157.19 | 757.54 → 162.20 | 14.20 → 35.85 | 4.79x / 2.52x |
+| Windows / 24 | 128 | 2969.22 → 634.66 | 2974.10 → 639.72 | 13.95 → 32.61 | 4.68x / 2.34x |
+| WSL Linux / 16 | 32 | 806.01 → 171.39 | 808.88 → 174.40 | 13.15 → 30.90 | 4.70x / 2.35x |
+| WSL Linux / 16 | 128 | 3134.04 → 689.68 | 3136.80 → 692.55 | 13.02 → 29.30 | 4.54x / 2.25x |
+
+The final one-thread regression was measured separately using the same
+reversed-order method. Candidate/baseline prefill ratios at 32 and 128
+were 1.010 / 0.993 on Windows and 0.950 / 0.995 on WSL Linux; decode-rate
+ratios were 0.993 / 1.003 and 0.981 / 1.001, respectively. Both passed
+the 5% bounds. An earlier Windows campaign narrowly missed the short
+decode bound, prompting the final attention inlining and a complete
+repeat, not removal of individual measurements.
+
+Numerical verification compared 23 short/window full-logit snapshots per
+tested packed configuration and 12 populated-4,096 checkpoints to the
+platform scalar oracle. All tested team counts preserved bitwise equality
+and greedy IDs: seven configurations on Windows and six on WSL Linux.
+The chosen Windows team was also rechecked after the attention inlining.
+The long-context experiments used the same artifact and actual populated
+3,072-token prefixes with 64 generated IDs; no configured-capacity-only
+speed claim is implied.
+
+In WSL Linux, three sustained 3,072/64 runs on the final 16-thread
+configuration had median prefill of 18.72 s versus 114.60 s on the
+fresh one-thread baseline, and decode of 27.51 versus 9.52 IDs/s.
+Peak resident memory was 2.086 versus 2.084 GiB. A five-repeat
+128-input/128-output experiment similarly reached 29.19 versus 12.94
+IDs/s. All generated IDs matched the baseline. The Windows development
+run with 24 threads had 17.26 s prefill and 30.13 IDs/s at the 3,072/64
+shape versus 104.99 s and 10.17 IDs/s on the archived matching baseline.
+
+## Independent CUDA decode cohorts
+
+The cohort benchmark prefills independent sessions on one loaded model,
+then advances every lane with either one ordinary decode evaluation per
+lane or one true cross-sequence decode evaluation. It does not count
+causal-tile prefill as request batching.
+
+```sh
+cargo run --release --locked --offline -p inference-core --features cuda --example runtime_verify -- "/path/to/LFM3-1.7B-Q8_0.gguf" batch cuda-q16 9 2 forward
+cargo run --release --locked --offline -p inference-core --features cuda --example runtime_verify -- "/path/to/LFM3-1.7B-Q8_0.gguf" batch cuda-f32 9 2 forward
+```
+
+Use the same pinned artifact and a CUDA-enabled release build without
+intrusive timing features. The fixed raw prefixes alternate 128/384
+tokens at capacity 512 (short) and 3,072/4,032 at capacity 4,096 (long).
+The first ID comes from prefill; each lane then evaluates 63 decode
+steps to produce 64 IDs in total. Each shape has two warmup pairs and
+nine measured pairs with alternating serial/cohort order. The single-lane
+case covers each of the four prefix lengths separately; its median
+paired speedups range from 0.995x to 1.080x across platforms and profiles.
+Both modes use the original one-lane path in that case, not a new
+approximate path.
+
+The table reports aggregate decode-only medians in IDs/s, including the
+first decode step and its setup. Speedup is the median paired time ratio,
+not necessarily the ratio of the two pooled medians.
+
+| Platform / profile | Lanes | Short serial → cohort | Long serial → cohort |
+|---|---:|---:|---:|
+| Windows Q16 | 2 | 217.7 → 245.7 (1.14x) | 210.4 → 236.9 (1.13x) |
+| Windows Q16 | 4 | 222.6 → 493.5 (2.23x) | 234.6 → 508.3 (2.17x) |
+| Windows Q16 | 8 | 221.4 → 919.3 (4.20x) | 234.4 → 886.9 (3.87x) |
+| WSL Linux Q16 | 2 | 240.3 → 279.1 (1.16x) | 226.2 → 255.9 (1.13x) |
+| WSL Linux Q16 | 4 | 253.2 → 549.7 (2.17x) | 228.1 → 471.3 (2.06x) |
+| WSL Linux Q16 | 8 | 248.1 → 1035.3 (4.30x) | 228.7 → 841.4 (3.67x) |
+| Windows F32 | 2 | 213.1 → 449.1 (2.10x) | 200.6 → 364.0 (1.79x) |
+| Windows F32 | 4 | 224.1 → 625.9 (2.78x) | 215.9 → 531.4 (2.51x) |
+| Windows F32 | 8 | 223.7 → 464.9 (2.08x) | 212.2 → 414.7 (1.96x) |
+| WSL Linux F32 | 2 | 208.2 → 379.9 (1.80x) | 196.4 → 351.2 (1.78x) |
+| WSL Linux F32 | 4 | 204.6 → 512.9 (2.55x) | 202.2 → 467.5 (2.30x) |
+| WSL Linux F32 | 8 | 209.2 → 429.3 (2.04x) | 202.8 → 388.1 (1.93x) |
+
+The measured core throughput choices are eight lanes for Q16 and four
+for F32. The F32 eight-lane path is not the fastest simply because its
+batch is larger. Four Q16 lanes also exceed the 1.5x target at both
+contexts and on both platforms. Removing the first-step setup from
+the timing gives the steady 62-step measurement:
+
+| Platform / selected profile | Short median [min–max] IDs/s | Long median [min–max] IDs/s |
+|---|---:|---:|
+| Windows Q16 / 8 | 922.2 [907.3–967.5] | 889.1 [871.0–913.3] |
+| WSL Linux Q16 / 8 | 1039.7 [966.8–1118.6] | 844.0 [834.8–850.4] |
+| Windows F32 / 4 | 627.3 [601.8–639.1] | 531.9 [518.0–542.4] |
+| WSL Linux F32 / 4 | 514.1 [506.4–530.9] | 467.9 [459.4–480.6] |
+
+For those configurations, the per-lane mean steady ID interval was
+8.67/9.00 ms (short/long) for Windows Q16, 7.69/9.48 ms for WSL Q16,
+6.38/7.52 ms for Windows F32, and 7.78/8.55 ms for WSL F32 (medians
+over lanes). The measured time from a lane's prefill start to its last
+ID also includes subsequent independent prefills and waiting for the
+other lanes. This explains the observed lane variability rather than
+claiming identical completion latency for every lane:
+
+| Platform / selected profile | Short median [min–max] ms | Long median [min–max] ms |
+|---|---:|---:|
+| Windows Q16 / 8 | 688.0 [564.4–817.6] | 2398.9 [1009.3–3928.0] |
+| WSL Linux Q16 / 8 | 613.1 [493.9–735.0] | 2742.2 [1136.7–4363.9] |
+| Windows F32 / 4 | 569.1 [485.6–653.9] | 3046.5 [1610.5–4506.1] |
+| WSL Linux F32 / 4 | 687.2 [584.0–784.3] | 3413.3 [1780.9–5118.3] |
+
+All measured serial/cohort comparisons matched complete 64-ID sequences.
+The 576 measured lane sequences per profile, including both modes and
+all repetitions, also matched across Windows and WSL Linux exactly.
+Separate seeded conversation checks matched the isolated profile,
+including lane completion/removal, EOS, budget and joining behavior.
+The fixed full-logit checks covered mixed capacities and positions,
+wrap, graph reuse and the 4,096 ceiling, with unchanged F32/Q16
+tolerances. Approximate cross-profile equivalence is not claimed.
+
+At completed long-cohort trials, the observed maximum model-owned
+device storage was 2,050.3/2,337.1/2,910.7 MiB (Q16 at B2/B4/B8) and
+1,995.5/2,219.5/2,667.5 MiB (F32). These figures include retained graph
+and scratch caches from earlier shapes, not just incremental per-lane
+KV. The cumulative owned peaks for the full verification/benchmark
+process were 4,048.7 MiB and 3,554.4 MiB, respectively, on both
+platforms. Externally sampled whole-device VRAM peaked at 4,276/4,286
+MiB for Q16 (Windows/WSL), and 3,748/3,770 MiB for F32, with median
+sampled utilization of 99%. Peak host RSS was about 421/415 MiB for
+Q16 and 420/415 MiB for F32. The GPU reported at least 8,066 MiB free
+at completed trial boundaries. Sampled peak GPU temperatures during
+the complete campaigns ranged from about 89.5 to 92.8 C.
+These measurements are scoped to the
+tested one-GPU checkpoint and do not establish larger-model capacity
+or world-leading kernel performance.
+
+### Single-sequence CUDA regression
+
+The original `136cb74` and candidate release binaries were compared
+on the ten fixed per-profile shapes (Q16 short, sliding and long;
+F32 short and long), with two opposite-order campaigns, nine
+measured repetitions per shape, eight full shape warmups and the
+existing 20-second idle intervals. Every compared input fingerprint,
+output ID sequence and model-owned peak allocation matched.
+
+The first pooled campaigns missed the 5% performance gate on Windows
+Q16 input 32, WSL Q16 input 128 and WSL F32 input 32. Additional
+complete opposite-order short campaigns retained every measurement.
+Windows telemetry established two memory-clock states, 14,301 and
+11,301 MHz, corresponding to approximately 297 and 247 IDs/s on
+*either* build at the 32-input Q16 shape. A further Windows campaign
+reversed the order of the same 128/32 input lengths for both builds.
+No clock or power settings were changed. The final pooled gate uses
+54 samples per variant for Windows Q16 short, 36 for WSL Q16 and F32
+short, and 18 for the other shapes; zero measured samples were
+discarded.
+
+| Initially missed shape | Final prefill ratio | Final TTFT ratio | Final decode-rate ratio | Final elapsed ratio |
+|---|---:|---:|---:|---:|
+| Windows Q16 / 32 | 1.0006 | 1.0058 | 0.9949 | 1.0047 |
+| WSL Linux Q16 / 128 | 1.0017 | 1.0017 | 0.9981 | 1.0012 |
+| WSL Linux F32 / 32 | 1.0005 | 0.9969 | 1.0003 | 0.9991 |
+
+All ten final shapes on both platforms passed the 5% prefill,
+TTFT, decode-rate and first-to-last completion bounds and the
+unchanged owned-allocation gate. Elapsed is TTFT plus subsequent
+decode duration. Apparent improvements at some short shapes reflect
+different observed clock-state distributions and are not claimed
+as intrinsic single-sequence optimizations.
+
+## Concurrent service workloads
+
+The mixed-request benchmark drives an actual independently started
+loopback CLI server. It checks each response against isolated execution
+of the same request, including native IDs where the protocol exposes them,
+and compares the same deterministic fixtures across configurations.
+Aggregate throughput measures the completed output IDs of the entire
+burst, including prefill and scheduling; it is not decode-only throughput.
+TTFT is from the client's request start to its first visible UTF-8 chunk.
+Use a separately built `136cb74` CLI for the legacy serial comparison.
+
+```sh
+cargo build --release --locked --offline -p inference-cli --features cuda --bin inference --example api_bench
+target/release/examples/api_bench "/path/to/LFM3-1.7B-Q8_0.gguf" --concurrent --binary "/path/to/baseline/inference" --profile cuda-q16 --mode responses --context 4096 --parallel 4 --bursts 50 --warmup-bursts 3 --arrival staggered --oracle once
+target/release/examples/api_bench "/path/to/LFM3-1.7B-Q8_0.gguf" --concurrent --binary target/release/inference --profile cuda-q16 --mode responses --context 4096 --parallel 4 --bursts 50 --warmup-bursts 3 --arrival staggered --oracle once --serve-option --max-active=4 --serve-option --max-batch=4 --serve-option --max-retained=4 --serve-option --max-pending=16 --serve-option --prefill-quantum=512
+```
+
+Use the platform's executable suffix and valid paths, and use quantum
+1,024 for the measured WSL Linux configuration. For this primary Q16
+workload, two long requests arrive at the start of each burst and two
+short requests arrive 10 ms later. Their actual framed inputs were
+3,096 and 82 tokens; every response produced 64 IDs. The model and
+4,096-token capacity are identical across the comparison.
+
+The scheduling choice trades throughput against the time until short
+requests can enter compute. A quantum is a cooperative yield interval,
+not a new CUDA prefill kernel: it may span multiple native causal tiles.
+The following exploratory results have only 10 or 14 short requests
+per configuration, so they report medians, not p95:
+
+| Platform | Prefill quantum | Verified IDs/s | Short median TTFT (ms) |
+|---|---:|---:|---:|
+| Windows | 128 | 148.527 | 94.48 |
+| Windows | 256 | 176.744 | 120.31 |
+| Windows | 512 | 194.028 | 172.65 |
+| WSL Linux | 1,024 | 194.665 | 320.85 |
+| WSL Linux | 1,536 | 197.019 | 474.24 |
+| WSL Linux | 2,048 | 197.989 | 559.64 |
+
+The first full WSL Linux candidate with quantum 512 reached 172.879
+IDs/s (1.2915x relative to its serial baseline), narrowly missing the
+1.30x acceptance requirement despite its improved short TTFT. Larger
+quantums were then measured. Quantum 1,024 retained most of the explored
+throughput increase with lower short latency than 1,536 or 2,048.
+The full 50-burst gate was repeated at that explicit setting. Results
+from the failed setting were retained, not rounded or omitted.
+
+| Platform / quantum | IDs/s, serial → concurrent | Completed requests/s | Short p95 TTFT (ms), serial → concurrent |
+|---|---:|---:|---:|
+| Windows / 512 | 131.626 → 184.714 (1.403x) | 2.057 → 2.886 | 1736.190 → 210.926 |
+| WSL Linux / 1,024 | 133.858 → 184.111 (1.375x) | 2.092 → 2.877 | 1700.572 → 399.858 |
+
+Each comparison retained 200 measured successful requests, including
+100 short requests, with exact text, usage, stop reason and oracle
+parity. The shorter p95 fell by 87.9% and 76.5%, respectively. The
+legacy server did not expose internal queue wait; the concurrent
+server reported short/long median waits of 139.2/20.6 ms on Windows
+and 297.5/45.2 ms on WSL Linux. The following client medians expose
+the latency tradeoff rather than attributing all aggregate gain to
+every request:
+
+| Platform / request type | TTFT (ms) | Completion (ms) | First-to-last visible interval (ms) |
+|---|---:|---:|---:|
+| Windows short | 1474.8 → 187.3 | 1752.2 → 1220.8 | 260.4 → 1023.1 |
+| Windows long | 669.9 → 821.2 | 949.3 → 1366.0 | 270.0 → 506.5 |
+| WSL Linux short | 1461.4 → 344.2 | 1721.1 → 1270.1 | 261.2 → 906.6 |
+| WSL Linux long | 644.8 → 825.6 | 939.8 → 1373.6 | 270.6 → 514.2 |
+
+Long requests and the interval between visible tokens can be slower
+because the scheduler yields to independent prefill and decode.
+No deliberate wait is added to form a batch when only one request
+is ready. Both selected configurations actually reached four active
+lanes and used four-lane decode. The post-workload engine-owned peak
+reported by the concurrent service was 2,269.1 MiB. Externally sampled
+whole-device used VRAM rose from 2,046 to 2,432 MiB on Windows and
+2,062 to 2,448 MiB on WSL Linux; median sampled GPU utilization was
+99% for both serial and concurrent runs. Peak service RSS was
+419.8 → 420.5 MiB and 413.2 → 415.1 MiB. These differentiate
+allocator ownership from whole-device telemetry.
+
+After the bounded ingress correction described below, both Q16
+primary configurations were repeated on the final CLI build with
+fresh adjacent legacy runs (candidate first, then legacy), the same
+50 bursts and exact output checks. Comparing the warmer final Windows
+run to the previous day's baseline gave 1.2933x, below the target.
+The adjacent comparison retained the same candidate observations
+and used a freshly measured identical legacy workload in that
+environment; it passed without changing the configuration or
+threshold. Both original and adjacent receipts are retained:
+
+| Platform / final build | Adjacent legacy → candidate IDs/s | Short p95 TTFT (ms), legacy → candidate |
+|---|---:|---:|
+| Windows / 512 | 128.550 → 170.229 (1.324x) | 1769.218 → 243.724 |
+| WSL Linux / 1,024 | 125.532 → 169.879 (1.353x) | 1828.407 → 448.175 |
+
+All 200 requests per run were exact. These repeats demonstrate
+the throughput and short TTFT gates on the final build despite
+the different absolute laptop GPU power/clock conditions.
+
+### F32 mixed requests
+
+For the same four-request 3,096/82-input, 64-output fixture, the F32
+pilot compared quantum 512 with 1,024. Windows measured 120.454
+versus 121.162 verified IDs/s with short median TTFT 345.3 versus
+672.3 ms; WSL Linux measured 118.537 versus 119.796 IDs/s with
+short median TTFT 355.3 versus 683.2 ms. The smaller quantum was
+selected on both platforms because it retained almost all throughput
+with substantially earlier short replies. Twenty measured bursts
+and three warmups per variant then gave the following results
+(40 short requests; median and observed range, no p95):
+
+| Platform / quantum 512 | IDs/s, serial → concurrent | Short median TTFT (ms) [min–max] | Short median completion (ms) |
+|---|---:|---:|---:|
+| Windows | 86.192 → 108.905 (1.264x) | 2438.3 [2088.1–2798.7] → 387.5 [337.6–439.8] | 2769.1 → 2125.9 |
+| WSL Linux | 81.851 → 105.167 (1.285x) | 2598.5 [2221.4–2976.3] → 400.7 [345.1–462.9] | 2927.9 → 2216.5 |
+
+All 80 requests per variant passed exact fixture/output/usage/stop
+and oracle checks. Long median TTFT increased from 1,288 to 1,699
+ms on Windows and 1,396 to 1,770 ms on WSL Linux; the short median
+first-to-last visible interval increased from 262 to 1,675 ms and
+269 to 1,758 ms. External GPU peak storage changed
+2,038 → 2,386 MiB on Windows and 2,054 → 2,404 MiB on WSL Linux,
+with median sampled utilization 99%. The chosen F32 service batch
+limit was four, retaining strict F32 placement throughout.
+
+The CPU mixed test used the selected compute team on each platform for
+both serial and concurrent service. The actual framed long/short
+inputs were 401/82 tokens with capacity 512 and eight output IDs each;
+the short pair arrived 50 ms after the long pair. With four active
+turns and batch size one, quantum 128 was chosen over 256 in a pilot:
+it reduced short median TTFT while keeping throughput within the
+same-team budget. Fifty measured bursts per configuration then gave:
+
+| Platform / team | Verified IDs/s, serial → concurrent | Completed requests/s | Short p95 TTFT (ms), serial → concurrent |
+|---|---:|---:|---:|
+| Windows / 24 | 4.266 → 4.214 (0.988x) | 0.533 → 0.527 | 7545.243 → 3747.145 |
+| WSL Linux / 16 | 3.841 → 3.840 (1.000x) | 0.480 → 0.480 | 8158.281 → 3689.100 |
+
+All 200 requests in each run matched their isolated oracle and the
+accompanying serial run. The 95% aggregate throughput retention and
+20% short p95 reduction requirements both passed. At this prefill-heavy
+shape the scheduler does not increase CPU decode parallelism across
+sequences: one team serves all work. Short median completion changed
+from 7,219 to 6,982 ms on Windows and 7,938 to 7,792 ms on WSL Linux;
+long median completion increased from 4,748 to 7,373 ms and 4,984 to
+8,295 ms. The short first-to-last visible interval increased from
+209 to 4,104 ms and 234 to 4,420 ms as decode yielded between
+prefill steps. Candidate short/long queue-wait medians were
+2,600/343 ms and 2,710/388 ms. Peak service RSS was
+1,833.8 → 1,943.4 MiB on Windows and 1,835.8 → 1,942.7 MiB on WSL
+Linux, with all transient reservations released at the end.
+
+### Two- and eight-request GPU workloads
+
+Additional fixed bursts cover simultaneous native turns, wider
+staggered transient requests and simultaneous retained/cached turns.
+Each uses nine measured bursts and two warmups, with exact output
+and usage parity. The P2 and P8 workloads have nine and 36 short
+samples respectively; the table reports short median TTFT, not p95.
+
+| Platform / workload | Verified IDs/s, serial → concurrent | Short median TTFT (ms) | Short median completion (ms) | Sampled peak VRAM (MiB) |
+|---|---:|---:|---:|---:|
+| Windows P2 native | 134.082 → 146.462 (1.092x) | 643.8 → 42.5 | 880.1 → 808.2 | 2206 → 2214 |
+| WSL Linux P2 native | 131.617 → 143.447 (1.090x) | 44.8 → 45.2 | 327.0 → 838.7 | 2222 → 2230 |
+| Windows P8 Responses | 132.683 → 206.916 (1.560x) | 3143.4 → 312.2 | 3410.9 → 2128.9 | 2060 → 3000 |
+| WSL Linux P8 Responses | 131.462 → 209.010 (1.590x) | 3132.6 → 553.6 | 3388.3 → 2162.9 | 2076 → 3016 |
+| Windows P8 cached | 79.619 → 145.435 (1.827x) | 2695.6 → 52.9 | 2957.8 → 875.6 | 2984 → 3000 |
+| WSL Linux P8 cached | 80.858 → 150.077 (1.856x) | 2577.4 → 52.5 | 2861.8 → 875.4 | 3000 → 3016 |
+
+The P2 native comparison additionally measured isolated requests on
+the two servers: the largest candidate/baseline first-visible TTFT
+ratio was 1.0251, the largest elapsed ratio 1.0009, and the minimum
+visible-rate ratio 1.0010 across both fixed shapes and platforms.
+The isolated 5% bounds passed. The simultaneous P2 result is
+sensitive to which request enters the serial server first; it is
+not a promise of faster completion for each possible arrival order.
+
+The P8 cached comparison uses the **same candidate binary** in
+serial mode with eight retained slots and in concurrent mode
+with eight active/batched/retained slots. The old serial server
+could not retain eight and is not represented as supporting it.
+Each session seeds its history, then evaluates a 35-input-token
+follow-up with 3,162 or 148 cached tokens and 64 output IDs.
+Measured TTFT and completion refer to the follow-up request;
+aggregate throughput divides verified follow-up IDs by the whole
+burst lifecycle, including seed generation and session creation
+and release. Both short and long native follow-up IDs matched
+their independent oracles exactly.
+
+An earlier WSL eight-session simultaneous cached run exposed an
+ingress queue of four that could reject active-sized bursts before
+the I/O workers obtained their sockets. The bounded ingress now
+stages the active limit with a floor of four. The repeat on both
+platforms used a new final release build; all eight active slots
+and eight-lane decode were observed, no requests were dropped, and
+all session reservations were released. The transport fix leaves
+the ingress and event-drain bounds unchanged at active limits
+1–4 and leaves the CPU/CUDA core binaries identical. The earlier
+CPU, F32 and P2 measurements therefore describe those unchanged
+configurations; the wider GPU workloads were remeasured.
+
+For this workstation and checkpoint, four active lanes provide the
+measured latency-oriented mixed configuration. Eight Q16 lanes
+are a useful throughput-oriented alternative when longer
+individual decode intervals are acceptable; F32 gets its best core
+throughput at four. The service exposes these choices rather than
+silently increasing concurrency. Retained sessions and pending
+requests have independent limits and conservative admission memory
+reservations; the configured slot count is not a guarantee that
+each slot fits on another device.
+
+### Instrumented phase timing
+
+The optional numeric-only server timing mode was run separately from
+the throughput gates (three measured P4 bursts, six short and six
+long samples). Queue wait ends at the first compute quantum. Prefill,
+decode and commit work are the sums of that request's executed
+steps; batched decode work is a per-lane shared-step duration, not
+additive whole-device time. TTFT and the mean interval between IDs
+also include cooperative scheduling pauses.
+
+| Platform / profile / framed input | Queue (ms) | Prefill work (ms) | Decode work (ms) | Commit work (ms) | First ID (ms) | Mean inter-ID (ms) | Total (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Windows Q16 / 82 | 132.4 | 42.0 | 432.6 | 19.6 | 174.4 | 15.65 | 1184.2 |
+| Windows Q16 / 3096 | 20.9 | 315.2 | 428.7 | 29.9 | 791.0 | 7.99 | 1324.5 |
+| WSL Q16 / 82 | 276.0 | 42.3 | 435.5 | 19.6 | 318.3 | 13.94 | 1216.6 |
+| WSL Q16 / 3096 | 47.0 | 318.8 | 434.7 | 29.9 | 750.8 | 9.48 | 1378.5 |
+| Windows CPU / 82 | 2427.5 | 465.7 | 245.6 | 44.5 | 2906.3 | 588.98 | 7067.8 |
+| Windows CPU / 401 | 349.1 | 2699.6 | 243.8 | 63.1 | 6476.8 | 143.00 | 7569.6 |
+| WSL CPU / 82 | 2918.4 | 567.8 | 243.3 | 62.4 | 3473.9 | 672.10 | 8251.5 |
+| WSL CPU / 401 | 420.4 | 3188.5 | 267.1 | 78.2 | 7601.5 | 156.98 | 8819.5 |
+
+Values are medians from the instrumented runs; all completed requests
+passed the output oracle. First-visible server timestamps followed
+first-ID timestamps by only a few microseconds for these fixtures.
+The difference between work time and end-to-end elapsed time is
+observable scheduling and delivery overhead, rather than additional
+model computation. These small diagnostic samples are not used for
+tail percentiles or production throughput claims.
+
+### Final direct/API and correctness replay
+
+The earlier six-shape direct versus loopback grid was rerun with the
+final release binary on both platforms, retaining the original
+alternating order, nine measured pairs and three CPU or eight CUDA
+warmup pairs. The API/direct medians passed the 5% elapsed and
+visible-rate bounds in every shape:
+
+| Profile / mode | Windows elapsed / rate ratio | WSL Linux elapsed / rate ratio |
+|---|---:|---:|
+| CPU packed / Responses | 0.9998 / 1.0272 | 1.0012 / 0.9964 |
+| CPU packed / cached | 1.0033 / 0.9985 | 0.9924 / 0.9973 |
+| CUDA F32 / Responses | 1.0028 / 0.9977 | 0.9978 / 1.0048 |
+| CUDA Q16 / Responses | 1.0054 / 0.9958 | 1.0025 / 1.0036 |
+| CUDA Q16 / long Responses | 1.0030 / 0.9956 | 1.0025 / 1.0020 |
+| CUDA Q16 / cached | 1.0046 / 0.9967 | 0.9937 / 1.0090 |
+
+Maximum observed CUDA median request overhead was 0.54%.
+All 184 warmup/measured row fixture and output fingerprints per
+platform also matched the archived previous API grid exactly, with
+unchanged model-owned CUDA peaks. These are serial direct/API
+comparisons, not cross-request batch throughput. Differences in
+absolute timings between measurement sessions are not used to
+claim an isolated speedup.
+
+Final workspace validation passed the locked offline build,
+format/check, strict Clippy, all-target/all-feature debug and release
+tests and explicit ignored CUDA tests on both Windows and native WSL
+Linux: 125 ordinary plus 36 explicitly run CUDA tests, 161 each.
+Real runtime/API verification also passed across CPU, F32 and Q16,
+including the earlier 46 CUDA short full-logit snapshot hashes and
+24 populated-4,096 checkpoint receipts per platform, native cached
+replies, concurrent isolation, admission/queue/retention limits,
+disconnect/blocked-reader handling, committed terminal delivery,
+and explicit uncertain-state invalidation on device failure.
+Repeat allocation/release checks returned to stable shared
+workspace reservations and owned device allocation. The isolated
+real Codex CLI 0.174.0 text/rejection replay passed on Windows;
+see [Local API](API.md).

@@ -8,6 +8,9 @@
 //! Context-fingerprints mode emits the same checkpoints for comparison with
 //! a sealed platform-specific receipt without rebuilding that oracle.
 
+#[cfg(feature = "cuda")]
+#[path = "runtime_verify/batch.rs"]
+mod batch;
 #[path = "runtime_verify/chat.rs"]
 mod chat;
 #[path = "runtime_verify/context.rs"]
@@ -17,24 +20,33 @@ mod long_chat;
 
 use std::{env, error::Error, io, path::PathBuf, time::Duration};
 
-use inference_core::{CpuKernel, CudaCompute, Device};
+use inference_core::{CpuConfig, CpuKernel, CudaCompute, Device, Model};
 
 type VerifyResult<T> = Result<T, Box<dyn Error>>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Profile {
-    name: &'static str,
+    name: String,
     device: Device,
     tolerance: Option<f32>,
+    threads: usize,
+    affinity: Option<Vec<usize>>,
 }
 
 impl Profile {
     fn parse(name: &str) -> VerifyResult<Self> {
-        let (name, device, tolerance) = match name {
-            "scalar" => ("scalar", Device::Cpu(CpuKernel::Scalar), None),
-            "avx2-packed" => ("avx2-packed", Device::Cpu(CpuKernel::Avx2Packed), None),
+        let (selection, affinity) = name
+            .split_once('@')
+            .map_or((name, None), |(profile, cpus)| (profile, Some(cpus)));
+        let (selection, threads) = selection
+            .split_once(':')
+            .map_or((selection, 1), |(profile, count)| {
+                (profile, count.parse::<usize>().unwrap_or(0))
+            });
+        let (device, tolerance) = match selection {
+            "scalar" if threads == 1 => (Device::Cpu(CpuKernel::Scalar), None),
+            "avx2-packed" if threads > 0 => (Device::Cpu(CpuKernel::Avx2Packed), None),
             "cuda-f32" => (
-                "cuda-f32",
                 Device::Cuda {
                     ordinal: 0,
                     compute: CudaCompute::F32,
@@ -42,7 +54,6 @@ impl Profile {
                 Some(1e-4),
             ),
             "cuda-q16" => (
-                "cuda-q16",
                 Device::Cuda {
                     ordinal: 0,
                     compute: CudaCompute::Q16,
@@ -51,11 +62,45 @@ impl Profile {
             ),
             _ => return Err(io::Error::other(format!("unknown profile: {name}")).into()),
         };
+        if (threads != 1 || affinity.is_some()) && selection != "avx2-packed" {
+            return Err(io::Error::other("thread count and affinity require avx2-packed").into());
+        }
+        if selection != "avx2-packed" && selection != name {
+            return Err(io::Error::other("profile suffixes require avx2-packed").into());
+        }
+        let affinity = affinity
+            .map(|list| {
+                list.split(',')
+                    .map(str::parse::<usize>)
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?;
         Ok(Self {
-            name,
+            name: name.to_owned(),
             device,
             tolerance,
+            threads,
+            affinity,
         })
+    }
+
+    fn load(&self, path: &std::path::Path) -> VerifyResult<Model> {
+        if self.threads > 1 || self.affinity.is_some() {
+            let kernel = match self.device {
+                Device::Cpu(kernel) => kernel,
+                _ => unreachable!(),
+            };
+            Ok(Model::load_cpu(
+                path,
+                CpuConfig {
+                    kernel,
+                    threads: self.threads,
+                    affinity: self.affinity.clone(),
+                },
+            )?)
+        } else {
+            Ok(Model::load_on(path, self.device)?)
+        }
     }
 }
 
@@ -74,12 +119,38 @@ fn milliseconds(duration: Duration) -> f64 {
 fn main() -> VerifyResult<()> {
     let mut args = env::args().skip(1);
     let path = PathBuf::from(args.next().ok_or_else(|| {
-        io::Error::other("usage: runtime_verify <model.gguf> chat <profile> | long-chat <profile> | context [profiles...] | context-fingerprints [profiles...]\nprofiles: scalar, avx2-packed, cuda-f32, cuda-q16; context defaults to avx2-packed")
+        io::Error::other("usage: runtime_verify <model.gguf> chat <profile> | long-chat <profile> | context [profiles...] | context-fingerprints [profiles...] | batch <cuda-profile> [repetitions] [warmups] [forward|reverse]\nprofiles: scalar, avx2-packed[:N][@CPU,...], cuda-f32, cuda-q16; context defaults to avx2-packed")
     })?);
     let mode = args.next().ok_or_else(|| {
-        io::Error::other("missing chat, long-chat, context or context-fingerprints mode")
+        io::Error::other("missing chat, long-chat, context, context-fingerprints or batch mode")
     })?;
     match mode.as_str() {
+        #[cfg(feature = "cuda")]
+        "batch" => {
+            let profile = Profile::parse(&args.next().ok_or("batch requires a CUDA profile")?)?;
+            let repetitions = args
+                .next()
+                .map(|value| value.parse())
+                .transpose()?
+                .unwrap_or(3);
+            let warmups = args
+                .next()
+                .map(|value| value.parse())
+                .transpose()?
+                .unwrap_or(1);
+            let reverse = match args.next().as_deref() {
+                None | Some("forward") => false,
+                Some("reverse") => true,
+                _ => return Err("batch order must be forward or reverse".into()),
+            };
+            require(
+                args.next().is_none(),
+                "batch accepts profile, repetitions, warmups and order",
+            )?;
+            batch::run(&path, profile, repetitions, warmups, reverse)
+        }
+        #[cfg(not(feature = "cuda"))]
+        "batch" => Err("batch requires the cuda build feature".into()),
         "chat" | "long-chat" => {
             let profile = Profile::parse(
                 &args
@@ -120,8 +191,24 @@ fn main() -> VerifyResult<()> {
             }
         }
         _ => Err(io::Error::other(
-            "expected chat, long-chat, context or context-fingerprints mode",
+            "expected chat, long-chat, context, context-fingerprints or batch mode",
         )
         .into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn threaded_profiles_are_explicit() {
+        let profile = Profile::parse("avx2-packed:8@0,1,10,11,12,13,22,23").unwrap();
+        assert_eq!(profile.device, Device::Cpu(CpuKernel::Avx2Packed));
+        assert_eq!(profile.threads, 8);
+        assert_eq!(profile.affinity, Some(vec![0, 1, 10, 11, 12, 13, 22, 23]));
+        assert!(Profile::parse("scalar:8").is_err());
+        assert!(Profile::parse("cuda-f32@0,1").is_err());
+        assert!(Profile::parse("avx2-packed:0").is_err());
     }
 }

@@ -4,6 +4,8 @@ mod decode;
 mod prefill;
 
 use super::packed::{LANES, Packed};
+pub(super) use decode::project_groups as project_decode_groups;
+pub(super) use prefill::{prepare, project_groups as project_prefill_groups};
 use std::arch::x86_64::*;
 
 /// The caller has detected AVX2 and F16C and validated all shapes.
@@ -40,20 +42,4 @@ fn expand(bytes: &[u8]) -> __m256 {
 fn factors(scales: &[u16; LANES]) -> __m256 {
     // SAFETY: exactly eight binary16 values; unaligned load permitted.
     _mm256_cvtph_ps(unsafe { _mm_loadu_si128(scales.as_ptr().cast()) })
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-fn store_group(output: &mut [f32], row: usize, value: __m256) {
-    let valid = (output.len() - row).min(LANES);
-    let target = &mut output[row..row + valid];
-    if valid == LANES {
-        // SAFETY: complete output group of eight floats.
-        unsafe { _mm256_storeu_ps(target.as_mut_ptr(), value) };
-    } else {
-        let mut padded = [0.0; LANES];
-        // SAFETY: eight local floats; copy only the valid tail.
-        unsafe { _mm256_storeu_ps(padded.as_mut_ptr(), value) };
-        target.copy_from_slice(&padded[..valid]);
-    }
 }

@@ -18,6 +18,27 @@ pub(super) unsafe fn project(packed: &Packed, input: &[f32], output: &mut [f32])
     let start = std::time::Instant::now();
     // Token groups are vector lanes; each column holds eight exact F32 inputs.
     let mut panel = vec![[0.0; LANES]; groups * columns];
+    prepare(input, columns, &mut panel);
+    #[cfg(feature = "cpu-timing")]
+    crate::cpu_timing::record_activation_preparation(start.elapsed());
+
+    let mut sums = vec![[0.0; LANES]; groups * LANES];
+    // SAFETY: all output rows belong to this caller and the validated buffer is complete.
+    unsafe {
+        project_groups(
+            packed,
+            &panel,
+            count,
+            output.as_mut_ptr(),
+            0,
+            packed.rows.div_ceil(LANES),
+            &mut sums,
+        )
+    };
+}
+
+pub(crate) fn prepare(input: &[f32], columns: usize, panel: &mut [[f32; LANES]]) {
+    panel.fill([0.0; LANES]);
     for (token, input) in input.chunks_exact(columns).enumerate() {
         let group = (token / LANES) * columns;
         let lane = token % LANES;
@@ -25,11 +46,26 @@ pub(super) unsafe fn project(packed: &Packed, input: &[f32], output: &mut [f32])
             column[lane] = value;
         }
     }
-    #[cfg(feature = "cpu-timing")]
-    crate::cpu_timing::record_activation_preparation(start.elapsed());
+}
 
-    let mut sums = vec![[0.0; LANES]; groups * LANES];
-    for row in (0..packed.rows).step_by(LANES) {
+/// The caller owns disjoint eight-row groups and keeps all pointed-to buffers alive.
+#[target_feature(enable = "avx2,f16c")]
+pub(crate) unsafe fn project_groups(
+    packed: &Packed,
+    panel: &[[f32; LANES]],
+    count: usize,
+    output: *mut f32,
+    first_group: usize,
+    end_group: usize,
+    sums: &mut Vec<[f32; LANES]>,
+) {
+    let columns = packed.columns();
+    let groups = count.div_ceil(LANES);
+    sums.resize(groups * LANES, [0.0; LANES]);
+    for row in (first_group * LANES..end_group * LANES).step_by(LANES) {
+        if row >= packed.rows {
+            break;
+        }
         sums.fill([0.0; LANES]);
         let first = (row / LANES) * packed.blocks;
         for block in 0..packed.blocks {
@@ -66,11 +102,9 @@ pub(super) unsafe fn project(packed: &Packed, input: &[f32], output: &mut [f32])
             let group = (token / LANES) * LANES;
             let lane = token % LANES;
             let start = token * packed.rows + row;
-            for (dst, sum) in output[start..start + valid_rows]
-                .iter_mut()
-                .zip(&sums[group..group + valid_rows])
-            {
-                *dst = sum[lane];
+            for (offset, sum) in sums[group..group + valid_rows].iter().enumerate() {
+                // SAFETY: one unique token/output-row cell within the validated output.
+                unsafe { *output.add(start + offset) = sum[lane] };
             }
         }
     }

@@ -27,6 +27,12 @@ request output budget (256); the sampling flags described in the README set
 the default sampling policy. No request can load another file, change the
 selected device, or increase the verified context.
 
+For packed CPU placement, `--threads N` selects the compute-team size
+(including the caller; default 1). Optional `--affinity CPU,...` supplies
+one distinct logical CPU index per thread, caller first. See
+[Performance](PERFORMANCE.md) for the measured profiles, not a universal
+recommendation to use every available CPU.
+
 | Method and path | Result |
 |---|---|
 | `GET /health` | Readiness, model ID, capacity, text capability and retained session count/limit. |
@@ -47,6 +53,72 @@ a bounded deadline. The service checks the loopback peer and Host and rejects
 browser Origin requests. There is no authentication, TLS, or CORS; use it
 only with trusted local native applications. It must not be exposed through
 an external interface or proxy.
+
+## Concurrent requests
+
+Omitting the concurrency options retains the serial service and its default
+two retained sessions. To opt in, for example on CUDA Q16:
+
+```sh
+inference serve "/path/to/LFM3-1.7B-Q8_0.gguf" --device cuda --cuda-compute q16 --context 4096 --port 8080 --max-active 4 --max-batch 4 --max-retained 4
+```
+
+| Option | Default | Meaning |
+|---|---:|---|
+| `--max-active N` | 1 | Simultaneously admitted generation turns, 1–8; use more than 1 for concurrent scheduling. |
+| `--max-batch N` | 1 | Maximum ready decode lanes per evaluation, at most the active limit; CUDA supports 1–8, CPU requires 1. |
+| `--max-retained N` | 2 | Native conversations kept in memory, 1–8, independently of active turns. |
+| `--max-pending N` | 16 | Concurrent pending request queue, 0–16. |
+| `--workspace-mib N` | 4096 | Combined host/device engine workspace reservation limit, 1–16384 MiB, excluding loaded model weights. |
+| `--prefill-quantum N` | native tile | Maximum input tokens per cooperative prefill step, 1–server capacity, only in concurrent mode. |
+| `--timing true\|false` | false | Numeric phase/ID timestamps on stderr in concurrent mode; no prompt or generated-text logging. |
+
+The scheduler advances independent conversations on the same model and
+device. CUDA can group ready decode lanes; CPU runs one compute team and
+interleaves generation steps. Long prefill yields at the configured quantum;
+work is not delayed just to accumulate a batch. This is not fused
+cross-request prefill. The hardware-dependent best batch and prefill
+settings are described with the measured workloads in
+[Performance](PERFORMANCE.md).
+
+Admission reserves session state and scratch and bounded shared workspaces
+before allocation. It checks physical memory headroom as well as the
+configured workspace reservation. A configured concurrency limit does not
+guarantee that every slot fits in currently available memory. The reservation
+is conservative engine accounting, not the process's resident memory or
+the whole device's VRAM use.
+
+In concurrent mode `/health` additionally reports `active_limit`,
+`batch_limit`, `pending_limit`, `active`, `pending`, `peak_active`,
+`decode_batch_steps`, `max_batch_used`, `workspace_reserved_bytes`, and
+`workspace_limit_bytes`; CUDA also reports model-owned
+`device_owned_bytes` and `device_peak_bytes`. The counts describe this
+process only. Generation responses add the header
+`X-Inference-Queue-Wait-Us`: elapsed time from the fully read request to
+its first compute quantum, excluding upload and subsequent scheduling
+pauses. The serial service does not expose this value.
+
+At most one turn on a retained session runs at a time. A follow-up can wait
+for an already completed turn's terminal delivery; concurrent operations on
+different sessions are independent. A busy
+session returns 409 (`session_busy`); a full pending queue or workspace
+reservation returns 429 (`queue_full` or `memory_limit`), and a full
+socket queue can return 429 (`server_busy`). Pending requests that have
+waited 120 seconds are rejected at the next scheduler boundary with 503
+(`queue_timeout`). Insufficient current
+host/device memory headroom also returns 503. Retry admission failures
+only after freeing capacity or waiting for existing work.
+
+I/O workers and response queues are bounded. The socket ingress stages
+at least four connections, or the configured active limit if larger,
+so an active-sized simultaneous burst does not depend on immediate
+worker scheduling. A writer can hold at most
+32 queued frames and 4 MiB of queued or in-flight payload. If generation
+cannot deliver its output, it fails rather than dropping text and reporting
+success. An interrupted native turn requires reset or deletion; a successful
+terminal event is sent only after the transcript has committed. A clean
+TCP write-side shutdown from a client is not, by itself, proof that its
+response reader has disconnected.
 
 ## Standard text Responses subset
 
@@ -126,9 +198,9 @@ evaluated `input_tokens`, `output_tokens`, prior `cached_tokens`, committed
 `session.failed` replaces completion. Completed turns retain their exact
 generated IDs and closing frames in the session. Only new input is evaluated
 on the next turn; neither the client nor the server re-tokenizes committed
-history. Reset clears it; deletion releases the session. At most two retained
-sessions are supported; one generation runs at a time. Retained state is
-in-memory only and ends with the process.
+history. Reset clears it; deletion releases the session. Retained state is
+in-memory only and ends with the process. The default and opt-in concurrent
+limits are described above.
 
 The full framed input, requested output budget and closing frame must fit
 before generation begins. Invalid input, unsupported fields and context
@@ -154,6 +226,10 @@ the actual context limit; do not assume the default coding-agent prompts or
 tools fit or are supported. The tested profile is a text client, not a
 general coding agent or a full Codex provider.
 
+The same isolated real-client text and context-rejection checks were
+replayed successfully on the scalability milestone's final build.
+The ordinary Codex configuration was not used or changed.
+
 No compatibility is claimed for other versions, Jecode, Claude Code, Chat
 Completions or Anthropic Messages. The API contract above is independent of
 any particular client and does not require Codex to be installed.
@@ -164,10 +240,13 @@ any particular client and does not require Codex to be installed.
 cargo build --release --locked --offline -p inference-cli --features cuda --bin inference --example api_verify
 target/release/examples/api_verify "/path/to/LFM3-1.7B-Q8_0.gguf" cuda-q16 target/release/inference
 target/release/examples/api_verify "/path/to/LFM3-1.7B-Q8_0.gguf" cuda-q16 target/release/inference long
+target/release/examples/api_verify "/path/to/LFM3-1.7B-Q8_0.gguf" cuda-q16 target/release/inference concurrent
 ```
 
 Use `.exe` suffixes on Windows. Select `cpu-packed` or `cuda-f32` for the
 corresponding profile. The verifier compares real HTTP replies with direct
 conversations and the CLI, checks error and session behavior, and the long
-mode checks the populated 4,096-token session boundary. No external inference
-runtime is used.
+mode checks the populated 4,096-token session boundary. The concurrent mode
+starts a real bounded service and compares independent outputs and retained
+state with isolated direct conversations. No external inference runtime is
+used.

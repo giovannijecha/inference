@@ -1,10 +1,12 @@
 // One independently compiled device program, organized by operation.
 #include "projection.cuh"
+#include "cohort_projection.cuh"
 #include "projection_int8.cuh"
 #include "projection_split_k.cuh"
 #include "quantized_projection.cuh"
 #include "quantized_tiled.cuh"
 #include "quantized_split_k.cuh"
+#include "quantized_cohort.cuh"
 #include "quantized_vector.cuh"
 #include "quantized_vector_encoded.cuh"
 #include "quantized_vector_gate_partition.cuh"
@@ -12,3 +14,4 @@
 #include "sequence.cuh"
 #include "attention_batch.cuh"
 #include "greedy.cuh"
+#include "cohort.cuh"

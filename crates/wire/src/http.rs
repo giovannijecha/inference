@@ -138,8 +138,21 @@ pub fn read_request(stream: &mut TcpStream, port: u16) -> Result<Request, HttpEr
 }
 
 pub fn write_json(stream: &mut TcpStream, status: u16, body: &str) -> io::Result<()> {
+    write_json_queued(stream, status, body, None)
+}
+
+/// Add bounded numeric scheduling telemetry without changing the JSON body.
+pub fn write_json_queued(
+    stream: &mut TcpStream,
+    status: u16,
+    body: &str,
+    queue_wait_us: Option<u64>,
+) -> io::Result<()> {
+    let timing = queue_wait_us.map_or_else(String::new, |us| {
+        format!("X-Inference-Queue-Wait-Us: {us}\r\n")
+    });
     let header = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n{timing}Connection: close\r\n\r\n",
         reason(status),
         body.len()
     );
@@ -150,8 +163,19 @@ pub fn write_json(stream: &mut TcpStream, status: u16, body: &str) -> io::Result
 }
 
 pub fn start_sse(stream: &mut TcpStream) -> io::Result<()> {
+    start_sse_queued(stream, None)
+}
+
+pub fn start_sse_queued(stream: &mut TcpStream, queue_wait_us: Option<u64>) -> io::Result<()> {
     stream.set_nodelay(true)?;
-    send(stream, b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n", Instant::now() + READ_DEADLINE)?;
+    if let Some(us) = queue_wait_us {
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nX-Inference-Queue-Wait-Us: {us}\r\nConnection: close\r\n\r\n"
+        );
+        send(stream, header.as_bytes(), Instant::now() + READ_DEADLINE)?;
+    } else {
+        send(stream, b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n", Instant::now() + READ_DEADLINE)?;
+    }
     stream.flush()
 }
 

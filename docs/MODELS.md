@@ -77,6 +77,9 @@ it does not fetch or convert weights.
   checkpoint declares a training context of 262,144 tokens; this does not
   override the engine's independently verified limit. The input, requested
   output and (for conversation) closing frame must fit the remaining context.
+  Multicore execution, CUDA decode cohorts and concurrent serving do not
+  extend the per-session limit. Independent sessions share immutable model
+  weights, not their KV or conversation history.
 - F32 reference activations and KV state. The explicit CUDA Q16 profile
   encodes Q8_0 projection inputs using block-scaled fixed-point values,
   while retaining F32 sequence state and logits.

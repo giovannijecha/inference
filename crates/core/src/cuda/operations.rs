@@ -131,7 +131,7 @@ impl Ops for Cuda {
 
     fn projection_input(&self, width: usize, count: usize) -> Result<Buffer> {
         self.scratch(width * count)?
-            .with_quant_encoding(width, self.quant_planes())
+            .with_quant_batch_encoding(width, count, self.quant_planes())
     }
 
     fn normalized_input(&self, width: usize, count: usize) -> Result<Buffer> {

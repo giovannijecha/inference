@@ -8,6 +8,102 @@ use super::{
 use crate::{Error, Result};
 
 impl Cuda {
+    fn cohort_split_k(columns: usize, rows: usize) -> bool {
+        columns >= 1024 && rows <= 8192
+    }
+
+    fn quantized_cohort_packed(
+        &self,
+        matrix: &Matrix,
+        input: &Buffer,
+        output: &mut Buffer,
+        count: usize,
+        [digits, scales, flags]: [u64; 3],
+    ) -> Result<()> {
+        let rows = dim(matrix.rows);
+        let columns = dim(matrix.columns);
+        let grid = [rows.div_ceil(16), 1, 1];
+        if Self::cohort_split_k(matrix.columns, matrix.rows) {
+            launch!(self, CohortQuantizedSplitK, grid, 128;
+                matrix.data.pointer(), input.pointer(), digits, scales, flags,
+                output.pointer(), columns, rows, dim(count))
+        } else {
+            launch!(self, BatchQuantized, grid, 32;
+                matrix.data.pointer(), input.pointer(), digits, scales, flags,
+                output.pointer(), columns, rows, dim(count))
+        }
+    }
+
+    pub(super) fn quantized_cohort_matrix(
+        &self,
+        matrix: &Matrix,
+        input: &Buffer,
+        output: &mut Buffer,
+        count: usize,
+    ) -> Result<()> {
+        self.with_quantized(input, matrix.columns, count, |encoding| {
+            self.quantized_cohort_packed(matrix, input, output, count, encoding)
+        })
+    }
+
+    pub(super) fn quantized_cohort_group<const N: usize>(
+        &self,
+        matrices: [&Matrix; N],
+        input: &Buffer,
+        outputs: [&mut Buffer; N],
+        count: usize,
+    ) -> Result<()> {
+        if N == 0 {
+            return Ok(());
+        }
+        self.with_quantized(input, matrices[0].columns, count, |encoding| {
+            if N == 4
+                && matrices
+                    .iter()
+                    .all(|m| Self::cohort_split_k(m.columns, m.rows))
+            {
+                let [digits, scales, flags] = encoding;
+                let weights = matrices.map(|matrix| matrix.data.pointer());
+                let rows = matrices.map(|matrix| dim(matrix.rows));
+                let targets = outputs.map(|output| output.pointer());
+                let blocks = rows.iter().map(|&rows| rows.div_ceil(16)).sum();
+                return launch!(self, CohortQuantizedGroup4SplitK, [blocks, 1, 1], 128;
+                    weights[0], weights[1], weights[2], weights[3], input.pointer(),
+                    digits, scales, flags, targets[0], targets[1], targets[2], targets[3],
+                    dim(matrices[0].columns), rows[0], rows[1], rows[2], rows[3], dim(count));
+            }
+            for (matrix, output) in matrices.into_iter().zip(outputs) {
+                self.quantized_cohort_packed(matrix, input, output, count, encoding)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn quantized_cohort_gated(
+        &self,
+        gate: &Matrix,
+        up: &Matrix,
+        input: &Buffer,
+        output: &mut Buffer,
+        count: usize,
+    ) -> Result<()> {
+        output.set_producer_encoded(false);
+        self.with_quantized(input, gate.columns, count, |[digits, scales, flags]| {
+            let rows = dim(gate.rows);
+            let columns = dim(gate.columns);
+            let grid = [rows.div_ceil(16), 1, 1];
+            if Self::cohort_split_k(gate.columns, gate.rows) {
+                launch!(self, CohortQuantizedSwiGluSplitK, grid, 128;
+                    gate.data.pointer(), up.data.pointer(), input.pointer(), digits,
+                    scales, flags, output.pointer(), columns, rows, dim(count))
+            } else {
+                launch!(self, BatchQuantizedSwiGlu, grid, 32;
+                    gate.data.pointer(), up.data.pointer(), input.pointer(), digits,
+                    scales, flags, output.pointer(), columns, rows, dim(count))
+            }
+        })
+    }
+
     fn with_quantized(
         &self,
         input: &Buffer,

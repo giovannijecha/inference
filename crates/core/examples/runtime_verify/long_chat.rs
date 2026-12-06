@@ -2,7 +2,7 @@
 
 use std::{path::Path, time::Instant};
 
-use inference_core::{Model, StreamEvent, Tokenizer};
+use inference_core::{StreamEvent, Tokenizer};
 
 use super::{
     Profile, VerifyResult,
@@ -29,7 +29,7 @@ fn filling_message(tokenizer: &Tokenizer, target: usize) -> VerifyResult<String>
 }
 
 pub(super) fn run(path: &Path, profile: Profile) -> VerifyResult<()> {
-    let model = Model::load_on(path, profile.device)?;
+    let model = profile.load(path)?;
     require(
         model.context_limit() == CONTEXT,
         "expected verified 4096-token model",

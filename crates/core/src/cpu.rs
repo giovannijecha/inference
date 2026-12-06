@@ -1,19 +1,24 @@
 //! CPU primitives for validated F32 and Q8_0 matrices.
 
+mod affinity;
 mod attention;
 #[cfg(target_arch = "x86_64")]
 mod avx2;
 #[cfg(target_arch = "x86_64")]
 mod avx2_packed;
+mod config;
 mod device;
 #[cfg(target_arch = "x86_64")]
 mod packed;
 mod short_conv;
 #[cfg(target_arch = "x86_64")]
+mod team;
+#[cfg(target_arch = "x86_64")]
 mod vnni;
 
 pub(crate) use crate::ops::WeightType;
 pub(crate) use attention::KvCache;
+pub use config::CpuConfig;
 pub(crate) use device::Cpu;
 pub(crate) use short_conv::ShortConv;
 
@@ -120,6 +125,8 @@ pub(crate) struct Matrix {
     row_bytes: usize,
     rows: usize,
     storage: Storage,
+    #[cfg(target_arch = "x86_64")]
+    team: Option<std::sync::Arc<team::Team>>,
 }
 
 enum Storage {
@@ -141,11 +148,23 @@ impl Matrix {
     }
 
     /// Constructs a matrix whose byte length and row shape were checked on load.
+    #[cfg(test)]
     pub(crate) fn new(
         kind: WeightType,
         columns: usize,
         bytes: Vec<u8>,
         kernel: CpuKernel,
+    ) -> crate::Result<Self> {
+        Self::new_with_team(kind, columns, bytes, kernel, None)
+    }
+
+    fn new_with_team(
+        kind: WeightType,
+        columns: usize,
+        bytes: Vec<u8>,
+        kernel: CpuKernel,
+        #[cfg(target_arch = "x86_64")] team: Option<std::sync::Arc<team::Team>>,
+        #[cfg(not(target_arch = "x86_64"))] _team: Option<()>,
     ) -> crate::Result<Self> {
         debug_assert!(kernel.is_available());
         let row_bytes = kind.row_bytes(columns).expect("validated matrix row width");
@@ -172,6 +191,8 @@ impl Matrix {
             row_bytes,
             rows,
             storage,
+            #[cfg(target_arch = "x86_64")]
+            team,
         })
     }
 
@@ -333,6 +354,32 @@ impl Matrix {
                 );
             }
         }
+    }
+
+    pub(crate) fn project_checked(
+        &self,
+        input: &[f32],
+        output: &mut [f32],
+        count: usize,
+    ) -> crate::Result<()> {
+        if count == 0
+            || count.checked_mul(self.columns()) != Some(input.len())
+            || count.checked_mul(self.rows()) != Some(output.len())
+        {
+            return Err(crate::Error::invalid("CPU projection shape mismatch"));
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let (Some(team), Storage::Packed(packed)) = (&self.team, &self.storage) {
+            #[cfg(feature = "cpu-timing")]
+            let _timer = crate::cpu_timing::ProjectionTimer::start(true);
+            return team.project(packed, input, output);
+        }
+        if count == 1 {
+            self.project(input, output);
+        } else {
+            self.project_tile(input, output);
+        }
+        Ok(())
     }
 }
 

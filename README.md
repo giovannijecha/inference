@@ -15,10 +15,16 @@ CPU execution and native NVIDIA CUDA execution. The engine provides raw text
 continuation and a shared, stateful text generation runtime, including plain
 multi-turn chat, streaming, and seeded sampling. A loopback HTTP service
 exposes a text-only Responses API subset and native retained sessions.
+The packed CPU backend supports an explicit persistent compute team;
+CUDA supports independent-sequence decode cohorts, and the service
+can schedule concurrent requests with bounded admission and memory.
 
 Compatibility is restricted to the documented artifacts and configurations,
 not every model packaged in GGUF. The runtime and full populated 4,096-token
 context checks passed on Windows x86-64 and native Linux under WSL.
+The scalability verification passed 161 workspace tests on each platform,
+including explicit native CUDA tests, and measured multicore execution,
+independent decode cohorts and bounded concurrent service workloads.
 The loopback API passed real text, streaming, session and error checks on
 both platforms; an isolated Codex CLI 0.174.0 text-only client was verified on
 Windows. See [Local API](docs/API.md) for the intentionally limited contract.
@@ -50,6 +56,10 @@ including any leading space, without applying a chat template.
 
 On x86-64 processors with AVX2 and F16C, select `--kernel avx2-packed` for
 the accelerated LFM3 CPU path. The portable scalar path is the default.
+For multicore packed execution, add `--threads N`; the caller is included
+in the budget. Optional `--affinity CPU,...` supplies one distinct logical
+CPU per compute thread. The best budget and affinity are hardware-dependent;
+see the measured profiles in [Performance](docs/PERFORMANCE.md).
 
 ### Native CUDA
 
@@ -104,6 +114,11 @@ cargo run --release --locked --offline -p inference-cli --features cuda -- serve
 The server loads one model and listens only on `127.0.0.1`. Applications can
 send text requests to `/v1/responses` and receive JSON or server-sent events.
 Explicit native sessions keep their token history and KV state between turns.
+The default preserves serial serving. Use `--max-active 4 --max-batch 4
+--max-retained 4` to opt into four active and retained slots and CUDA
+decode cohorts of up to four lanes, subject to admission memory checks.
+For concurrent CPU serving, use `--max-batch 1` and the selected compute-team
+budget.
 See [Local API](docs/API.md) for the supported contract, limitations and
 client configuration.
 
@@ -142,8 +157,9 @@ Single-file GGUF v3 with supported tensor encodings; text-only inference and
 plain conversation with the documented model profile. Context capacity is
 bounded by the verified implementation and KV budget (at most 4,096 tokens).
 Other chat templates, multimodal inputs, tool calling, complete provider API
-compatibility, multi-device placement, and concurrent-request batching are not
-implemented.
+compatibility, multi-device placement, and fused cross-request prefill are
+not implemented. Independent-sequence decode batching is limited to the
+verified single-device LFM3 CUDA profiles.
 
 ## License
 

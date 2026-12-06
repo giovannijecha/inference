@@ -13,6 +13,7 @@ pub(super) struct Response {
     pub status: u16,
     pub content_type: String,
     pub body: String,
+    pub queue_wait_us: Option<u64>,
 }
 
 impl Response {
@@ -95,14 +96,23 @@ pub(super) fn finish(mut stream: TcpStream) -> VerifyResult<Response> {
         .nth(1)
         .ok_or("missing HTTP status code")?
         .parse()?;
-    let content_type = lines
-        .find_map(|line| line.strip_prefix("Content-Type: "))
-        .ok_or("missing Content-Type")?
-        .to_owned();
+    let mut content_type = None;
+    let mut queue_wait_us = None;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("Content-Type") {
+                content_type = Some(value.trim().to_owned());
+            } else if name.eq_ignore_ascii_case("X-Inference-Queue-Wait-Us") {
+                queue_wait_us = Some(value.trim().parse()?);
+            }
+        }
+    }
+    let content_type = content_type.ok_or("missing Content-Type")?;
     Ok(Response {
         status,
         content_type,
         body: body.into(),
+        queue_wait_us,
     })
 }
 

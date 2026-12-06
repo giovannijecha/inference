@@ -31,6 +31,17 @@ Options for run, chat and serve:
   --device cpu|cuda[:index]
   --cuda-compute f32|q16
   --kernel scalar|avx2|avx2-batch|avx2-wide|vnni-precise|avx2-packed
+  --threads N          Explicit CPU compute budget, including the caller
+  --affinity A,B,...   Distinct logical CPU indices, one per thread
+
+Serve scheduling options (explicit, default serial):
+  --max-active N      Concurrent generations (1..8, default 1)
+  --max-batch N       CUDA decode lanes (1..8, default 1)
+  --max-retained N    Retained native sessions (1..8, default 2)
+  --max-pending N     Queued work (0..16, default 16 in concurrent mode)
+  --workspace-mib N   Host/device workspace reservation (default 4096 MiB)
+  --prefill-quantum N Maximum input IDs before yielding (concurrent mode)
+  --timing true|false Concurrent numeric-only phase telemetry (default false)
 
 Run uses raw text, without a chat template, and writes only the continuation.
 Chat uses the verified plain text template; enter messages, /reset or /exit.
@@ -75,7 +86,7 @@ fn dispatch(args: &[OsString]) -> Result<(), CliError> {
         [arg, model, input, options @ ..] if arg == "run" => {
             let input = prompt(input)?;
             let opts = Options::parse(options, Mode::Run)?;
-            let model = Model::load_on(model, opts.device)?;
+            let model = load_model(model, &opts)?;
             let context = opts
                 .context
                 .unwrap_or_else(|| 256.min(model.context_limit()));
@@ -84,7 +95,7 @@ fn dispatch(args: &[OsString]) -> Result<(), CliError> {
         }
         [arg, model, options @ ..] if arg == "chat" => {
             let opts = Options::parse(options, Mode::Chat)?;
-            let model = Model::load_on(model, opts.device)?;
+            let model = load_model(model, &opts)?;
             let context = opts.context.unwrap_or_else(|| model.context_limit());
             chat::run(
                 &model,
@@ -97,15 +108,16 @@ fn dispatch(args: &[OsString]) -> Result<(), CliError> {
         }
         [arg, model, options @ ..] if arg == "serve" => {
             let opts = Options::parse(options, Mode::Serve)?;
-            let model = Model::load_on(model, opts.device)?;
+            let model = load_model(model, &opts)?;
             let context = opts.context.unwrap_or_else(|| model.context_limit());
-            let mut service = Server::new(
+            let mut service = Server::with_scheduling(
                 &model,
                 ServerConfig {
                     model_id: opts.model_id.to_owned(),
                     context,
                     generation: opts.generation,
                 },
+                opts.scheduling,
             )?;
             let listener = server::bind(opts.port)?;
             writeln!(
@@ -120,6 +132,13 @@ fn dispatch(args: &[OsString]) -> Result<(), CliError> {
     }
     stdout.flush()?;
     Ok(())
+}
+
+fn load_model(path: &OsString, options: &Options<'_>) -> Result<Model, CliError> {
+    match &options.cpu_config {
+        Some(config) => Ok(Model::load_cpu(path, config.clone())?),
+        None => Ok(Model::load_on(path, options.device)?),
+    }
 }
 
 fn prompt(input: &OsStr) -> Result<&str, CliError> {

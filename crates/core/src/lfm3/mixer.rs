@@ -2,12 +2,14 @@
 
 use super::{
     config::{Config, LayerKind},
-    matrix, vector,
+    matrix,
+    rows::Rows,
+    vector,
 };
 use crate::{
     Result,
     gguf::Gguf,
-    ops::{Attention as AttentionBatch, LayerScratch, Ops, Sequence},
+    ops::{Attention as AttentionBatch, LayerScratch, Ops},
 };
 
 pub(super) struct Convolution<D: Ops> {
@@ -81,32 +83,32 @@ impl<D: Ops> Mixer<D> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn forward(
+    pub(super) fn forward<R: Rows<D>>(
         &self,
         d: &D,
-        memory: &mut State<D>,
+        rows: &mut R,
+        layer: usize,
         config: &Config,
-        sequence: Sequence<'_, D>,
         input: &D::Buffer,
         output: &mut D::Buffer,
         work: &mut Scratch<D>,
     ) -> Result<()> {
-        let batch = sequence.batch;
-        match (self, memory) {
-            (Self::Conv(op), State::Conv(history)) => {
-                d.project(&op.input, input, &mut work.layers.conv_in, batch.count)?;
-                d.short_conv(
-                    history,
-                    sequence,
-                    config.width,
+        match self {
+            Self::Conv(op) => {
+                rows.project(d, &op.input, input, &mut work.layers.conv_in)?;
+                rows.conv(
+                    d,
+                    layer,
+                    config,
                     &op.filter,
                     &mut work.layers.conv_in,
                     &mut work.layers.conv_out,
                 )?;
-                d.project(&op.output, &work.layers.conv_out, output, batch.count)
+                rows.project(d, &op.output, &work.layers.conv_out, output)
             }
-            (Self::Attention(op), State::Attention(cache)) => {
-                d.project_group(
+            Self::Attention(op) => {
+                rows.project_group(
+                    d,
                     [&op.q, &op.k, &op.v, &op.gate],
                     input,
                     [
@@ -115,17 +117,17 @@ impl<D: Ops> Mixer<D> {
                         &mut work.layers.v,
                         &mut work.layers.gates,
                     ],
-                    batch.count,
                 )?;
                 let rotations = if op.sliding {
                     &work.sliding_rotations
                 } else {
                     &work.global_rotations
                 };
-                d.attention(
-                    cache,
+                rows.attention(
+                    d,
+                    layer,
                     AttentionBatch {
-                        sequence,
+                        sequence: (),
                         heads: config.heads,
                         window: op.sliding.then_some(config.window),
                         epsilon: config.epsilon,
@@ -140,9 +142,8 @@ impl<D: Ops> Mixer<D> {
                         scores: &mut work.scores,
                     },
                 )?;
-                d.project(&op.output, &work.layers.attended, output, batch.count)
+                rows.project(d, &op.output, &work.layers.attended, output)
             }
-            _ => unreachable!("LFM3 state is constructed for the loaded layer order"),
         }
     }
 }
@@ -157,10 +158,31 @@ pub(super) struct Scratch<D: Ops> {
 
 impl<D: Ops> Scratch<D> {
     pub(super) fn new(d: &D, config: &Config, context: usize, size: usize) -> Result<Self> {
+        Self::with_scores(d, config, size, || {
+            d.attention_scratch(context, config.heads)
+        })
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(super) fn new_cohort(d: &D, config: &Config, context: usize, size: usize) -> Result<Self>
+    where
+        D: crate::ops::CohortOps,
+    {
+        Self::with_scores(d, config, size, || {
+            d.cohort_attention_scratch(context, config.heads, size)
+        })
+    }
+
+    fn with_scores(
+        d: &D,
+        config: &Config,
+        size: usize,
+        scores: impl FnOnce() -> Result<D::Buffer>,
+    ) -> Result<Self> {
         let rotary = || d.rotation_buffer(size * (config.heads.width / 2));
         Ok(Self {
             layers: d.layer_scratch(config.width, config.hidden, config.heads, size)?,
-            scores: d.attention_scratch(context, config.heads)?,
+            scores: scores()?,
             global_rotations: rotary()?,
             sliding_rotations: rotary()?,
         })

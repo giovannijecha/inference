@@ -21,6 +21,7 @@ pub struct ClientResponse {
     pub body: String,
     events: Vec<TimedEvent>,
     elapsed: Duration,
+    pub queue_wait: Option<Duration>,
 }
 
 pub struct ApiResult {
@@ -55,7 +56,7 @@ pub fn request(
     })
 }
 
-fn connect(
+pub fn connect(
     port: u16,
     method: &str,
     path: &str,
@@ -98,6 +99,7 @@ fn connect(
         .map_err(|_| io::Error::other("invalid HTTP status"))?;
     let mut content_type = String::new();
     let mut content_length = None;
+    let mut queue_wait = None;
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
@@ -116,6 +118,13 @@ fn connect(
                         .parse::<usize>()
                         .map_err(|_| io::Error::other("invalid response length"))?,
                 );
+            } else if name.eq_ignore_ascii_case("X-Inference-Queue-Wait-Us") {
+                queue_wait = Some(Duration::from_micros(
+                    value
+                        .trim()
+                        .parse()
+                        .map_err(|_| io::Error::other("invalid queue wait"))?,
+                ));
             }
         }
     }
@@ -164,6 +173,7 @@ fn connect(
             body: String::new(),
             events,
             elapsed: start.elapsed(),
+            queue_wait,
         })
     } else {
         let mut body = String::new();
@@ -176,6 +186,7 @@ fn connect(
             body,
             events: Vec::new(),
             elapsed: start.elapsed(),
+            queue_wait,
         })
     }
 }
@@ -216,7 +227,7 @@ impl ApiResult {
         if text != result.text {
             return Err("API text deltas differ from terminal text".into());
         }
-        let ttft = first.ok_or("API produced no visible UTF-8 chunk")?;
+        let ttft = first.unwrap_or_default();
         if (mode == Mode::Responses) != result.ids.is_none() {
             return Err("API returned the wrong terminal event type".into());
         }

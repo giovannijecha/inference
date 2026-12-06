@@ -1,11 +1,13 @@
 //! One text conversation over a loaded model and a persistent causal session.
 
 use crate::{
-    Error, Generation, GenerationEvent, GenerationOptions, Model, Result, Session, StopReason,
-    StreamEvent,
-    chat_template::ChatTemplate,
-    generation::{prepare, stream_generation},
+    Error, Generation, GenerationOptions, Model, Result, Session, StreamEvent,
+    chat_template::ChatTemplate, generation::prepare,
 };
+
+mod turn;
+use turn::Turn;
+pub use turn::TurnPhase;
 
 /// A token-native conversation. Completed turns, including their generated IDs
 /// and closing frames, stay in the same KV and convolution state. No history
@@ -18,6 +20,7 @@ pub struct Conversation<'a> {
     initial: Vec<u32>,
     closing: Vec<u32>,
     history: Vec<u32>,
+    active: Option<Turn>,
 }
 
 impl Model {
@@ -55,6 +58,7 @@ impl<'a> Conversation<'a> {
             initial,
             closing,
             history: Vec::new(),
+            active: None,
         })
     }
 
@@ -108,10 +112,29 @@ impl<'a> Conversation<'a> {
         options: GenerationOptions,
         mut observe: impl FnMut(StreamEvent<'_>) -> Result<()>,
     ) -> Result<Generation> {
+        self.start_turn(history, user, options)?;
+        loop {
+            if let Some(result) = self.advance_turn(usize::MAX, &mut observe)? {
+                return Ok(result);
+            }
+        }
+    }
+
+    /// Validate and frame a new turn without evaluating any model state.
+    /// Until the turn commits or is cancelled, no other turn may start.
+    pub fn start_turn(
+        &mut self,
+        history: &[(&str, &str)],
+        user: &str,
+        options: GenerationOptions,
+    ) -> Result<()> {
+        if self.active.is_some() {
+            return Err(Error::invalid("conversation already has an active turn"));
+        }
         let tokenizer = self.model.tokenizer();
         let session = self
             .session
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| Error::invalid("conversation has no live session; reset it"))?;
         session.check_state()?;
         if !history.is_empty() && (!self.history.is_empty() || session.position() != 0) {
@@ -149,51 +172,14 @@ impl<'a> Conversation<'a> {
             self.closing.len(),
             tokenizer.vocab_size(),
         )?;
-        let result = match stream_generation(
-            session,
-            tokenizer,
-            &prompt,
-            options.max_new_tokens,
-            sampler,
-            |event| {
-                if let StreamEvent::Generation(GenerationEvent::Token(id)) = event
-                    && tokenizer.token_bytes(id)?.is_none()
-                {
-                    return Err(Error::unsupported(format!(
-                        "plain chat cannot emit non-text token id {id}"
-                    )));
-                }
-                observe(event)
-            },
-        ) {
-            Ok(result) => result,
-            Err(error) => {
-                session.invalidate();
-                return Err(error);
-            }
-        };
-
-        // The token-limit path has one emitted ID not yet evaluated. Include
-        // it before the canonical end-of-turn marker, even on a capped reply.
-        let mut tail = Vec::with_capacity(self.closing.len() + 1);
-        if result.stop_reason == StopReason::TokenLimit {
-            tail.push(*result.tokens.last().expect("positive token budget"));
-        }
-        tail.extend_from_slice(&self.closing);
-        if let Err(error) = session.retain(&tail) {
-            session.invalidate();
-            return Err(error);
-        }
-        self.history.extend(prompt);
-        self.history.extend_from_slice(&result.tokens);
-        self.history.extend_from_slice(&self.closing);
-        debug_assert_eq!(self.history.len(), session.position());
-        Ok(result)
+        self.active = Some(Turn::new(prompt, options.max_new_tokens, sampler));
+        Ok(())
     }
 
     /// Discards the transcript, retaining the loaded weights, capacity and
     /// system message. Healthy idle CUDA workspace storage can be recycled.
     pub fn reset(&mut self) -> Result<()> {
+        self.active.take();
         self.session.take();
         self.history.clear();
         self.session = Some(self.model.session(self.context)?);

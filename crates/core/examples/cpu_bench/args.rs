@@ -1,9 +1,9 @@
 //! Fixed-workload comparison settings.
 
-use inference_core::{CpuKernel, CudaCompute, Device};
+use inference_core::{CpuConfig, CpuKernel, CudaCompute, Device};
 use std::{ffi::OsString, io, path::PathBuf};
 
-pub(super) const USAGE: &str = "Usage: cpu_bench <model.gguf> [--device cpu|cuda|cuda:N] [--cuda-compute f32|q16] [--cpu N|all] [--context N]\n  [--workload short|sliding | --prompts N,N --new-tokens N] [--repeat N]\n  [--cuda-warmups N] [--cuda-idle-ms N] [--kernel scalar|avx2|avx2-batch|avx2-wide|vnni-precise|avx2-packed]\n  [--reference /path/to/llama-server]\nDefaults: CPU 0, context 512, short (32,128 + 8), 3 repetitions, scalar kernel.\nSliding: 256,384 + 64 at context 512. CUDA requires the cuda feature.\nEach engine runs one 5+2-token warmup; CUDA also warms each full shape N times (default 1, range 1..=32).\n--cuda-idle-ms adds the same untimed idle interval before each engine load and each shape warmup (default 0, max 60000).\n--cpu all leaves host process affinity unchanged for both engines.";
+pub(super) const USAGE: &str = "Usage: cpu_bench <model.gguf> [--device cpu|cuda|cuda:N] [--cuda-compute f32|q16] [--cpu N|all] [--context N]\n  [--workload short|sliding | --prompts N,N --new-tokens N] [--repeat N]\n  [--cuda-warmups N] [--cuda-idle-ms N] [--kernel scalar|avx2|avx2-batch|avx2-wide|vnni-precise|avx2-packed]\n  [--threads N] [--affinity A,B,...] [--reference /path/to/llama-server]\nDefaults: CPU 0, context 512, short (32,128 + 8), 3 repetitions, scalar kernel.\nSliding: 256,384 + 64 at context 512. CUDA requires the cuda feature.\nEach engine runs one 5+2-token warmup; CUDA also warms each full shape N times (default 1, range 1..=32).\n--cuda-idle-ms adds the same untimed idle interval before each engine load and each shape warmup (default 0, max 60000).\n--cpu all leaves host process affinity unchanged for both engines. Multicore implies --cpu all.";
 
 pub(super) struct Args {
     pub model: PathBuf,
@@ -15,6 +15,8 @@ pub(super) struct Args {
     pub cuda_warmups: usize,
     pub cuda_idle_ms: usize,
     pub kernel: CpuKernel,
+    pub threads: Option<usize>,
+    pub affinity: Option<Vec<usize>>,
     pub cuda: Option<u32>,
     pub compute: CudaCompute,
     pub reference: Option<PathBuf>,
@@ -38,11 +40,14 @@ impl Args {
             cuda_warmups: 1,
             cuda_idle_ms: 0,
             kernel: CpuKernel::Scalar,
+            threads: None,
+            affinity: None,
             cuda: None,
             compute: CudaCompute::F32,
             reference: None,
         };
         let mut explicit_kernel = false;
+        let mut explicit_cpu = false;
         let mut explicit_compute = false;
         let mut explicit_warmups = false;
         let mut explicit_idle = false;
@@ -78,6 +83,7 @@ impl Args {
                     }
                 }
                 Some("--cpu") => {
+                    explicit_cpu = true;
                     parsed.cpu = if value == "all" {
                         None
                     } else {
@@ -119,12 +125,34 @@ impl Args {
                     explicit_kernel = true;
                     parsed.kernel = value.parse().map_err(invalid)?
                 }
+                Some("--threads") => parsed.threads = Some(parse(value)?),
+                Some("--affinity") => {
+                    parsed.affinity = Some(value.split(',').map(parse).collect::<io::Result<_>>()?)
+                }
                 Some("--workload") => workload = Some(value.to_owned()),
                 _ => return Err(invalid("unknown cpu_bench option")),
             }
         }
         if parsed.cuda.is_some() && explicit_kernel {
             return Err(invalid("--kernel applies only to CPU placement"));
+        }
+        if parsed.cuda.is_some() && (parsed.threads.is_some() || parsed.affinity.is_some()) {
+            return Err(invalid("CPU threads and affinity require CPU placement"));
+        }
+        if parsed.affinity.is_some() && parsed.threads.is_none() {
+            return Err(invalid("--affinity requires --threads"));
+        }
+        if parsed.threads == Some(0) {
+            return Err(invalid("CPU threads must be positive"));
+        }
+        if parsed.threads.is_some_and(|count| count > 1) {
+            if parsed.kernel != CpuKernel::Avx2Packed {
+                return Err(invalid("multicore CPU requires --kernel avx2-packed"));
+            }
+            if explicit_cpu && parsed.cpu.is_some() {
+                return Err(invalid("multicore CPU requires --cpu all"));
+            }
+            parsed.cpu = None;
         }
         if parsed.cuda.is_none() && explicit_compute {
             return Err(invalid("--cuda-compute applies only to CUDA placement"));
@@ -177,6 +205,14 @@ impl Args {
                 compute: self.compute,
             })
     }
+
+    pub(super) fn cpu_config(&self) -> Option<CpuConfig> {
+        self.threads.map(|threads| CpuConfig {
+            kernel: self.kernel,
+            threads,
+            affinity: self.affinity.clone(),
+        })
+    }
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -186,6 +222,27 @@ fn invalid(message: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multicore_keeps_legacy_cpu_pin_separate() {
+        let parse = |values: &[&str]| Args::parse(values.iter().map(OsString::from));
+        let args = parse(&[
+            "x.gguf",
+            "--kernel",
+            "avx2-packed",
+            "--threads",
+            "4",
+            "--affinity",
+            "2,4,6,8",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(args.cpu, None);
+        assert_eq!(args.cpu_config().unwrap().affinity, Some(vec![2, 4, 6, 8]));
+        assert!(parse(&["x.gguf", "--threads", "4", "--cpu", "0"]).is_err());
+        assert!(parse(&["x.gguf", "--affinity", "0,1"]).is_err());
+        assert!(parse(&["x.gguf", "--device", "cuda", "--threads", "2"]).is_err());
+    }
 
     #[test]
     fn bounds_real_prompt_plus_generation_against_capacity() {

@@ -16,26 +16,41 @@ impl Heads {
         dst: &mut [f32],
     ) {
         let width = self.width;
-        let stride = self.kv_width();
-        let scale = (width as f32).sqrt().recip();
-        let group = self.query / self.kv;
         for (head, (query, out)) in queries
             .chunks_exact(width)
             .zip(dst.chunks_exact_mut(width))
             .enumerate()
         {
-            let start = first * stride + (head / group) * width;
-            for (time, score) in scores.iter_mut().enumerate() {
-                let offset = start + time * stride;
-                *score = dot(query, &cache.keys[offset..offset + width]) * scale;
-            }
-            softmax(scores);
-            out.fill(0.0);
-            for (time, &prob) in scores.iter().enumerate() {
-                let offset = start + time * stride;
-                for (out, &value) in out.iter_mut().zip(&cache.values[offset..offset + width]) {
-                    *out += prob * value;
-                }
+            self.attend_head(cache, first, head, query, scores, out);
+        }
+    }
+
+    /// One independent head, retaining the serial dot and value reduction order.
+    #[inline(always)]
+    pub(crate) fn attend_head(
+        self,
+        cache: &KvCache,
+        first: usize,
+        head: usize,
+        query: &[f32],
+        scores: &mut [f32],
+        out: &mut [f32],
+    ) {
+        let width = self.width;
+        let stride = self.kv_width();
+        let scale = (width as f32).sqrt().recip();
+        let group = self.query / self.kv;
+        let start = first * stride + (head / group) * width;
+        for (time, score) in scores.iter_mut().enumerate() {
+            let offset = start + time * stride;
+            *score = dot(query, &cache.keys[offset..offset + width]) * scale;
+        }
+        softmax(scores);
+        out.fill(0.0);
+        for (time, &prob) in scores.iter().enumerate() {
+            let offset = start + time * stride;
+            for (out, &value) in out.iter_mut().zip(&cache.values[offset..offset + width]) {
+                *out += prob * value;
             }
         }
     }
@@ -59,6 +74,10 @@ impl KvCache {
         let offset = position * key.len();
         self.keys[offset..offset + key.len()].copy_from_slice(key);
         self.values[offset..offset + value.len()].copy_from_slice(value);
+    }
+
+    pub(crate) fn capacity(&self, stride: usize) -> usize {
+        self.keys.len() / stride
     }
 }
 

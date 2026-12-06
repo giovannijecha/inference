@@ -20,6 +20,8 @@
 mod args;
 #[path = "api_bench/client.rs"]
 mod client;
+#[path = "api_bench/concurrent.rs"]
+mod concurrent;
 #[path = "api_bench/measurement.rs"]
 mod measurement;
 
@@ -40,6 +42,9 @@ struct Round<'a> {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse(std::env::args().skip(1))?;
+    if args.concurrent {
+        return concurrent::run(&args);
+    }
     eprintln!(
         "model_path={} model_size_bytes={}",
         std::fs::canonicalize(&args.model)?.display(),

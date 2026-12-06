@@ -3,7 +3,7 @@
 #[path = "cpu_bench/os.rs"]
 mod os;
 
-use inference_core::{CpuKernel, CudaCompute, Device, Model};
+use inference_core::{CpuConfig, CpuKernel, CudaCompute, Device, Model};
 use std::{env, fs, io, path::Path};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -57,8 +57,14 @@ impl Oracle<'_> {
                 .zip(&control)
                 .map(|(actual, expected)| (actual - expected).abs())
                 .fold(0.0, f32::max);
+            let packed_bits_differ = self.kernel == "avx2-packed"
+                && logits
+                    .iter()
+                    .zip(&control)
+                    .any(|(actual, expected)| actual.to_bits() != expected.to_bits());
             if control.iter().any(|score| !score.is_finite())
                 || id != winner(&control)
+                || packed_bits_differ
                 || if self.cuda() {
                     // The explicit approximate profiles produce full logits
                     // for a separate, independently measured quality gate.
@@ -224,9 +230,9 @@ fn short(model: &Model, oracle: &Oracle<'_>) -> Result<()> {
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let [model, kernel, root] = args.as_slice() else {
+    let [model, kernel, root, rest @ ..] = args.as_slice() else {
         return Err(io::Error::other(
-            "usage: cpu_verify <LFM3.gguf> <cpu-kernel|cuda|cuda-q16> <oracle-dir>",
+            "usage: cpu_verify <LFM3.gguf> <cpu-kernel|cuda|cuda-q16> <oracle-dir> [--threads N] [--affinity A,B,...]",
         )
         .into());
     };
@@ -249,9 +255,50 @@ fn main() -> Result<()> {
     };
     let root = Path::new(root);
     fs::create_dir_all(root)?;
-    os::pin(0)?;
-    os::verify(std::process::id(), 0)?;
-    let model = Model::load_on(model, selection)?;
+    let mut threads = None;
+    let mut affinity = None;
+    let mut pairs = rest.chunks_exact(2);
+    for pair in &mut pairs {
+        let value = pair[1]
+            .to_str()
+            .ok_or_else(|| io::Error::other("CPU option must be UTF-8"))?;
+        match pair[0].to_str() {
+            Some("--threads") if threads.is_none() => threads = Some(value.parse::<usize>()?),
+            Some("--affinity") if affinity.is_none() => {
+                affinity = Some(
+                    value
+                        .split(',')
+                        .map(str::parse::<usize>)
+                        .collect::<std::result::Result<Vec<_>, _>>()?,
+                )
+            }
+            _ => return Err(io::Error::other("unknown or duplicate CPU option").into()),
+        }
+    }
+    if !pairs.remainder().is_empty()
+        || (affinity.is_some() && threads.is_none())
+        || (matches!(selection, Device::Cuda { .. }) && !rest.is_empty())
+    {
+        return Err(io::Error::other("invalid CPU thread or affinity options").into());
+    }
+    if threads.unwrap_or(1) == 1 {
+        os::pin(0)?;
+        os::verify(std::process::id(), 0)?;
+    }
+    let model = match threads {
+        Some(threads) => Model::load_cpu(
+            model,
+            CpuConfig {
+                kernel: match selection {
+                    Device::Cpu(kernel) => kernel,
+                    _ => unreachable!(),
+                },
+                threads,
+                affinity,
+            },
+        )?,
+        None => Model::load_on(model, selection)?,
+    };
     let oracle = Oracle { root, kernel };
     window(&model, &oracle)?;
     short(&model, &oracle)?;

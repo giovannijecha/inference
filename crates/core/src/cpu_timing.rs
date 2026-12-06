@@ -13,12 +13,15 @@ pub struct Projections {
     pub calls: u64,
     /// A subset of Q8 time, not an additional phase.
     pub activation_preparation: Duration,
+    /// CPU attention computation outside projection spans.
+    pub attention: Duration,
 }
 
 thread_local! {
     static TOTAL: Cell<Projections> = const { Cell::new(Projections {
         q8: Duration::ZERO, f32: Duration::ZERO, calls: 0,
         activation_preparation: Duration::ZERO,
+        attention: Duration::ZERO,
     }) };
 }
 
@@ -31,6 +34,14 @@ pub(crate) fn record_activation_preparation(elapsed: Duration) {
     TOTAL.with(|cell| {
         let mut stats = cell.get();
         stats.activation_preparation += elapsed;
+        cell.set(stats);
+    });
+}
+
+pub(crate) fn record_attention(elapsed: Duration) {
+    TOTAL.with(|cell| {
+        let mut stats = cell.get();
+        stats.attention += elapsed;
         cell.set(stats);
     });
 }

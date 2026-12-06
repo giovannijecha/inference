@@ -26,10 +26,10 @@ mod tokenizer;
 #[path = "../tests/support/mod.rs"]
 mod test_support;
 
-pub use conversation::Conversation;
-pub use cpu::CpuKernel;
+pub use conversation::{Conversation, TurnPhase};
+pub use cpu::{CpuConfig, CpuKernel};
 pub use generation::{Generation, GenerationEvent, GenerationOptions, StopReason, StreamEvent};
-pub use runtime::{Model, Session};
+pub use runtime::{DecodeMode, DecodeStep, Model, Session, WorkspaceMemory};
 pub use sampling::SamplingOptions;
 pub use tokenizer::Tokenizer;
 

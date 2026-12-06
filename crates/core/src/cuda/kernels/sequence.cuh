@@ -3,6 +3,19 @@
 #include "common.cuh"
 #include "quantized_pack.cuh"
 
+DEVICE float short_conv_step(float *history, const float *filter, float *packed,
+                             u32 width, u32 taps, u32 position, u32 channel) {
+    const float input = packed[channel] * packed[channel + 2 * width];
+    packed[channel] = input;
+    history[(position % taps) * width + channel] = input;
+    float sum = 0.0f;
+    for (u32 tap = 0; tap < taps; ++tap) {
+        const u32 time = (position + 1 + tap) % taps;
+        sum += filter[channel * taps + tap] * history[time * width + channel];
+    }
+    return sum * packed[channel + width];
+}
+
 KERNEL void short_conv(float *history, const float *filter, float *packed,
                        float *out, u32 width, u32 taps, const u32 *cursor, u32 count,
                        u8 *digits, float *scales, u32 *flags) {
@@ -10,16 +23,8 @@ KERNEL void short_conv(float *history, const float *filter, float *packed,
     if (channel >= width) return;
     for (u32 i = 0; i < count; ++i) {
         const u32 position = cursor[0] + i;
-        const u32 base = i * 3 * width + channel;
-        const float input = packed[base] * packed[base + 2 * width];
-        packed[base] = input;
-        history[(position % taps) * width + channel] = input;
-        float sum = 0.0f;
-        for (u32 tap = 0; tap < taps; ++tap) {
-            const u32 time = (position + 1 + tap) % taps;
-            sum += filter[channel * taps + tap] * history[time * width + channel];
-        }
-        const float value = sum * packed[base + width];
+        const float value = short_conv_step(history, filter, packed + i * 3 * width,
+                                            width, taps, position, channel);
         out[i * width + channel] = value;
         if (digits != nullptr) qpack_store_vector(value, channel, digits, scales, flags);
     }
@@ -128,16 +133,14 @@ DEVICE const float *attention_row(const float *batch, const float *history,
 template<u32 ScoreCapacity>
 DEVICE void attention_impl(const float *q, const float *k, const float *v,
                       const float *keys, const float *values,
-                      const float *gates, float *out, const u32 *cursor,
+                      const float *gates, float *out, u32 row_index, u32 position, u32 begin,
                       u32 query, u32 kv, u32 width, u32 window,
                       u32 capacity, u32 ring_mask, u8 *digits, float *scales, u32 *flags) {
     SHARED float scores[ScoreCapacity];
     SHARED float reduction[32];
-    const u32 i = block_x();
-    const u32 token = i / query;
+    const u32 i = row_index;
     const u32 head = i % query;
     const u32 kv_head = head / (query / kv);
-    const u32 position = cursor[0] + token;
     const u32 first = window != 0 && position + 1 > window ? position + 1 - window : 0;
     const u32 length = position + 1 - first;
     const u32 stride = kv * width;
@@ -146,7 +149,7 @@ DEVICE void attention_impl(const float *q, const float *k, const float *v,
     const float *row = q + i * width;
     const float scale = 1.0f / root(static_cast<float>(width));
     for (u32 t = warp; t < length; t += block_size() / 32) {
-        const float *key = attention_row(k, keys, first + t, cursor[0],
+        const float *key = attention_row(k, keys, first + t, begin,
                                          stride, kv_head, width, window, capacity, ring_mask);
         float dot = 0.0f;
         for (u32 d = lane; d < width; d += 32)
@@ -173,7 +176,7 @@ DEVICE void attention_impl(const float *q, const float *k, const float *v,
     for (u32 d = thread_x(); d < width; d += block_size()) {
         float sum = 0.0f;
         for (u32 t = 0; t < length; ++t)
-            sum += scores[t] * attention_row(v, values, first + t, cursor[0],
+            sum += scores[t] * attention_row(v, values, first + t, begin,
                                               stride, kv_head, width, window,
                                               capacity, ring_mask)[d];
         const float value = sum * gate;
@@ -189,7 +192,8 @@ KERNEL void attention(const float *q, const float *k, const float *v,
                       const float *gates, float *out, const u32 *cursor,
                       u32 query, u32 kv, u32 width, u32 window,
                       u32 capacity, u32 ring_mask, u8 *digits, float *scales, u32 *flags) {
-    attention_impl<1024>(q, k, v, keys, values, gates, out, cursor, query, kv,
+    attention_impl<1024>(q, k, v, keys, values, gates, out, block_x(),
+                         cursor[0] + block_x() / query, cursor[0], query, kv,
                          width, window, capacity, ring_mask, digits, scales, flags);
 }
 
@@ -198,7 +202,8 @@ KERNEL void attention_long(const float *q, const float *k, const float *v,
                            const float *gates, float *out, const u32 *cursor,
                            u32 query, u32 kv, u32 width, u32 window,
                            u32 capacity, u32 ring_mask, u8 *digits, float *scales, u32 *flags) {
-    attention_impl<INFERENCE_MAX_CONTEXT_TOKENS>(q, k, v, keys, values, gates, out, cursor,
+    attention_impl<INFERENCE_MAX_CONTEXT_TOKENS>(q, k, v, keys, values, gates, out,
+                         block_x(), cursor[0] + block_x() / query, cursor[0],
                          query, kv, width, window, capacity, ring_mask, digits, scales, flags);
 }
 
@@ -207,18 +212,15 @@ KERNEL void attention_long(const float *q, const float *k, const float *v,
 // is read, and the chunk grid is stable across captured decode positions.
 template<bool Wide>
 DEVICE void attention_partial_impl(const float *q, const float *keys, const float *values,
-                              float *partials, const u32 *cursor,
+                              float *partials, u32 head, u32 chunk, u32 position,
                               u32 query, u32 kv, u32 width, u32 window,
                               u32 capacity, u32 ring_mask, u32 chunks) {
     SHARED float scores[64];
     SHARED float reduction[32];
     SHARED float value_partial[Wide ? 256 : 1];
-    const u32 head = block_x() / chunks;
-    const u32 chunk = block_x() % chunks;
-    const u32 position = cursor[0];
     const u32 first = window != 0 && position + 1 > window ? position + 1 - window : 0;
     const u32 start = first + chunk * 64;
-    float *partial = partials + block_x() * (width + 2);
+    float *partial = partials + (head * chunks + chunk) * (width + 2);
     if (start > position) {
         if (thread_x() == 0) {
             partial[0] = negative_infinity();
@@ -304,7 +306,8 @@ KERNEL void attention_partial(const float *q, const float *keys, const float *va
                               float *partials, const u32 *cursor,
                               u32 query, u32 kv, u32 width, u32 window,
                               u32 capacity, u32 ring_mask, u32 chunks) {
-    attention_partial_impl<false>(q, keys, values, partials, cursor,
+    attention_partial_impl<false>(q, keys, values, partials,
+                                  block_x() / chunks, block_x() % chunks, cursor[0],
                                   query, kv, width, window, capacity, ring_mask, chunks);
 }
 
@@ -313,7 +316,8 @@ KERNEL void attention_partial128(const float *q, const float *keys, const float 
                                 float *partials, const u32 *cursor,
                                 u32 query, u32 kv, u32 width, u32 window,
                                 u32 capacity, u32 ring_mask, u32 chunks) {
-    attention_partial_impl<true>(q, keys, values, partials, cursor,
+    attention_partial_impl<true>(q, keys, values, partials,
+                                 block_x() / chunks, block_x() % chunks, cursor[0],
                                  query, kv, width, window, capacity, ring_mask, chunks);
 }
 
@@ -370,12 +374,11 @@ KERNEL void attention_merge(const float *partials, const float *gates, float *ou
 
 // A 4,096-token global cache has 64 independent 64-token chunks. Reduce
 // across the block rather than reading beyond the short single-warp layout.
-KERNEL void attention_merge_long(const float *partials, const float *gates, float *out,
-                            u32 width, u32 chunks, u8 *digits, float *scales, u32 *flags) {
+DEVICE void attention_merge_long_impl(const float *partials, const float *gates, float *out,
+                            u32 head, u32 width, u32 chunks, u8 *digits, float *scales, u32 *flags) {
     static_assert((INFERENCE_MAX_CONTEXT_TOKENS + 63) / 64 <= 128, "long merge needs a larger block");
     SHARED float weights[(INFERENCE_MAX_CONTEXT_TOKENS + 63) / 64];
     SHARED float reduction[32];
-    const u32 head = block_x();
     const u32 c = thread_x();
     const float *base = partials + head * chunks * (width + 2);
     const float *p = base + (c < chunks ? c : 0) * (width + 2);
@@ -385,4 +388,10 @@ KERNEL void attention_merge_long(const float *partials, const float *gates, floa
     if (c < chunks) weights[c] = factor;
     const float denominator = reduce_sum(factor * total, reduction);
     merge_attention_values(base, weights, gates, out, denominator, head, width, chunks, digits, scales, flags);
+}
+
+KERNEL void attention_merge_long(const float *partials, const float *gates, float *out,
+                            u32 width, u32 chunks, u8 *digits, float *scales, u32 *flags) {
+    attention_merge_long_impl(partials, gates, out, block_x(), width, chunks,
+                              digits, scales, flags);
 }

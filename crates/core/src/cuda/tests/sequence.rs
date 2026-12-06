@@ -5,7 +5,7 @@ use super::*;
 fn causal_convolution_preserves_history_across_batches() {
     let d = gpu();
     let _guard = d.enter().unwrap();
-    let c = Cpu(CpuKernel::Scalar);
+    let c = Cpu::serial(CpuKernel::Scalar);
     let width = 35;
     let taps = 7;
     let filter = values(width * taps, 8);
@@ -184,7 +184,7 @@ fn shared_attention_never_uses_masked_nonfinite_keys_or_values() {
 fn verify_attention(h: Heads, cases: &[(usize, Option<usize>, &[usize])]) {
     let d = gpu();
     let _guard = d.enter().unwrap();
-    let c = Cpu(CpuKernel::Scalar);
+    let c = Cpu::serial(CpuKernel::Scalar);
     let q_norm = values(h.width, 5);
     let k_norm = values(h.width, 6);
     let frequencies: Vec<_> = (0..h.width / 2).map(|i| 0.9_f32.powi(i as i32)).collect();
