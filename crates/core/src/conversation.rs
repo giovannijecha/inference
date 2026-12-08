@@ -9,9 +9,8 @@ mod turn;
 use turn::Turn;
 pub use turn::TurnPhase;
 
-/// A token-native conversation. Completed turns, including their generated IDs
-/// and closing frames, stay in the same KV and convolution state. No history
-/// is silently truncated or re-tokenized.
+/// A token-native conversation. LFM3 retains completed turns in causal state;
+/// Mellum reframes history when its verified template removes prior thinking.
 pub struct Conversation<'a> {
     model: &'a Model,
     template: &'a ChatTemplate,
@@ -20,6 +19,7 @@ pub struct Conversation<'a> {
     initial: Vec<u32>,
     closing: Vec<u32>,
     history: Vec<u32>,
+    turns: Vec<(String, String)>,
     active: Option<Turn>,
 }
 
@@ -58,6 +58,7 @@ impl<'a> Conversation<'a> {
             initial,
             closing,
             history: Vec::new(),
+            turns: Vec::new(),
             active: None,
         })
     }
@@ -67,10 +68,16 @@ impl<'a> Conversation<'a> {
         &self.history
     }
 
-    /// Number of committed transcript tokens. In a valid conversation this
-    /// equals the live session position. Rejected requests do not change it.
+    /// Number of committed transcript tokens. In a valid idle conversation
+    /// this equals the live session position. Rejected requests do not change it.
     pub fn position(&self) -> usize {
         self.history.len()
+    }
+
+    /// Committed prefix reused by the active turn after canonical framing.
+    /// A replay that changes prior reasoning may reuse only part of history.
+    pub fn turn_cached_tokens(&self) -> usize {
+        self.active.as_ref().map_or(0, |turn| turn.cached_tokens())
     }
 
     pub fn capacity(&self) -> usize {
@@ -142,37 +149,86 @@ impl<'a> Conversation<'a> {
                 "text history requires a fresh empty conversation; reset it",
             ));
         }
-        let mut prompt = if self.history.is_empty() {
+        let replay = self.template.requires_replay()
+            && self
+                .turns
+                .iter()
+                .any(|(_, answer)| self.template.historical_assistant(answer) != answer);
+        let available = if replay {
+            self.context
+        } else {
+            session.remaining()
+        };
+        let mut prior = if self.template.requires_replay() {
+            self.turns.clone()
+        } else {
+            Vec::new()
+        };
+        prior.extend(history.iter().map(|&(u, a)| (u.to_owned(), a.to_owned())));
+        if self.template.requires_replay() {
+            for (_, answer) in &mut prior {
+                *answer = self.template.historical_assistant(answer).to_owned();
+            }
+        }
+        let mut prompt = if self.history.is_empty() || replay {
             self.initial.clone()
         } else {
             Vec::new()
         };
-        for &(prior_user, prior_assistant) in history {
-            append_bounded(
-                &mut prompt,
-                self.template.turn(tokenizer, prior_user)?,
-                session.remaining(),
-            )?;
-            append_bounded(
-                &mut prompt,
-                tokenizer.encode(prior_assistant)?,
-                session.remaining(),
-            )?;
-            append_bounded(&mut prompt, self.closing.clone(), session.remaining())?;
+        if self.history.is_empty() || replay {
+            for (prior_user, prior_assistant) in &prior {
+                append_bounded(
+                    &mut prompt,
+                    self.template.turn(tokenizer, prior_user)?,
+                    available,
+                )?;
+                append_bounded(&mut prompt, tokenizer.encode(prior_assistant)?, available)?;
+                append_bounded(&mut prompt, self.closing.clone(), available)?;
+            }
         }
-        append_bounded(
-            &mut prompt,
-            self.template.turn(tokenizer, user)?,
-            session.remaining(),
-        )?;
+        append_bounded(&mut prompt, self.template.turn(tokenizer, user)?, available)?;
         let sampler = prepare(
             prompt.len(),
             options,
-            session.remaining(),
+            available,
             self.closing.len(),
             tokenizer.vocab_size(),
         )?;
-        self.active = Some(Turn::new(prompt, options.max_new_tokens, sampler));
+        self.model.check_sampler(&sampler)?;
+        let cached = if replay {
+            let prefix = self
+                .history
+                .iter()
+                .zip(&prompt)
+                .take_while(|(old, new)| old == new)
+                .count();
+            match self
+                .session
+                .as_mut()
+                .expect("live session")
+                .rewind_mellum(prefix)?
+            {
+                Some(reused) => reused,
+                None => {
+                    self.session = Some(self.model.session(self.context)?);
+                    0
+                }
+            }
+        } else {
+            self.history.len()
+        };
+        if replay {
+            prompt.drain(..cached);
+        }
+        self.active = Some(Turn::new(
+            prompt,
+            options.max_new_tokens,
+            sampler,
+            user.to_owned(),
+            prior,
+            replay,
+            cached,
+        ));
         Ok(())
     }
 
@@ -182,6 +238,7 @@ impl<'a> Conversation<'a> {
         self.active.take();
         self.session.take();
         self.history.clear();
+        self.turns.clear();
         self.session = Some(self.model.session(self.context)?);
         Ok(())
     }
@@ -201,5 +258,7 @@ fn append_bounded(prompt: &mut Vec<u32>, piece: Vec<u32>, limit: usize) -> Resul
     Ok(())
 }
 
+#[cfg(test)]
+mod real_cache;
 #[cfg(test)]
 mod tests;

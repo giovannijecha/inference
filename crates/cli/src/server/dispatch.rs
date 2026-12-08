@@ -179,8 +179,9 @@ impl<'a> Server<'a> {
                 Ok(Prepared::json(
                     200,
                     format!(
-                        "{{\"status\":\"ok\",\"model\":{},\"context\":{},\"sessions\":{},\"session_limit\":{},\"capabilities\":[\"text\"]{extra}}}",
+                        "{{\"status\":\"ok\",\"model\":{},\"placement\":{},\"context\":{},\"sessions\":{},\"session_limit\":{},\"capabilities\":[\"text\"]{extra}}}",
                         json::quote(&self.config.model_id),
+                        json::quote(self.model.placement()),
                         self.config.context,
                         self.sessions.len(),
                         self.scheduling.max_retained
@@ -328,7 +329,7 @@ impl<'a> Server<'a> {
                 }
                 let kind = ReplyKind::Native {
                     id: id.clone(),
-                    cached: conversation.position(),
+                    cached: conversation.turn_cached_tokens(),
                     capacity: conversation.capacity(),
                 };
                 Ok(Prepared::Generation(Box::new(GenerationJob {

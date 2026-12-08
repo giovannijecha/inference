@@ -254,6 +254,100 @@ fn text_history_uses_plain_frames_and_matches_the_same_native_prompt() {
 }
 
 #[test]
+fn mellum_replays_historical_answers_before_a_new_turn() {
+    let (_file, model) = load(Some(u32::from(b'!')));
+    let tokenizer = model.tokenizer();
+    let template = ChatTemplate::synthetic_mellum(tokenizer);
+    let mut conversation = Conversation::new(&model, &template, 256, Some("Guide")).unwrap();
+    let prior = "<think>\nprivate reasoning\n</think>\n\nAnswer";
+    let first = conversation
+        .reply_with_history(&[("Old", prior)], "New", options(1), |_| Ok(()))
+        .unwrap();
+    let mut expected = template.initial(tokenizer, Some("Guide")).unwrap();
+    expected.extend(template.turn(tokenizer, "Old").unwrap());
+    expected.extend(tokenizer.encode("Answer").unwrap());
+    expected.extend(template.finish(tokenizer).unwrap());
+    expected.extend(template.turn(tokenizer, "New").unwrap());
+    assert_eq!(first.input_tokens, expected.len());
+    expected.extend_from_slice(&first.tokens);
+    expected.extend(template.finish(tokenizer).unwrap());
+    assert_eq!(conversation.history(), expected);
+
+    let second = conversation.reply("Next", options(1), |_| Ok(())).unwrap();
+    let suffix = template.turn(tokenizer, "Next").unwrap();
+    assert_eq!(second.input_tokens, suffix.len());
+    expected.extend(suffix);
+    expected.extend_from_slice(&second.tokens);
+    expected.extend(template.finish(tokenizer).unwrap());
+    assert_eq!(conversation.history(), expected);
+    assert_eq!(
+        conversation.session.as_ref().unwrap().position(),
+        expected.len()
+    );
+}
+
+#[test]
+fn mellum_template_replays_on_a_non_mellum_fixture() {
+    let (_file, model) = load(Some(u32::from(b'!')));
+    let tokenizer = model.tokenizer();
+    let template = ChatTemplate::synthetic_mellum(tokenizer);
+    let mut conversation = Conversation::new(&model, &template, 256, None).unwrap();
+    let reasoning = "<think>\nprivate reasoning\n</think>\n\nAnswer";
+    let mut prior = template.turn(tokenizer, "Old").unwrap();
+    prior.extend(tokenizer.encode(reasoning).unwrap());
+    prior.extend(template.finish(tokenizer).unwrap());
+    conversation
+        .session
+        .as_mut()
+        .unwrap()
+        .prefill(&prior)
+        .unwrap();
+    conversation.history = prior;
+    conversation.turns.push(("Old".into(), reasoning.into()));
+    let unchanged = conversation.history.clone();
+    assert!(conversation.reply("New", options(256), |_| Ok(())).is_err());
+    assert_eq!(conversation.history(), unchanged);
+    assert_eq!(
+        conversation.session.as_ref().unwrap().position(),
+        unchanged.len()
+    );
+
+    let mut expected = template.turn(tokenizer, "Old").unwrap();
+    expected.extend(tokenizer.encode("Answer").unwrap());
+    expected.extend(template.finish(tokenizer).unwrap());
+    expected.extend(template.turn(tokenizer, "New").unwrap());
+    conversation.start_turn(&[], "New", options(1)).unwrap();
+    // The fixture uses an LFM3 forward with a synthetic Mellum template.
+    // Only the real Mellum forward may rewind its KV state.
+    assert_eq!(conversation.turn_cached_tokens(), 0);
+    assert_eq!(conversation.session.as_ref().unwrap().position(), 0);
+    assert_eq!(conversation.history(), unchanged);
+    let first = loop {
+        if let Some(result) = conversation.advance_turn(usize::MAX, |_| Ok(())).unwrap() {
+            break result;
+        }
+    };
+    assert_eq!(first.input_tokens, expected.len());
+    expected.extend_from_slice(&first.tokens);
+    expected.extend(template.finish(tokenizer).unwrap());
+    assert_eq!(conversation.history(), expected);
+
+    let suffix = template.turn(tokenizer, "Next").unwrap();
+    let second = conversation.reply("Next", options(1), |_| Ok(())).unwrap();
+    assert_eq!(second.input_tokens, suffix.len());
+    expected.extend(suffix);
+    expected.extend_from_slice(&second.tokens);
+    expected.extend(template.finish(tokenizer).unwrap());
+    assert_eq!(conversation.history(), expected);
+    let mut fresh = model.session(256).unwrap();
+    fresh.prefill(&expected).unwrap();
+    let next = u32::from(b'Z');
+    let replayed = fresh.step(next).unwrap();
+    let cached = conversation.session.as_mut().unwrap().step(next).unwrap();
+    assert_eq!(cached, replayed);
+}
+
+#[test]
 fn text_history_preflight_rejects_overflow_and_replay_on_live_state() {
     let (_file, model) = load(Some(u32::from(b'!')));
     let template = ChatTemplate::from_tokenizer(model.tokenizer()).unwrap();

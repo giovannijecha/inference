@@ -1,11 +1,6 @@
 //! One bounded, persistent compute team shared by a loaded CPU model.
 
-use super::{
-    KvCache,
-    affinity::Guard,
-    avx2_packed,
-    packed::{LANES, Packed},
-};
+use super::{KvCache, affinity::Guard, packed::LANES};
 use crate::{Error, Result, ops::Heads};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
@@ -13,51 +8,31 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-#[derive(Clone, Copy)]
-struct Job {
-    packed: *const Packed,
-    input: *const f32,
-    output: *mut f32,
-    panel: *const [f32; LANES],
-    panel_len: usize,
-    count: usize,
-    first: usize,
-    end: usize,
-}
+#[cfg(test)]
+mod pair_tests;
+mod projection;
+use super::attention::{History, Tail, gate};
+use projection::Job;
 
-// SAFETY: dispatch serializes jobs, partitions output rows, and waits for every
-// worker before the borrowed matrix, input, panel, or output can be released.
-unsafe impl Send for Job {}
-
-impl Job {
-    unsafe fn run(self, scratch: &mut Vec<[f32; LANES]>) {
-        // SAFETY: Team::project establishes all pointer lifetimes and shapes.
-        let packed = unsafe { &*self.packed };
-        if self.count == 1 {
-            let input = unsafe { std::slice::from_raw_parts(self.input, packed.columns()) };
-            unsafe {
-                avx2_packed::project_decode_groups(packed, input, self.output, self.first, self.end)
-            };
-        } else {
-            let panel = unsafe { std::slice::from_raw_parts(self.panel, self.panel_len) };
-            unsafe {
-                avx2_packed::project_prefill_groups(
-                    packed,
-                    panel,
-                    self.count,
-                    self.output,
-                    self.first,
-                    self.end,
-                    scratch,
-                )
-            };
+// Adjacent projections often start as soon as the preceding workers finish.
+// Check briefly for that handoff, then let an idle worker sleep normally.
+fn receive<T>(channel: &mpsc::Receiver<T>) -> std::result::Result<T, mpsc::RecvError> {
+    for _ in 0..96 {
+        match channel.try_recv() {
+            Ok(value) => return Ok(value),
+            Err(mpsc::TryRecvError::Disconnected) => return Err(mpsc::RecvError),
+            Err(mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
         }
     }
+    channel.recv()
 }
 
 #[derive(Clone, Copy)]
 struct AttentionJob {
     cache: *const KvCache,
+    tail_keys: *const f32,
+    tail_values: *const f32,
+    tail_len: usize,
     query: *const f32,
     gates: *const f32,
     output: *mut f32,
@@ -66,6 +41,8 @@ struct AttentionJob {
     window: Option<usize>,
     first_task: usize,
     end_task: usize,
+    #[cfg(test)]
+    pair: bool,
 }
 
 // SAFETY: Team::attend partitions complete output heads and drains every job
@@ -76,8 +53,60 @@ impl AttentionJob {
     unsafe fn run(self, scores: &mut Vec<f32>) {
         // SAFETY: all pointers and positions were checked in Team::attend.
         let cache = unsafe { &*self.cache };
+        let tail = (self.tail_len != 0).then(|| Tail {
+            start: self.start,
+            keys: unsafe { std::slice::from_raw_parts(self.tail_keys, self.tail_len) },
+            values: unsafe { std::slice::from_raw_parts(self.tail_values, self.tail_len) },
+        });
+        let history = History { cache, tail };
         let h = self.heads;
         for task in self.first_task..self.end_task {
+            #[cfg(all(test, target_arch = "x86_64"))]
+            if self.pair {
+                let pairs = h.query / 2;
+                let token = task / pairs;
+                let head = task % pairs * 2;
+                let position = self.start + token;
+                let first = self
+                    .window
+                    .map_or(0, |window| (position + 1).saturating_sub(window));
+                let len = position + 1 - first;
+                scores.resize(2 * len, 0.0);
+                let (scores_left, scores_right) = scores.split_at_mut(len);
+                let offset = (token * h.query + head) * h.width;
+                let queries = [
+                    unsafe { std::slice::from_raw_parts(self.query.add(offset), h.width) },
+                    unsafe {
+                        std::slice::from_raw_parts(self.query.add(offset + h.width), h.width)
+                    },
+                ];
+                let outputs = [
+                    unsafe { std::slice::from_raw_parts_mut(self.output.add(offset), h.width) },
+                    unsafe {
+                        std::slice::from_raw_parts_mut(self.output.add(offset + h.width), h.width)
+                    },
+                ];
+                h.attend_pair(
+                    history,
+                    first,
+                    head,
+                    queries,
+                    [scores_left, scores_right],
+                    outputs,
+                );
+                if !self.gates.is_null() {
+                    let output =
+                        unsafe { std::slice::from_raw_parts_mut(self.output.add(offset), h.width) };
+                    gate(output, unsafe { *self.gates.add(token * h.query + head) });
+                    let output = unsafe {
+                        std::slice::from_raw_parts_mut(self.output.add(offset + h.width), h.width)
+                    };
+                    gate(output, unsafe {
+                        *self.gates.add(token * h.query + head + 1)
+                    });
+                }
+                continue;
+            }
             let token = task / h.query;
             let head = task % h.query;
             let position = self.start + token;
@@ -90,11 +119,9 @@ impl AttentionJob {
             let query = unsafe { std::slice::from_raw_parts(self.query.add(offset), h.width) };
             let output =
                 unsafe { std::slice::from_raw_parts_mut(self.output.add(offset), h.width) };
-            h.attend_head(cache, first, head, query, scores, output);
-            let gate = unsafe { *self.gates.add(task) };
-            let scale = (1.0 + (-gate).exp()).recip();
-            for value in output {
-                *value *= scale;
+            h.attend_head(history, first, head, query, scores, output);
+            if !self.gates.is_null() {
+                gate(output, unsafe { *self.gates.add(task) });
             }
         }
     }
@@ -176,7 +203,7 @@ impl Team {
                     let _pin = pin.expect("reported successful affinity");
                     let mut scratch = Vec::new();
                     let mut scores = Vec::new();
-                    while let Ok(command) = commands.recv() {
+                    while let Ok(command) = receive(&commands) {
                         match command {
                             Command::Stop => break,
                             Command::Project(job) => {
@@ -231,80 +258,6 @@ impl Team {
         })
     }
 
-    pub(super) fn project(&self, packed: &Packed, input: &[f32], output: &mut [f32]) -> Result<()> {
-        let count = input.len() / packed.columns();
-        let groups = packed.rows.div_ceil(LANES);
-        let mut state = self
-            .dispatch
-            .lock()
-            .map_err(|_| Error::invalid("CPU team lock poisoned"))?;
-        if state.failed {
-            return Err(Error::invalid("CPU team failed in an earlier projection"));
-        }
-        if packed.exact_only || groups < self.threads * 4 {
-            // SAFETY: model loading checked features and all matrix shapes.
-            unsafe { avx2_packed::project(packed, input, output) };
-            return Ok(());
-        }
-        if count > 1 {
-            let columns = packed.columns();
-            #[cfg(feature = "cpu-timing")]
-            let started = std::time::Instant::now();
-            state
-                .panel
-                .resize(count.div_ceil(LANES) * columns, [0.0; LANES]);
-            avx2_packed::prepare(input, columns, &mut state.panel);
-            #[cfg(feature = "cpu-timing")]
-            crate::cpu_timing::record_activation_preparation(started.elapsed());
-        }
-        let base = Job {
-            packed,
-            input: input.as_ptr(),
-            output: output.as_mut_ptr(),
-            panel: state.panel.as_ptr(),
-            panel_len: state.panel.len(),
-            count,
-            first: 0,
-            end: 0,
-        };
-        let mut sent = 0;
-        let mut failed = false;
-        for (index, worker) in state.workers.iter().enumerate() {
-            let job = Job {
-                first: groups * index / self.threads,
-                end: groups * (index + 1) / self.threads,
-                ..base
-            };
-            if worker.send.send(Command::Project(job)).is_err() {
-                failed = true;
-                break;
-            }
-            sent += 1;
-        }
-        if !failed {
-            let job = Job {
-                first: groups * (self.threads - 1) / self.threads,
-                end: groups,
-                ..base
-            };
-            // Catch caller-side panic too: borrowed buffers remain alive while
-            // every already dispatched worker is acknowledged below.
-            if catch_unwind(AssertUnwindSafe(|| unsafe { job.run(&mut state.scratch) })).is_err() {
-                failed = true;
-            }
-        }
-        for worker in state.workers.iter().take(sent) {
-            if !matches!(worker.done.recv(), Ok(Ok(()))) {
-                failed = true;
-            }
-        }
-        if failed {
-            state.failed = true;
-            return Err(Error::invalid("CPU worker projection failed"));
-        }
-        Ok(())
-    }
-
     pub(super) fn should_attend(&self, start: usize, count: usize, heads: Heads) -> bool {
         start.saturating_add(count) >= 512 && count.saturating_mul(heads.query) >= 4
     }
@@ -312,13 +265,13 @@ impl Team {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn attend(
         &self,
-        cache: &KvCache,
+        history: History<'_>,
         heads: Heads,
         start: usize,
         count: usize,
         window: Option<usize>,
         query: &[f32],
-        gates: &[f32],
+        gates: Option<&[f32]>,
         output: &mut [f32],
     ) -> Result<()> {
         if heads.query == 0
@@ -333,19 +286,22 @@ impl Team {
             .kv
             .checked_mul(heads.width)
             .ok_or_else(|| Error::invalid("CPU attention KV width overflow"))?;
-        let tasks = count
+        let total_heads = count
             .checked_mul(heads.query)
             .ok_or_else(|| Error::invalid("CPU attention task count overflow"))?;
-        let values = tasks
+        let values = total_heads
             .checked_mul(heads.width)
             .ok_or_else(|| Error::invalid("CPU attention output width overflow"))?;
-        if tasks == 0
-            || start
-                .checked_add(count)
-                .is_none_or(|end| end > cache.capacity(stride))
+        if total_heads == 0
+            || start.checked_add(count).is_none()
+            || history.tail.is_some_and(|tail| {
+                tail.start != start
+                    || count.checked_mul(stride) != Some(tail.keys.len())
+                    || tail.keys.len() != tail.values.len()
+            })
             || query.len() != values
             || output.len() != values
-            || gates.len() != tasks
+            || gates.is_some_and(|gates| gates.len() != total_heads)
         {
             return Err(Error::invalid("CPU attention shape mismatch"));
         }
@@ -356,17 +312,32 @@ impl Team {
         if state.failed {
             return Err(Error::invalid("CPU team failed in an earlier operation"));
         }
+        #[cfg(all(test, target_arch = "x86_64"))]
+        let pair = super::attention::pair_probe()
+            && history.cache.pair_ready()
+            && heads.width.is_multiple_of(32)
+            && (heads.query / heads.kv).is_multiple_of(2)
+            && total_heads / 2 >= self.threads
+            && start.saturating_add(count) >= 32;
+        #[cfg(any(not(test), not(target_arch = "x86_64")))]
+        let pair = false;
+        let tasks = if pair { total_heads / 2 } else { total_heads };
         let participants = self.threads.min(tasks);
         let base = AttentionJob {
-            cache,
+            cache: history.cache,
+            tail_keys: history.tail.map_or(std::ptr::null(), |t| t.keys.as_ptr()),
+            tail_values: history.tail.map_or(std::ptr::null(), |t| t.values.as_ptr()),
+            tail_len: history.tail.map_or(0, |t| t.keys.len()),
             query: query.as_ptr(),
-            gates: gates.as_ptr(),
+            gates: gates.map_or(std::ptr::null(), |g| g.as_ptr()),
             output: output.as_mut_ptr(),
             heads,
             start,
             window,
             first_task: 0,
             end_task: 0,
+            #[cfg(test)]
+            pair,
         };
         let mut sent = 0;
         let mut failed = false;
@@ -393,7 +364,7 @@ impl Team {
             }
         }
         for worker in state.workers.iter().take(sent) {
-            if !matches!(worker.done.recv(), Ok(Ok(()))) {
+            if !matches!(receive(&worker.done), Ok(Ok(()))) {
                 failed = true;
             }
         }

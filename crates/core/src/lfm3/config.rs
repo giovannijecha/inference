@@ -117,19 +117,34 @@ impl Config {
         {
             return Err(Error::invalid("invalid LFM3 RMSNorm epsilon or RoPE base"));
         }
-        let attention_layers = kv_counts.iter().filter(|&&heads| heads != 0).count();
-        let kv_bytes_per_token = 2 * attention_layers * heads.kv_width() * size_of::<f32>();
+        let global = kinds
+            .iter()
+            .filter(|&&kind| matches!(kind, LayerKind::GlobalAttention))
+            .count();
+        let sliding = kinds
+            .iter()
+            .filter(|&&kind| matches!(kind, LayerKind::SlidingAttention))
+            .count();
+        let window = gguf.dimension("lfm3.attention.sliding_window", 1 << 20)?;
+        let kv_bytes = 2 * heads.kv_width() * size_of::<f32>();
+        let fixed_sliding = sliding * window * kv_bytes;
+        let state_budget = 2_usize << 30;
+        let budget_limit = if global == 0 {
+            MAX_CONTEXT_TOKENS
+        } else {
+            state_budget.saturating_sub(fixed_sliding) / (global * kv_bytes)
+        };
         let context_limit = gguf
             .dimension("lfm3.context_length", 1 << 20)?
             .min(MAX_CONTEXT_TOKENS)
-            .min((256 << 20) / kv_bytes_per_token);
+            .min(budget_limit);
         Ok(Self {
             width: gguf.dimension("lfm3.embedding_length", 4096)?,
             hidden: gguf.dimension("lfm3.feed_forward_length", 16_384)?,
             heads,
             kinds,
             taps: gguf.dimension("lfm3.shortconv.l_cache", 32)?,
-            window: gguf.dimension("lfm3.attention.sliding_window", 1 << 20)?,
+            window,
             epsilon,
             full_base,
             sliding_base,

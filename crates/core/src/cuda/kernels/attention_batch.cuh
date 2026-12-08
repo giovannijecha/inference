@@ -135,7 +135,7 @@ KERNEL void attention_batch_width128(
         barrier();
     }
     if (active) {
-        const float gate = sigmoid(gates[token * query + head]);
+        const float gate = gates == nullptr ? 1.0f : sigmoid(gates[token * query + head]);
         AttentionVector result;
         #pragma unroll
         for (u32 part = 0; part < 4; ++part) {

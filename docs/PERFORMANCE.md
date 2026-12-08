@@ -4,7 +4,95 @@ Measure the actual execution workload and validate the generated result
 before comparing speed. The included benchmark runs the same shared model
 and generation path as the CLI.
 
+## Large model startup
+
+A native packed CPU process loaded the 12,925,417,760-byte Mellum2.1-12B-A2.5B-Thinking
+Q8_0 GGUF on a Core Ultra 9 275HX with 24 worker threads and one Samsung NVMe
+SSD. Each process evaluated the same five input IDs and selected ID 255.
+The times run from model load to the first selected ID and exclude process
+startup and HTTP transport.
+
+| Operating system and model filesystem | First load | First ID | Reopen load | First ID after reopening |
+|---|---:|---:|---:|---:|
+| Windows, NTFS | 10.588 s | 10.714 s | 10.431 s | 10.561 s |
+| Ubuntu WSL, Windows volume mounted at `/mnt/c` | 81.987 s | 82.168 s | 84.436 s | 84.658 s |
+| Ubuntu WSL, ext4 | 11.416 s | 11.585 s | 11.025 s | 11.698 s |
+
+These are individual first-open/reopen pairs. Each pair reproduced its
+full-logit fingerprint. The Linux native-filesystem probe found zero of
+3,155,620 file pages resident before the first load and 496,651 resident
+before the reopen. The second load still incurred 13.16 GB of process
+reads and the guest used approximately 1.10 GiB of swap during the run.
+The original Windows-volume and ext4 pairs used different development
+executables. A later Windows-volume repeat used the same Linux evaluator
+binary and model as the ext4 pair, with identical selected ID and full-logit
+fingerprint. Its cold and warm loads were 82.830 and 86.240 s; the matching
+ext4 loads were 11.416 and 11.025 s. The separate pairs include storage,
+validation and CPU packing; they are not an interleaved filesystem benchmark.
+The Windows-volume repeat read 13.157 and 12.244 GB from the whole drive.
+
+A source-isolated GGUF expert read-ahead comparison used the same Q8_0
+artifact, release evaluator, five input IDs and CPU packing within each
+platform. The reader overlaps at most one future expert slab of at most
+8 MiB with packing the current slab. In ABBA then BAAB order, mean model
+load time changed from 9.115 to 6.228 s (31.7%) then 9.118 to 6.849 s
+(24.9%) on Windows NTFS. On WSL ext4, it changed from 9.501 to 7.257 s
+(23.6%) then 11.079 to 8.723 s (21.3%). Every pair selected the same ID
+and reproduced its platform's full-logit fingerprint; sampled peak process
+memory was comparable. Windows enables this bounded reader by default.
+Linux retains serial reading: paging varied substantially between runs,
+and a separate single-file-handle `POSIX_FADV_NOREUSE` trial did not produce
+a repeatable load or paging benefit. These are model-load measurements, not
+end-to-end generation speedups.
+
+## Packed CPU independent decode
+
+Two retained LFM3 Q8_0 sessions were submitted together to the same native
+release build with `max-active=2`, in batch-1 / batch-2 / batch-2 / batch-1
+order. Each turn had 133 framed input IDs and a 64-ID output budget. Both
+lanes completed with identical generated ID arrays, text, length stop and
+usage in all four arms. Batch 2 observed real two-lane decode in `/health`.
+The elapsed measure includes both complete API responses.
+
+| Platform | Batch 1 median burst | Batch 2 median burst | Ratio |
+|---|---:|---:|---:|
+| Windows | 4.655 s | 3.170 s | 1.469x |
+| Native Ubuntu WSL | 4.988 s | 3.239 s | 1.540x |
+
+The two-lane shared reservation added 1,024,000 bytes for joint vocabulary
+buffers. A separate direct-kernel test populated two independent sessions
+at capacity 16,384 with 16,320 and 16,319 input IDs. The 64 full-logit
+decode steps per lane matched serial evaluation bit for bit on both
+platforms; the median decode ratios were 1.455x and 1.434x respectively.
+These are small within-engine diagnostics, not a final serving campaign,
+complete long-context API verification, or a comparison with another engine.
+
+## Experimental strict long-context attention
+
+A test-only F32 CUDA attention candidate was evaluated against a packed
+CPU anchor from the pinned LFM3 Q8_0 checkpoint. The CPU reference
+populated 65,472 input IDs and 64 prescribed continuation IDs. Its
+intermediate 32,704-position vocabulary vector matched the earlier
+32K CPU anchor bit for bit.
+
+On Windows and native Ubuntu WSL, the CUDA candidate populated the same
+65,536 positions, matched all 65 next-token winners, and produced
+bitwise identical 128,000-logit vectors between platforms at both the
+prefix and final positions. Maximum absolute differences from the CPU
+anchor were 0.0000162125 and 0.0000181198, with zero logits exceeding
+the 0.0001 F32 threshold. Sampled whole-device peaks were 3,616 and
+3,632 MiB; test wall times were 200.10 and 247.86 seconds respectively.
+
+This candidate is not selected by the release runtime. These are trained
+numerical and memory probes, not the paired throughput, Q16, or concurrent
+serving qualification of a 64K production profile.
+
 ## CPU reproduction
+
+The 4,096-token regression and service measurements below describe the
+preceding sealed engine checkpoint unless a later development diagnostic
+is explicitly identified. They remain regression targets, not an assertion
+that every current experimental configuration has passed those gates.
 
 Use the pinned [LFM3-1.7B Q8_0](MODELS.md#lfm3-17b) checkpoint, a native Rust
 1.95 toolchain, and an x86-64 CPU with AVX2 and F16C. Select an available

@@ -30,13 +30,9 @@ DEVICE u32 int8_group_or(u32 value) {
     return value;
 }
 
-DEVICE bool int8_group_any(bool predicate) {
-    return int8_group_or(static_cast<u32>(predicate)) != 0;
-}
-
-DEVICE i64 int8_round(float value) {
-    i64 fixed;
-    asm("cvt.rni.s64.f32 %0, %1;" : "=l"(fixed) : "f"(value));
+DEVICE int int8_round_small(float value) {
+    int fixed;
+    asm("cvt.rni.s32.f32 %0, %1;" : "=r"(fixed) : "f"(value));
     return fixed;
 }
 
@@ -105,27 +101,33 @@ KERNEL void pack_activations(const float *input, u8 *digits, float *scales,
         && unbiased >= -88 && unbiased <= 87;
     const float scale = safe ? int8_float(static_cast<u32>(unbiased + 89) << 23) : 0.0f;
     const float inverse = safe ? int8_float(static_cast<u32>(165 - unbiased) << 23) : 0.0f;
-    i64 fixed[8];
-    bool overflow_local = false;
-    #pragma unroll
-    for (u32 i = 0; i < 8; ++i) {
-        fixed[i] = safe ? int8_round(original[i] * inverse) : 0;
-        overflow_local |= fixed[i] >= (1LL << 39) || fixed[i] < -(1LL << 39);
-    }
-    const bool overflow = int8_group_any(overflow_local);
-    const bool packed = safe && !overflow;
     u64 bits[8];
     u32 missing = 0;
     #pragma unroll
     for (u32 i = 0; i < 8; ++i) {
         const u32 k = within * 4 + i % 4 + (i >= 4 ? 16 : 0);
-        const i64 value = packed ? fixed[i] : 0;
-        const float residual = packed
-            ? int8_sub(original[i], static_cast<float>(value) * scale)
-            : original[i];
-        bits[i] = static_cast<u64>(value);
-        if (token < count) residuals[token * columns + block * 32 + k] = residual;
-        if (residual != 0.0f) missing |= 1u << k;
+        const u32 word = int8_bits(original[i]);
+        const u32 distance = exponent - ((word >> 23) & 255);
+        float residual = 0.0f;
+        if (safe && distance <= 15) {
+            // x / 2^(E-38) is exactly its 24-bit significand shifted by
+            // 15 - (E-e). Even the largest significand fits signed 40 bits.
+            const u64 magnitude = static_cast<u64>((word & 0x7fffff) | 0x800000) << (15 - distance);
+            bits[i] = (word >> 31) ? 0ULL - magnitude : magnitude;
+        } else if (safe) {
+            // At distance >=16 the scaled value is below 2^23. Keep the
+            // round-to-even integer and its exact original F32 remainder.
+            const int small = int8_round_small(original[i] * inverse);
+            bits[i] = static_cast<u64>(static_cast<i64>(small));
+            residual = int8_sub(original[i], static_cast<float>(small) * scale);
+        } else {
+            bits[i] = 0;
+            residual = original[i];
+        }
+        if (token < count && residual != 0.0f) {
+            residuals[token * columns + block * 32 + k] = residual;
+            missing |= 1u << k;
+        }
     }
     u64 words[5];
     #pragma unroll
@@ -292,6 +294,29 @@ DEVICE void int8_activation_block(const u8 *digits, const float *scales,
     int8_load_planes(digits + tile * 1280, lane, activation.digits);
 }
 
+DEVICE void int8_fixed_dot(const u32 a[4], const Int8Activation &activation, float fixed[4]) {
+    int high[4] = {}, middle[4] = {}, low[4] = {};
+    int8_mma_raw<true>(a, activation.digits[4], high);
+    int8_mma_raw<false>(a, activation.digits[1], low);
+    int8_mma_raw<false>(a, activation.digits[2], middle);
+    // Both shifted plane dots plus the next unsigned dot fit in signed I32
+    // (32 * 128 * 255 * 257 < 2^29). Supply the shifted dots as MMA's C
+    // operand so reconstruction needs only three integer fragments.
+    #pragma unroll
+    for (u32 i = 0; i < 4; ++i) {
+        high[i] *= 256;
+        low[i] *= 256;
+    }
+    int8_mma_raw<false>(a, activation.digits[3], high);
+    int8_mma_raw<false>(a, activation.digits[0], low);
+    #pragma unroll
+    for (u32 i = 0; i < 4; ++i) {
+        const float upper = f32_madd(static_cast<float>(high[i]), 256.0f,
+                                     static_cast<float>(middle[i]));
+        fixed[i] = f32_madd(upper, 65536.0f, static_cast<float>(low[i]));
+    }
+}
+
 DEVICE void int8_accumulate_block(const u8 *weights, const u16 *weight_scales,
                                  const float *residuals, const Int8Activation &activation,
                                  u32 weight_tile, u32 columns, u32 block, u32 token_base,
@@ -303,22 +328,8 @@ DEVICE void int8_accumulate_block(const u8 *weights, const u16 *weight_scales,
     q8_scale_pair(weight_scales, weight_tile, group, weight_scale);
     u32 a[4];
     int8_load4(weight_block + lane * 16, a);
-    int dot[5][4] = {};
-    int8_mma_raw<true>(a, activation.digits[4], dot[4]);
-    #pragma unroll
-    for (u32 plane = 0; plane < 4; ++plane)
-        int8_mma_raw<false>(a, activation.digits[plane], dot[plane]);
     float fixed[4];
-    #pragma unroll
-    for (u32 i = 0; i < 4; ++i) {
-        // Two adjacent plane dots combine exactly in signed I32;
-        // even 32*128*255*257 is below 2^29. Convert each pair once.
-        const int high = dot[4][i] * 256 + dot[3][i];
-        const int low = dot[1][i] * 256 + dot[0][i];
-        const float upper = f32_madd(static_cast<float>(high), 256.0f,
-                                     static_cast<float>(dot[2][i]));
-        fixed[i] = f32_madd(upper, 65536.0f, static_cast<float>(low));
-    }
+    int8_fixed_dot(a, activation, fixed);
     if (!activation.correction) {
         #pragma unroll
         for (u32 i = 0; i < 4; ++i) {

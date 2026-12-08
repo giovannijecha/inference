@@ -1,8 +1,8 @@
 //! Local model loading and checked, incremental execution sessions.
 
-use std::path::Path;
-
 mod batch;
+mod draft;
+mod load;
 mod memory;
 pub use batch::{DecodeMode, DecodeStep};
 pub use memory::WorkspaceMemory;
@@ -10,30 +10,22 @@ pub use memory::WorkspaceMemory;
 #[cfg(feature = "cuda")]
 use crate::cuda::Cuda;
 use crate::{
-    CpuConfig, CpuKernel, Device, DeviceMemory, Error, Result, Tokenizer,
+    DeviceMemory, Error, Result, Tokenizer,
     chat_template::ChatTemplate,
     cpu::Cpu,
-    gguf::Gguf,
-    lfm3,
+    lfm3, mellum,
     sampling::{Sampler, argmax},
 };
 
-fn check_architecture(gguf: &Gguf) -> Result<()> {
-    if gguf.contains_key("general.type") && gguf.text("general.type")? != "model" {
-        return Err(Error::unsupported(
-            "expected a GGUF model, not an adapter or vocabulary",
-        ));
-    }
-    match gguf.text("general.architecture")? {
-        "lfm3" => Ok(()),
-        name => Err(Error::unsupported(format!("architecture {name:?}"))),
-    }
-}
-
 enum Network {
     Cpu(Box<lfm3::Network<Cpu>>),
+    MellumCpu(Box<mellum::Network<Cpu>>),
     #[cfg(feature = "cuda")]
     Cuda(Box<lfm3::Network<Cuda>>),
+    #[cfg(feature = "cuda")]
+    MellumCuda(Box<mellum::Network<Cuda>>),
+    #[cfg(feature = "cuda")]
+    Mixed(Box<mellum::Hybrid>),
 }
 
 /// Loaded immutable weights, tokenizer and a verified optional chat profile.
@@ -42,68 +34,20 @@ pub struct Model {
     network: Network,
     tokenizer: Tokenizer,
     chat_template: Option<ChatTemplate>,
+    default_id: &'static str,
+    placement: String,
+    draft: Option<draft::Head>,
 }
 
 impl Model {
-    /// Loads a supported local GGUF v3 checkpoint with the scalar reference.
-    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        Self::load_with_kernel(path, CpuKernel::Scalar)
+    /// Default identifier advertised by the local API for this checkpoint profile.
+    pub fn default_id(&self) -> &'static str {
+        self.default_id
     }
 
-    /// Loads a supported checkpoint with an explicit CPU projection kernel.
-    pub fn load_with_kernel(path: impl AsRef<Path>, kernel: CpuKernel) -> Result<Self> {
-        Self::load_on(path, Device::Cpu(kernel))
-    }
-
-    /// Loads a CPU model with an explicit bounded compute team.
-    pub fn load_cpu(path: impl AsRef<Path>, config: CpuConfig) -> Result<Self> {
-        let cpu = Cpu::configured(config)?;
-        Self::load_impl(path, Device::Cpu(cpu.kernel()), Some(cpu))
-    }
-
-    /// Loads on the selected device. Placement never falls back implicitly.
-    pub fn load_on(path: impl AsRef<Path>, device: Device) -> Result<Self> {
-        Self::load_impl(path, device, None)
-    }
-
-    fn load_impl(path: impl AsRef<Path>, device: Device, cpu: Option<Cpu>) -> Result<Self> {
-        #[cfg(not(feature = "cuda"))]
-        if matches!(device, Device::Cuda { .. }) {
-            return Err(Error::unsupported("this build has no CUDA feature"));
-        }
-        let mut gguf = Gguf::open(path.as_ref())?;
-        check_architecture(&gguf)?;
-        if let Device::Cpu(kernel) = device
-            && !kernel.is_available()
-        {
-            return Err(Error::unsupported(format!(
-                "CPU kernel {kernel:?} on this CPU"
-            )));
-        }
-        let tokenizer = read_tokenizer(&mut gguf)?;
-        let chat_template =
-            ChatTemplate::recognize(&tokenizer, gguf.text("tokenizer.chat_template").ok());
-        let vocab = tokenizer.vocab_size();
-        let network = match device {
-            Device::Cpu(kernel) => Network::Cpu(Box::new(lfm3::Network::load(
-                gguf,
-                vocab,
-                cpu.unwrap_or_else(|| Cpu::serial(kernel)),
-            )?)),
-            #[cfg(feature = "cuda")]
-            Device::Cuda { ordinal, compute } => Network::Cuda(Box::new(lfm3::Network::load(
-                gguf,
-                vocab,
-                Cuda::open(ordinal, compute)?,
-            )?)),
-            #[cfg(not(feature = "cuda"))]
-            Device::Cuda { .. } => unreachable!("CUDA availability was checked"),
-        };
-        Ok(Self {
-            network,
-            tokenizer,
-            chat_template,
-        })
+    /// Selected execution devices and layer split.
+    pub fn placement(&self) -> &str {
+        &self.placement
     }
 
     /// The byte-BPE tokenizer associated with the loaded weights.
@@ -115,8 +59,13 @@ impl Model {
     pub fn context_limit(&self) -> usize {
         match &self.network {
             Network::Cpu(model) => model.context_limit(),
+            Network::MellumCpu(model) => model.context_limit(),
             #[cfg(feature = "cuda")]
             Network::Cuda(model) => model.context_limit(),
+            #[cfg(feature = "cuda")]
+            Network::MellumCuda(model) => model.context_limit(),
+            #[cfg(feature = "cuda")]
+            Network::Mixed(model) => model.context_limit(),
         }
     }
 
@@ -136,19 +85,30 @@ impl Model {
         match &self.network {
             #[cfg(feature = "cuda")]
             Network::Cuda(net) => net.device().memory().map(Some),
+            #[cfg(feature = "cuda")]
+            Network::MellumCuda(net) => net.device().memory().map(Some),
+            #[cfg(feature = "cuda")]
+            Network::Mixed(net) => net.gpu().memory().map(Some),
             _ => Ok(None),
         }
     }
 
     /// Starts an empty, independent session with a fixed token capacity.
     pub fn session(&self, context: usize) -> Result<Session<'_>> {
+        let draft = self.draft_session(context)?;
         let forward = match &self.network {
             Network::Cpu(net) => Forward::Cpu(net, net.workspace(context)?),
+            Network::MellumCpu(net) => Forward::MellumCpu(net, net.workspace(context)?),
             #[cfg(feature = "cuda")]
             Network::Cuda(net) => Forward::Cuda(net, Some(net.workspace(context)?)),
+            #[cfg(feature = "cuda")]
+            Network::MellumCuda(net) => Forward::MellumCuda(net, net.workspace(context)?),
+            #[cfg(feature = "cuda")]
+            Network::Mixed(net) => Forward::Mixed(net, net.workspace(context)?),
         };
         Ok(Session {
             forward,
+            draft,
             position: 0,
             context,
             failed: false,
@@ -157,37 +117,15 @@ impl Model {
     }
 }
 
-impl Tokenizer {
-    /// Reads a supported tokenizer and checks GGUF framing without loading
-    /// weight payloads. Raw text does not recognize control tokens.
-    pub fn from_gguf(path: impl AsRef<Path>) -> Result<Self> {
-        let mut gguf = Gguf::open(path.as_ref())?;
-        check_architecture(&gguf)?;
-        read_tokenizer(&mut gguf)
-    }
-}
-
-fn read_tokenizer(gguf: &mut Gguf) -> Result<Tokenizer> {
-    if gguf.text("tokenizer.ggml.model")? != "gpt2" || gguf.text("tokenizer.ggml.pre")? != "lfm2" {
-        return Err(Error::unsupported(
-            "expected GPT-2 byte BPE with pre-tokenizer lfm2",
-        ));
-    }
-    if gguf.flag("tokenizer.ggml.add_bos_token")? || gguf.flag("tokenizer.ggml.add_eos_token")? {
-        return Err(Error::unsupported("automatic BOS or EOS insertion"));
-    }
-    Tokenizer::new(
-        gguf.take_texts("tokenizer.ggml.tokens")?,
-        gguf.take_i32s("tokenizer.ggml.token_type")?,
-        gguf.take_texts("tokenizer.ggml.merges")?,
-        gguf.u32("tokenizer.ggml.eos_token_id")?,
-    )
-}
-
 enum Forward<'a> {
     Cpu(&'a lfm3::Network<Cpu>, Box<lfm3::Workspace<Cpu>>),
+    MellumCpu(&'a mellum::Network<Cpu>, Box<mellum::Workspace<Cpu>>),
     #[cfg(feature = "cuda")]
     Cuda(&'a lfm3::Network<Cuda>, Option<Box<lfm3::Workspace<Cuda>>>),
+    #[cfg(feature = "cuda")]
+    MellumCuda(&'a mellum::Network<Cuda>, Box<mellum::Workspace<Cuda>>),
+    #[cfg(feature = "cuda")]
+    Mixed(&'a mellum::Hybrid, Box<mellum::HybridWorkspace>),
 }
 
 #[derive(PartialEq, Eq)]
@@ -201,6 +139,7 @@ enum Output {
 /// a failed evaluation invalidates the potentially partial layer state.
 pub struct Session<'a> {
     forward: Forward<'a>,
+    draft: Option<draft::Active<'a>>,
     context: usize,
     position: usize,
     failed: bool,
@@ -208,6 +147,28 @@ pub struct Session<'a> {
 }
 
 impl Session<'_> {
+    /// Reuse a canonical Mellum text prefix while all KV rows required by
+    /// its next query are still present. A zero return starts a fresh causal
+    /// sequence in the same allocation. Draft and recurrent state use their
+    /// architecture-specific fresh-workspace path.
+    pub(crate) fn rewind_mellum(&mut self, prefix: usize) -> Result<Option<usize>> {
+        self.check_state()?;
+        if prefix > self.position {
+            return Err(Error::invalid("rewind exceeds committed position"));
+        }
+        let kv_only = match self.forward {
+            Forward::MellumCpu(..) => true,
+            #[cfg(feature = "cuda")]
+            Forward::MellumCuda(..) | Forward::Mixed(..) => true,
+            _ => false,
+        };
+        if self.draft.is_some() || !kv_only {
+            return Ok(None);
+        }
+        self.position = mellum::retained_prefix(self.position, prefix, self.context);
+        Ok(Some(self.position))
+    }
+
     /// Number of tokens already evaluated into this session's state.
     pub fn position(&self) -> usize {
         self.position
@@ -235,6 +196,9 @@ impl Session<'_> {
     }
 
     pub(crate) fn select(&mut self, tokens: &[u32], sampler: &mut Sampler) -> Result<u32> {
+        if self.draft.is_some() {
+            mellum::require_greedy(sampler.is_greedy())?;
+        }
         if sampler.is_greedy() {
             let selected = self.append(tokens, Output::Greedy)?;
             Ok(selected.unwrap_or_else(|| argmax(&self.logits)))
@@ -282,6 +246,11 @@ impl Session<'_> {
     pub(crate) fn prefill_quantum(&self) -> usize {
         match &self.forward {
             Forward::Cpu(_, work) => work.tile_capacity(),
+            Forward::MellumCpu(_, work) => work.tile_capacity(),
+            #[cfg(feature = "cuda")]
+            Forward::MellumCuda(_, work) => work.tile_capacity(),
+            #[cfg(feature = "cuda")]
+            Forward::Mixed(_, work) => work.tile_capacity(),
             #[cfg(feature = "cuda")]
             Forward::Cuda(_, work) => work.as_deref().expect("live workspace").tile_capacity(),
         }
@@ -292,16 +261,31 @@ impl Session<'_> {
         let wants_logits = output != Output::State;
         let host = wants_logits.then_some(self.logits.as_mut_slice());
         let greedy = output == Output::Greedy;
-        let result = match &mut self.forward {
-            Forward::Cpu(net, work) => net.evaluate(tokens, self.position, work, host, greedy),
-            #[cfg(feature = "cuda")]
-            Forward::Cuda(net, work) => net.evaluate(
-                tokens,
-                self.position,
-                work.as_deref_mut().expect("live workspace"),
-                host,
-                greedy,
-            ),
+        let result = if let Some(active) = &mut self.draft {
+            active.evaluate(&mut self.forward, tokens, self.position, host, greedy)
+        } else {
+            match &mut self.forward {
+                Forward::Cpu(net, work) => net.evaluate(tokens, self.position, work, host, greedy),
+                Forward::MellumCpu(net, work) => {
+                    net.evaluate(tokens, self.position, work, host, greedy)
+                }
+                #[cfg(feature = "cuda")]
+                Forward::MellumCuda(net, work) => {
+                    net.evaluate(tokens, self.position, work, host, greedy)
+                }
+                #[cfg(feature = "cuda")]
+                Forward::Mixed(net, work) => {
+                    net.evaluate(tokens, self.position, work, host, greedy)
+                }
+                #[cfg(feature = "cuda")]
+                Forward::Cuda(net, work) => net.evaluate(
+                    tokens,
+                    self.position,
+                    work.as_deref_mut().expect("live workspace"),
+                    host,
+                    greedy,
+                ),
+            }
         };
         let selected = self.complete(result, wants_logits)?;
         self.position += tokens.len();
@@ -338,3 +322,5 @@ impl Drop for Session<'_> {
         }
     }
 }
+#[cfg(all(test, feature = "cuda"))]
+mod raw_prefill_probe;

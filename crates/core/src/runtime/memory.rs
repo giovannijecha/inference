@@ -38,9 +38,15 @@ impl Model {
         self.check_reservation_shape(context, 1)?;
         Ok(match &self.network {
             Network::Cpu(net) => net.session_memory(context, false),
+            Network::MellumCpu(net) => net.session_memory(context, false),
             #[cfg(feature = "cuda")]
             Network::Cuda(net) => net.session_memory(context, true),
-        })
+            #[cfg(feature = "cuda")]
+            Network::MellumCuda(net) => net.session_memory(context, true),
+            #[cfg(feature = "cuda")]
+            Network::Mixed(net) => net.session_memory(context),
+        }
+        .plus(self.draft_memory(context)))
     }
 
     /// Bound model-owned shared workspace storage, including a CUDA idle
@@ -49,8 +55,11 @@ impl Model {
         self.check_reservation_shape(context, batch)?;
         Ok(match &self.network {
             Network::Cpu(net) => net.shared_memory(context, batch, false),
+            Network::MellumCpu(_) => WorkspaceMemory::default(),
             #[cfg(feature = "cuda")]
             Network::Cuda(net) => net.shared_memory(context, batch, true),
+            #[cfg(feature = "cuda")]
+            Network::MellumCuda(_) | Network::Mixed(_) => WorkspaceMemory::default(),
         })
     }
 

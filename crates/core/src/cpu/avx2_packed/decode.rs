@@ -66,6 +66,62 @@ unsafe fn store_group_ptr(output: *mut f32, rows: usize, first: usize, value: __
     }
 }
 
+/// Reuse each eight-row weight vector for every real token in a small batch.
+/// The caller owns [first, end) row groups, exactly as for decode.
+#[target_feature(enable = "avx2,f16c")]
+pub(crate) unsafe fn short_groups(
+    packed: &Packed,
+    input: &[f32],
+    output: *mut f32,
+    first: usize,
+    end: usize,
+) {
+    match input.len() / packed.columns() {
+        2 => unsafe { short::<2>(packed, input, output, first, end) },
+        3 => unsafe { short::<3>(packed, input, output, first, end) },
+        4 => unsafe { short::<4>(packed, input, output, first, end) },
+        _ => unreachable!("small packed projection shape"),
+    }
+}
+
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn short<const N: usize>(
+    packed: &Packed,
+    input: &[f32],
+    output: *mut f32,
+    first: usize,
+    end: usize,
+) {
+    let columns = packed.columns();
+    for group in first..end {
+        let start = group * packed.blocks;
+        let mut sums = [_mm256_setzero_ps(); N];
+        for b in 0..packed.blocks {
+            let mut dots = [_mm256_setzero_ps(); N];
+            let block = &packed.weights[start + b].0;
+            let tokens: [&[f32]; N] =
+                std::array::from_fn(|t| &input[t * columns + b * Q8_VALUES..][..Q8_VALUES]);
+            for (k, bytes) in block.chunks_exact(LANES).enumerate() {
+                let weight = expand(bytes);
+                for (dot, token) in dots.iter_mut().zip(tokens) {
+                    *dot = _mm256_add_ps(*dot, _mm256_mul_ps(weight, _mm256_set1_ps(token[k])));
+                }
+            }
+            let scale = factors(&packed.scales[start + b]);
+            for (sum, dot) in sums.iter_mut().zip(dots) {
+                *sum = _mm256_add_ps(*sum, _mm256_mul_ps(scale, dot));
+            }
+        }
+        for (t, sum) in sums.into_iter().enumerate() {
+            // SAFETY: the caller checked the token-major output and assigned
+            // this complete row group (including a possible final row tail).
+            unsafe {
+                store_group_ptr(output.add(t * packed.rows), packed.rows, group * LANES, sum)
+            };
+        }
+    }
+}
+
 #[inline]
 #[target_feature(enable = "avx2,f16c")]
 unsafe fn rows<const R: usize>(packed: &Packed, first: usize, input: &[f32]) -> [__m256; R] {

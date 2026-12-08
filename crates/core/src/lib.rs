@@ -15,11 +15,13 @@ mod generation;
 mod gguf;
 mod lfm3;
 mod limits;
+mod mellum;
 mod ops;
 mod runtime;
 mod sampling;
 mod stream;
 mod tokenizer;
+mod weights;
 
 #[cfg(test)]
 #[allow(dead_code)] // Shared support also has CLI-only helpers.

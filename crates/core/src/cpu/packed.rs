@@ -1,5 +1,8 @@
 //! Reversible eight-row blocks of original signed Q8_0 bytes and scales.
 
+#[cfg(target_arch = "x86_64")]
+mod transpose;
+
 use crate::{
     Error, Result,
     cpu::{Q8_BYTES, Q8_VALUES, half},
@@ -64,24 +67,10 @@ impl Packed {
                 // Padding rows represent zero weights and zero scales.
                 let mut packed = WeightBlock([0; LANES * Q8_VALUES]);
                 let mut factors = [0; LANES];
-                for (lane, factor) in factors
-                    .iter_mut()
-                    .enumerate()
-                    .take((rows - first).min(LANES))
-                {
-                    let start = (first + lane) * row_bytes + block * Q8_BYTES;
-                    let raw = &raw[start..start + Q8_BYTES];
-                    *factor = u16::from_le_bytes([raw[0], raw[1]]);
-                    max_scale = max_scale.max(*factor & 0x7fff);
-                    let start = lane * GROUP;
-                    for (group, source) in packed
-                        .0
-                        .chunks_exact_mut(LANES * GROUP)
-                        .zip(raw[2..].chunks_exact(GROUP))
-                    {
-                        group[start..start + GROUP].copy_from_slice(source);
-                    }
-                }
+                let start = first * row_bytes + block * Q8_BYTES;
+                let valid = (rows - first).min(LANES);
+                pack_block::<GROUP>(&raw[start..], row_bytes, valid, &mut packed, &mut factors);
+                max_scale = factors.iter().fold(max_scale, |m, s| m.max(s & 0x7fff));
                 scales.push(factors);
                 weights.push(packed);
             }
@@ -146,6 +135,37 @@ impl Packed {
                 sum += scale * dot;
             }
             *value = sum;
+        }
+    }
+}
+
+fn pack_block<const GROUP: usize>(
+    bytes: &[u8],
+    stride: usize,
+    valid: usize,
+    output: &mut WeightBlock,
+    scales: &mut [u16; LANES],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if GROUP == 1 && valid == LANES {
+        let rows: [&[u8; Q8_BYTES]; LANES] = std::array::from_fn(|r| {
+            bytes[r * stride..][..Q8_BYTES]
+                .try_into()
+                .expect("complete block")
+        });
+        *scales = rows.map(|r| u16::from_le_bytes([r[0], r[1]]));
+        transpose::columns(rows, output);
+        return;
+    }
+    for (lane, factor) in scales[..valid].iter_mut().enumerate() {
+        let row = &bytes[lane * stride..][..Q8_BYTES];
+        *factor = u16::from_le_bytes([row[0], row[1]]);
+        for (out, src) in output
+            .0
+            .chunks_exact_mut(LANES * GROUP)
+            .zip(row[2..].chunks_exact(GROUP))
+        {
+            out[lane * GROUP..(lane + 1) * GROUP].copy_from_slice(src);
         }
     }
 }

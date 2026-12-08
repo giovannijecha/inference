@@ -96,7 +96,7 @@ impl Budget {
         })?;
         // Conservatively leave headroom even if some reservations are already
         // resident. Another process may change availability after admission.
-        let host_headroom = (total / 20).max(512 * MIB);
+        let host_headroom = platform::host_headroom(context, total);
         if next.host.saturating_add(host_headroom) > available {
             return Err(ApiError::new(
                 503,

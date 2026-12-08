@@ -18,15 +18,31 @@ pub enum TurnPhase {
 
 pub(super) struct Turn {
     prompt: Vec<u32>,
+    user: String,
+    prior: Vec<(String, String)>,
+    replace_history: bool,
+    cached_tokens: usize,
     evaluated: usize,
     cursor: TokenCursor,
     decoder: Utf8Stream,
 }
 
 impl Turn {
-    pub(super) fn new(prompt: Vec<u32>, budget: usize, sampler: Sampler) -> Self {
+    pub(super) fn new(
+        prompt: Vec<u32>,
+        budget: usize,
+        sampler: Sampler,
+        user: String,
+        prior: Vec<(String, String)>,
+        replace_history: bool,
+        cached_tokens: usize,
+    ) -> Self {
         Self {
             prompt,
+            user,
+            prior,
+            replace_history,
+            cached_tokens,
             evaluated: 0,
             cursor: TokenCursor::new(budget, sampler),
             decoder: Utf8Stream::default(),
@@ -41,6 +57,10 @@ impl Turn {
         } else {
             TurnPhase::Commit
         }
+    }
+
+    pub(super) fn cached_tokens(&self) -> usize {
+        self.cached_tokens
     }
 
     fn accept(
@@ -138,6 +158,10 @@ impl Conversation<'_> {
             TurnPhase::Commit => {
                 let Turn {
                     prompt,
+                    user,
+                    prior,
+                    replace_history,
+                    cached_tokens,
                     cursor,
                     mut decoder,
                     ..
@@ -153,9 +177,16 @@ impl Conversation<'_> {
                 }
                 closing.extend_from_slice(&self.closing);
                 session.retain(&closing)?;
+                if replace_history {
+                    self.history.truncate(cached_tokens);
+                }
                 self.history.extend(prompt);
                 self.history.extend_from_slice(&result.tokens);
                 self.history.extend_from_slice(&self.closing);
+                if self.template.requires_replay() {
+                    self.turns = prior;
+                    self.turns.push((user, result.text.clone()));
+                }
                 debug_assert_eq!(self.history.len(), session.position());
                 Ok(Some(result))
             }

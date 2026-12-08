@@ -31,8 +31,8 @@ fn filling_message(tokenizer: &Tokenizer, target: usize) -> VerifyResult<String>
 pub(super) fn run(path: &Path, profile: Profile) -> VerifyResult<()> {
     let model = profile.load(path)?;
     require(
-        model.context_limit() == CONTEXT,
-        "expected verified 4096-token model",
+        model.context_limit() >= CONTEXT,
+        "verified context is below the 4096-token chat regression",
     )?;
     let tokenizer = model.tokenizer();
     let mut conversation = model.conversation(CONTEXT, Some("Answer briefly."))?;

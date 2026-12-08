@@ -23,9 +23,11 @@ pub(super) struct Options<'a> {
     pub(super) context: Option<usize>,
     pub(super) device: Device,
     pub(super) cpu_config: Option<CpuConfig>,
+    pub(super) gpu_layers: Option<usize>,
+    pub(super) draft: Option<&'a OsStr>,
     pub(super) system: Option<&'a str>,
     pub(super) port: u16,
-    pub(super) model_id: &'a str,
+    pub(super) model_id: Option<&'a str>,
     pub(super) scheduling: SchedulingConfig,
 }
 
@@ -38,7 +40,9 @@ impl<'a> Options<'a> {
         let mut context = None;
         let mut system = None;
         let mut port = 8080;
-        let mut model_id = "lfm3-1.7b-q8_0";
+        let mut model_id = None;
+        let mut gpu_layers = None;
+        let mut draft = None;
         let mut scheduling = SchedulingConfig::default();
         let mut kernel = None;
         let mut placement = None;
@@ -81,9 +85,11 @@ impl<'a> Options<'a> {
                     port = parse(value, "Port must be an integer between 0 and 65535.")?;
                 }
                 Some("--model-id") if mode == Mode::Serve => {
-                    model_id = value
-                        .to_str()
-                        .ok_or(CliError::Usage("Model ID must be UTF-8."))?;
+                    model_id = Some(
+                        value
+                            .to_str()
+                            .ok_or(CliError::Usage("Model ID must be UTF-8."))?,
+                    );
                 }
                 Some("--max-active") if mode == Mode::Serve => {
                     scheduling.max_active = positive(value)?
@@ -117,6 +123,8 @@ impl<'a> Options<'a> {
                     )
                 }
                 Some("--threads") => threads = Some(positive(value)?),
+                Some("--gpu-layers") => gpu_layers = Some(positive(value)?),
+                Some("--draft") => draft = Some(value),
                 Some("--affinity") => {
                     let list = value
                         .to_str()
@@ -150,12 +158,17 @@ impl<'a> Options<'a> {
         }
         let device = match placement {
             Some(Device::Cuda { ordinal, .. }) => {
-                if kernel.is_some() {
+                if gpu_layers.is_none() && kernel.is_some() {
                     return Err(CliError::Usage("--kernel is only valid on the CPU."));
                 }
-                if threads.is_some() || affinity.is_some() {
+                if gpu_layers.is_none() && (threads.is_some() || affinity.is_some()) {
                     return Err(CliError::Usage(
                         "CPU threads and affinity require CPU placement.",
+                    ));
+                }
+                if gpu_layers.is_some() && compute.is_some_and(|mode| mode != CudaCompute::F32) {
+                    return Err(CliError::Usage(
+                        "Mixed placement requires F32 CUDA compute.",
                     ));
                 }
                 Device::Cuda {
@@ -164,6 +177,9 @@ impl<'a> Options<'a> {
                 }
             }
             _ => {
+                if gpu_layers.is_some() {
+                    return Err(CliError::Usage("--gpu-layers requires --device cuda."));
+                }
                 if compute.is_some() {
                     return Err(CliError::Usage("--cuda-compute is only valid on CUDA."));
                 }
@@ -173,16 +189,19 @@ impl<'a> Options<'a> {
         if affinity.is_some() && threads.is_none() {
             return Err(CliError::Usage("--affinity requires --threads."));
         }
-        if threads.is_some_and(|count| count > 1) && device != Device::Cpu(CpuKernel::Avx2Packed) {
+        if threads.is_some_and(|count| count > 1) && kernel != Some(CpuKernel::Avx2Packed) {
             return Err(CliError::Usage(
                 "Multicore CPU requires --kernel avx2-packed.",
             ));
         }
-        if scheduling.max_batch > scheduling.max_active
-            || (matches!(device, Device::Cpu(_)) && scheduling.max_batch > 1)
-        {
+        let cpu_batch_limit = match device {
+            Device::Cpu(CpuKernel::Avx2Packed) => 2,
+            Device::Cpu(_) => 1,
+            Device::Cuda { .. } => 8,
+        };
+        if scheduling.max_batch > scheduling.max_active || scheduling.max_batch > cpu_batch_limit {
             return Err(CliError::Usage(
-                "Decode batching requires CUDA and cannot exceed the active limit.",
+                "Decode batching exceeds the active or selected backend limit.",
             ));
         }
         if scheduling.max_active == 1 && scheduling.prefill_quantum.is_some() {
@@ -190,11 +209,8 @@ impl<'a> Options<'a> {
                 "Prefill quantum requires concurrent serving.",
             ));
         }
-        let cpu_config = threads.map(|threads| CpuConfig {
-            kernel: match device {
-                Device::Cpu(kernel) => kernel,
-                _ => unreachable!(),
-            },
+        let cpu_config = threads.or(gpu_layers.map(|_| 1)).map(|threads| CpuConfig {
+            kernel: kernel.unwrap_or_default(),
             threads,
             affinity,
         });
@@ -216,6 +232,8 @@ impl<'a> Options<'a> {
             context,
             device,
             cpu_config,
+            gpu_layers,
+            draft,
             system,
             port,
             model_id,
@@ -280,5 +298,47 @@ mod tests {
         assert!(parse(&["--affinity", "0,1"]).is_err());
         assert!(parse(&["--threads", "0"]).is_err());
         assert!(parse(&["--device", "cuda", "--threads", "2"]).is_err());
+    }
+
+    #[test]
+    fn packed_cpu_serving_accepts_only_two_decode_lanes() {
+        let parse = |values: &[&str]| {
+            let args = values.iter().map(OsString::from).collect::<Vec<_>>();
+            Options::parse(&args, Mode::Serve).map(|_| ())
+        };
+        assert!(
+            parse(&[
+                "--kernel",
+                "avx2-packed",
+                "--max-active",
+                "2",
+                "--max-batch",
+                "2"
+            ])
+            .is_ok()
+        );
+        assert!(
+            parse(&[
+                "--kernel",
+                "avx2-packed",
+                "--max-active",
+                "3",
+                "--max-batch",
+                "3"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--kernel",
+                "scalar",
+                "--max-active",
+                "2",
+                "--max-batch",
+                "2"
+            ])
+            .is_err()
+        );
+        assert!(parse(&["--kernel", "avx2-packed", "--max-batch", "2"]).is_err());
     }
 }

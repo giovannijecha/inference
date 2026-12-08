@@ -6,15 +6,13 @@ use crate::{WorkspaceMemory, ops::Ops};
 const MIB: usize = 1024 * 1024;
 
 impl<D: Ops> Network<D> {
-    fn state_bytes(&self, context: usize, cuda: bool) -> usize {
+    fn state_bytes(&self, context: usize) -> usize {
         let c = &self.config;
         c.kinds
             .iter()
             .map(|kind| match kind {
                 LayerKind::ShortConv => c.width * c.taps * 4,
-                LayerKind::SlidingAttention if cuda => {
-                    2 * context.min(c.window) * c.heads.kv_width() * 4
-                }
+                LayerKind::SlidingAttention => 2 * context.min(c.window) * c.heads.kv_width() * 4,
                 _ => 2 * context * c.heads.kv_width() * 4,
             })
             .sum()
@@ -63,7 +61,7 @@ impl<D: Ops> Network<D> {
 
     pub(crate) fn session_memory(&self, context: usize, cuda: bool) -> WorkspaceMemory {
         let tile = self.device.tile_size(context).capacity;
-        let state = self.state_bytes(context, cuda);
+        let state = self.state_bytes(context);
         let scratch = self.activation_bytes(context, tile, cuda, false);
         // Host vocabulary scores, worst-case sampler candidates, framed IDs
         // and decoded/serialized output for the bounded checkpoint profile.
@@ -92,8 +90,21 @@ impl<D: Ops> Network<D> {
         let tile = self.device.tile_size(context).capacity;
         if !cuda {
             // Packed input panel and bounded per-worker row accumulators.
+            let cohort = if batch > 1 {
+                // A joint output projection needs two vocabularies. A
+                // context of one also needs two-row scratch (normally the
+                // larger existing session already owns that scratch).
+                2 * self.vocab * 4
+                    + if context == 1 {
+                        self.activation_bytes(context, 2, false, true)
+                    } else {
+                        0
+                    }
+            } else {
+                0
+            };
             return WorkspaceMemory {
-                host: tile * self.max_columns() * 4 + MIB,
+                host: tile * self.max_columns() * 4 + MIB + cohort,
                 device: 0,
             };
         }

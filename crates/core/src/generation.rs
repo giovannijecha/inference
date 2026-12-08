@@ -113,6 +113,7 @@ impl Model {
     ) -> Result<Generation> {
         let tokenizer = self.tokenizer();
         let sampler = prepare(prompt.len(), options, context, 0, tokenizer.vocab_size())?;
+        self.check_sampler(&sampler)?;
         let mut session = self.session(context)?;
         let output = generate_tokens(
             &mut session,
@@ -141,6 +142,7 @@ impl Model {
         let tokenizer = self.tokenizer();
         let prompt = tokenizer.encode(prompt)?;
         let sampler = prepare(prompt.len(), options, context, 0, tokenizer.vocab_size())?;
+        self.check_sampler(&sampler)?;
         let mut session = self.session(context)?;
         stream_generation(
             &mut session,

@@ -112,12 +112,12 @@ fn run_loaded(
         "expected pinned 128000-token LFM3 vocabulary",
     )?;
     require(
-        model.context_limit() == CONTEXT,
-        "expected pinned 4096-token context limit",
+        model.context_limit() >= CONTEXT,
+        "verified context is below the pinned 4096-token regression",
     )?;
     require(
-        model.session(CONTEXT + 1).is_err(),
-        "capacity 4097 was accepted",
+        model.session(model.context_limit() + 1).is_err(),
+        "capacity above the verified limit was accepted",
     )?;
     let mut session = model.session(CONTEXT)?;
     let start = Instant::now();
@@ -232,6 +232,7 @@ pub(super) fn run(path: &Path, profiles: &[Profile]) -> VerifyResult<()> {
         tolerance: None,
         threads: 1,
         affinity: None,
+        gpu_layers: None,
     };
     let load_start = Instant::now();
     let model = Model::load_on(path, oracle.device)?;

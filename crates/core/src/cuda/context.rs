@@ -1,5 +1,8 @@
 //! Context lifetime, kernel dispatch and allocation accounting.
 
+#[cfg(test)]
+mod abi;
+
 use std::{
     cell::Cell,
     ffi::{CStr, c_void},
@@ -29,12 +32,12 @@ impl Drop for StreamScope {
 }
 
 macro_rules! kernels {
-    ($($variant:ident: $name:literal),+ $(,)?) => {
+    ($($(#[$meta:meta])* $variant:ident: $name:literal),+ $(,)?) => {
         #[derive(Clone, Copy)]
         #[repr(usize)]
-        pub(super) enum Kernel { $($variant),+ }
+        pub(super) enum Kernel { $($(#[$meta])* $variant),+ }
         const KERNEL_NAMES: &[&CStr] = &[
-            $($name),+
+            $($(#[$meta])* $name),+
         ];
     };
 }
@@ -52,10 +55,78 @@ kernels! {
     CohortSwiGluQ8Eight: c"cohort_swiglu_q8_eight",
     ProjectSwiGluQ8: c"project_swiglu_q8",
     ProjectF32: c"project_f32",
+    #[cfg(test)]
+    ProjectF32Serial: c"project_f32_serial",
+    #[cfg(test)]
+    ProjectF32OrderedWarp: c"project_f32_ordered_warp",
+    #[cfg(test)]
+    ProjectQ8Scalar: c"project_q8_scalar",
+    ProjectEncoded: c"project_encoded",
+    #[cfg(test)]
+    ProjectEncodedGenericProbe: c"project_encoded_generic_probe",
+    #[cfg(test)]
+    PositiveSumProbe: c"positive_sum_probe",
+    #[cfg(test)]
+    Q4BlockSums: c"q4_block_sums",
+    #[cfg(test)]
+    Q4MmaPrefill: c"q4_mma_prefill",
+    #[cfg(test)]
+    PackQ4Tiles: c"pack_q4_tiles",
+    #[cfg(test)]
+    Q4TileMmaPrefill: c"q4_tile_mma_prefill",
+    #[cfg(test)]
+    ProjectEncodedBlockOrdered: c"project_encoded_block_ordered",
+    #[cfg(test)]
+    ProjectEncodedSerial: c"project_encoded_serial",
+    #[cfg(test)]
+    ProjectEncodedRowSerial: c"project_encoded_row_serial",
+    #[cfg(test)]
+    ProjectEncodedOrderedWarp: c"project_encoded_ordered_warp",
+    #[cfg(test)]
+    ProjectOrderedRows4: c"project_ordered_rows4",
+    #[cfg(test)]
+    RoutedProjectOrderedRows4: c"routed_project_ordered_rows4",
+    MellumPrepare: c"mellum_prepare",
+    MellumRoutes: c"mellum_routes",
+    #[cfg(test)]
+    MellumRoutesWarp: c"mellum_routes_warp",
+    #[cfg(test)]
+    PortableExpProbe: c"portable_exp_probe",
+    #[cfg(test)]
+    PortableExpCertifiedProbe: c"portable_exp_certified_probe",
+    #[cfg(test)]
+    OrderedSignedProbe: c"ordered_signed_probe",
+    RoutedProject: c"routed_project",
+    RoutedGroupPlan: c"plan_routed_groups",
+    #[cfg(test)]
+    RoutedOctetPlan: c"plan_routed_octets",
+    RoutedParallelGroupPlan: c"plan_routed_parallel_groups",
+    #[cfg(test)]
+    RoutedParallelOctetPlan: c"plan_routed_parallel_octets",
+    #[cfg(test)]
+    RoutedInvalidateRows: c"invalidate_routed_rows",
+    #[cfg(test)]
+    Q4RoutedMma: c"q4_routed_mma",
+    #[cfg(test)]
+    RoutedProjectGrouped: c"routed_project_grouped",
+    RoutedProjectReuse: c"routed_project_reuse",
+    #[cfg(test)]
+    RoutedDownMma: c"routed_down_mma",
+    #[cfg(test)]
+    RoutedProjectSerial: c"routed_project_serial",
+    #[cfg(test)]
+    RoutedProjectRowSerial: c"routed_project_row_serial",
+    #[cfg(test)]
+    RoutedProjectOrderedWarp: c"routed_project_ordered_warp",
+    RoutedReduce: c"routed_reduce",
+    MellumAccumulate: c"mellum_accumulate",
+    MellumConcat: c"mellum_concat",
     BatchQ8: c"batch_q8",
     PackActivations: c"pack_activations",
     BatchQ8Int8: c"batch_q8_int8",
     BatchQ8Int8Full: c"batch_q8_int8_full",
+    BatchQ8Int8Wide: c"batch_q8_int8_wide",
+    BatchQ8Int8WideSplit: c"batch_q8_int8_wide_split",
     BatchQ8Int8SwiGlu: c"batch_q8_int8_swiglu",
     BatchQ8Int8SplitK: c"batch_q8_int8_split_k",
     BatchQ8Int8SwiGluSplitK: c"batch_q8_int8_swiglu_split_k",
@@ -88,6 +159,8 @@ kernels! {
     ResidualNormQ16Batch: c"residual_norm_q16_batch",
     SwiGlu: c"swiglu",
     Rotations: c"rotations",
+    #[cfg(test)]
+    RotationsTable: c"rotations_table",
     ShortConv: c"short_conv",
     ShortConvBatch: c"short_conv_batch",
     ShortConvCommit: c"short_conv_commit",
@@ -95,6 +168,29 @@ kernels! {
     Attention: c"attention",
     AttentionLong: c"attention_long",
     AttentionBatch128: c"attention_batch_width128",
+    AttentionPair128: c"attention_pair_width128",
+    #[cfg(test)]
+    StrictScores: c"strict_attention_scores",
+    #[cfg(test)]
+    StrictScoresFast: c"strict_attention_scores_fast",
+    #[cfg(test)]
+    StrictScoresShared: c"strict_attention_scores_shared",
+    #[cfg(test)]
+    StrictScoresShared4: c"strict_attention_scores_shared4",
+    #[cfg(test)]
+    StrictScoresKeyRows: c"strict_attention_scores_key_rows",
+    #[cfg(test)]
+    StrictSoftmax: c"strict_attention_softmax",
+    #[cfg(test)]
+    StrictSoftmaxParallelExp: c"strict_attention_softmax_parallel_exp",
+    #[cfg(test)]
+    StrictSoftmaxCertified: c"strict_attention_softmax_certified",
+    #[cfg(test)]
+    StrictValues: c"strict_attention_values",
+    #[cfg(test)]
+    StrictValuesShared: c"strict_attention_values_shared",
+    #[cfg(test)]
+    StrictValuesShared4: c"strict_attention_values_shared4",
     AttentionPartial: c"attention_partial",
     AttentionPartial128: c"attention_partial128",
     AttentionMerge: c"attention_merge",
@@ -103,6 +199,8 @@ kernels! {
     SelectPartial: c"select_partial",
     SelectFinal: c"select_final",
     CohortRotations: c"cohort_rotations",
+    #[cfg(test)]
+    CohortRotationsTable: c"cohort_rotations_table",
     CohortConv: c"cohort_short_conv",
     CohortPrepareAttention: c"cohort_prepare_attention",
     CohortAttention: c"cohort_attention",
@@ -292,6 +390,8 @@ impl Context {
         block: [u32; 3],
         mut args: [*mut c_void; N],
     ) -> Result<()> {
+        #[cfg(test)]
+        abi::check(kernel, N)?;
         #[cfg(feature = "cuda-timing")]
         let (profile, started) = {
             let mut profile = self.profile.lock().expect("CUDA timing lock");

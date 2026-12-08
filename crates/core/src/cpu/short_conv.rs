@@ -1,5 +1,6 @@
 //! Incremental depthwise convolution with one causal history per channel.
 
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct ShortConv {
     history: Vec<f32>,
     taps: usize,

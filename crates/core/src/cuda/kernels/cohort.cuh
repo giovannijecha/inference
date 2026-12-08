@@ -31,6 +31,15 @@ KERNEL void cohort_rotations(const float *frequencies, float *out,
     rotation_pair(angle, out + 2 * i);
 }
 
+KERNEL void cohort_rotations_table(const float *table, float *out,
+                                   u32 pairs, const u32 *control, u32 count) {
+    const u32 i = block_x() * block_size() + thread_x();
+    if (i >= count * pairs) return;
+    const u32 position = cohort_position(control, count, i / pairs);
+    out[2 * i] = table[2 * (position * pairs + i % pairs)];
+    out[2 * i + 1] = table[2 * (position * pairs + i % pairs) + 1];
+}
+
 KERNEL void cohort_short_conv(const u32 *control, u32 count, u32 layer,
                               const float *filter, float *packed, float *out,
                               u32 width, u32 taps) {

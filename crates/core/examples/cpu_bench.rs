@@ -172,7 +172,10 @@ fn native_sample<'a>(
     #[cfg(feature = "cpu-timing")]
     inference_core::cpu_timing::take_projections();
     #[cfg(feature = "cuda-timing")]
-    inference_core::cuda_timing::take();
+    {
+        inference_core::cuda_timing::take();
+        inference_core::cuda_timing::take_transfers();
+    }
     let start = Instant::now();
     let mut prefill_start = start;
     let mut prefill_end = start;
@@ -181,7 +184,10 @@ fn native_sample<'a>(
     #[cfg(feature = "cpu-timing")]
     let mut prefill_stats = inference_core::cpu_timing::Projections::default();
     #[cfg(feature = "cuda-timing")]
-    let mut cuda_prefill = Vec::new();
+    let mut cuda_prefill = (
+        Vec::new(),
+        inference_core::cuda_timing::Transfers::default(),
+    );
     let result = model.generate_ids(&prompt, args.new_tokens, args.context, |event| {
         let now = Instant::now();
         match event {
@@ -194,7 +200,10 @@ fn native_sample<'a>(
                 }
                 #[cfg(feature = "cuda-timing")]
                 {
-                    cuda_prefill = inference_core::cuda_timing::take();
+                    cuda_prefill = (
+                        inference_core::cuda_timing::take(),
+                        inference_core::cuda_timing::take_transfers(),
+                    );
                 }
             }
             GenerationEvent::Token(_) => {
@@ -233,11 +242,22 @@ fn native_sample<'a>(
     }
     #[cfg(feature = "cuda-timing")]
     {
-        let cuda_decode = inference_core::cuda_timing::take();
-        for (phase, elapsed, stats) in [
+        let cuda_decode = (
+            inference_core::cuda_timing::take(),
+            inference_core::cuda_timing::take_transfers(),
+        );
+        for (phase, elapsed, (stats, transfers)) in [
             ("prefill", ms(prefill_start, prefill_end), cuda_prefill),
             ("decode", ms(first, last), cuda_decode),
         ] {
+            eprintln!(
+                "cuda_transfers prefix={} repeat={repeat} phase={phase} upload_calls={} upload_bytes={} download_calls={} download_bytes={}",
+                prompt.len(),
+                transfers.upload_calls,
+                transfers.upload_bytes,
+                transfers.download_calls,
+                transfers.download_bytes
+            );
             for kernel in stats {
                 eprintln!(
                     "cuda_profile prefix={} repeat={} phase={phase} loop_ms={elapsed:.6} kernel={} calls={} device_ms={:.6} wall_ms={:.6}",
@@ -318,6 +338,14 @@ fn main() -> Result<()> {
         None => Model::load_on(&args.model, args.device())?,
     };
     let load_ms = ms(started, Instant::now());
+    #[cfg(feature = "cuda-timing")]
+    {
+        let t = inference_core::cuda_timing::take_transfers();
+        eprintln!(
+            "cuda_transfers phase=load upload_calls={} upload_bytes={} download_calls={} download_bytes={}",
+            t.upload_calls, t.upload_bytes, t.download_calls, t.download_bytes
+        );
+    }
     if args.context > model.context_limit() {
         return Err(
             io::Error::other(format!("model context limit: {}", model.context_limit())).into(),

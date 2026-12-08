@@ -1,16 +1,22 @@
-//! Byte-level BPE for the pinned LFM3 GGUF tokenizer.
+//! Byte-level BPE for the verified LFM3 and Mellum GGUF tokenizers.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
-use crate::{Error, Result};
+use crate::{Error, Result, gguf::Gguf};
 
 mod pretokenizer;
 #[cfg(test)]
 mod tests;
 mod unicode;
 
-use pretokenizer::piece_len;
+use pretokenizer::{mellum_piece_len, piece_len};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pretokenizer {
+    Lfm2,
+    Mellum2,
+}
 
 const NORMAL: i32 = 1;
 const UNKNOWN: i32 = 2;
@@ -20,6 +26,7 @@ const UNUSED: i32 = 5;
 const END_OF_TEXT: &str = "<|endoftext|>";
 
 /// The byte-level BPE tokenizer for raw text and generated token IDs.
+#[derive(PartialEq, Eq)]
 pub struct Tokenizer {
     pieces: Vec<Option<Box<[u8]>>>,
     byte_ids: [u32; 256],
@@ -30,14 +37,16 @@ pub struct Tokenizer {
     merges: HashMap<(u32, u32), Merge>,
     eos: u32,
     end_of_text: Option<u32>,
+    pretokenizer: Pretokenizer,
 }
 
+#[derive(PartialEq, Eq)]
 struct UserPiece {
     text: Box<str>,
     id: u32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Merge {
     rank: usize,
     token: u32,
@@ -57,11 +66,22 @@ struct Scratch {
 }
 
 impl Tokenizer {
+    #[cfg(test)]
     pub(crate) fn new(
         tokens: Vec<String>,
         types: Vec<i32>,
         merges: Vec<String>,
         eos: u32,
+    ) -> Result<Self> {
+        Self::new_with_pretokenizer(tokens, types, merges, eos, Pretokenizer::Lfm2)
+    }
+
+    fn new_with_pretokenizer(
+        tokens: Vec<String>,
+        types: Vec<i32>,
+        merges: Vec<String>,
+        eos: u32,
+        pretokenizer: Pretokenizer,
     ) -> Result<Self> {
         if tokens.len() != types.len() {
             return Err(Error::Invalid("tokenizer token/type counts differ".into()));
@@ -204,6 +224,7 @@ impl Tokenizer {
             merges: ranked,
             eos,
             end_of_text,
+            pretokenizer,
         })
     }
 
@@ -240,11 +261,15 @@ impl Tokenizer {
 
     fn encode_text(&self, mut text: &str, scratch: &mut Scratch, output: &mut Vec<u32>) {
         while !text.is_empty() {
-            let (piece, rest) = text.split_at(piece_len(text));
+            let len = match self.pretokenizer {
+                Pretokenizer::Lfm2 => piece_len(text),
+                Pretokenizer::Mellum2 => mellum_piece_len(text),
+            };
+            let (piece, rest) = text.split_at(len);
             let bytes = piece.as_bytes();
-            // Lfm2's ignore_merges fast path applies to entire split pieces
-            // only. Other pieces still use the ranked BPE rules.
-            if let Some(&id) = self.whole_piece_ids.get(bytes) {
+            if matches!(self.pretokenizer, Pretokenizer::Lfm2)
+                && let Some(&id) = self.whole_piece_ids.get(bytes)
+            {
                 output.push(id);
             } else {
                 self.encode_piece(bytes, scratch, output);
@@ -353,6 +378,27 @@ impl Tokenizer {
             }
         }
     }
+}
+
+pub(crate) fn read_tokenizer(gguf: &mut Gguf, architecture: &str) -> Result<Tokenizer> {
+    if gguf.text("tokenizer.ggml.model")? != "gpt2" {
+        return Err(Error::unsupported("expected GPT-2 byte BPE"));
+    }
+    let pretokenizer = match (architecture, gguf.text("tokenizer.ggml.pre")?) {
+        ("lfm3", "lfm2") => Pretokenizer::Lfm2,
+        ("mellum", "mellum2") => Pretokenizer::Mellum2,
+        _ => return Err(Error::unsupported("unverified GGUF pre-tokenizer")),
+    };
+    if gguf.flag("tokenizer.ggml.add_bos_token")? || gguf.flag("tokenizer.ggml.add_eos_token")? {
+        return Err(Error::unsupported("automatic BOS or EOS insertion"));
+    }
+    Tokenizer::new_with_pretokenizer(
+        gguf.take_texts("tokenizer.ggml.tokens")?,
+        gguf.take_i32s("tokenizer.ggml.token_type")?,
+        gguf.take_texts("tokenizer.ggml.merges")?,
+        gguf.u32("tokenizer.ggml.eos_token_id")?,
+        pretokenizer,
+    )
 }
 
 // Inverse of the GPT-2 byte alphabet: printable byte ranges keep their code

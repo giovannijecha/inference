@@ -1,4 +1,4 @@
-//! CPU primitives for validated F32 and Q8_0 matrices.
+//! CPU primitives for validated, block-aligned weights.
 
 mod affinity;
 mod attention;
@@ -8,8 +8,12 @@ mod avx2;
 mod avx2_packed;
 mod config;
 mod device;
+mod encoded;
+mod math;
 #[cfg(target_arch = "x86_64")]
 mod packed;
+#[cfg(target_arch = "x86_64")]
+mod quant_packed;
 mod short_conv;
 #[cfg(target_arch = "x86_64")]
 mod team;
@@ -18,8 +22,16 @@ mod vnni;
 
 pub(crate) use crate::ops::WeightType;
 pub(crate) use attention::KvCache;
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) use attention::set_pair_probe;
 pub use config::CpuConfig;
-pub(crate) use device::Cpu;
+pub(crate) use device::{Cpu, Prepared, Projection};
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) use math::LIBM_PROBE;
+use math::half;
+pub(crate) use math::{add_in_place, dot, f32_at, rms_norm, rms_norm_heads, rope, softmax, swiglu};
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) use math::{portable, rotary_pair};
 pub(crate) use short_conv::ShortConv;
 
 /// Explicit selection of the Q8_0 CPU projection. F32 weights always use the
@@ -122,6 +134,7 @@ const Q8_BYTES: usize = 2 + Q8_VALUES;
 pub(crate) struct Matrix {
     kind: WeightType,
     kernel: CpuKernel,
+    columns: usize,
     row_bytes: usize,
     rows: usize,
     storage: Storage,
@@ -133,6 +146,8 @@ enum Storage {
     Encoded(Vec<u8>),
     #[cfg(target_arch = "x86_64")]
     Packed(Box<packed::Packed>),
+    #[cfg(target_arch = "x86_64")]
+    Quant(Box<quant_packed::PackedQuant>),
 }
 
 impl Matrix {
@@ -141,10 +156,7 @@ impl Matrix {
     }
 
     pub(crate) fn columns(&self) -> usize {
-        match self.kind {
-            WeightType::F32 => self.row_bytes / 4,
-            WeightType::Q8_0 => self.row_bytes / Q8_BYTES * Q8_VALUES,
-        }
+        self.columns
     }
 
     /// Constructs a matrix whose byte length and row shape were checked on load.
@@ -167,8 +179,16 @@ impl Matrix {
         #[cfg(not(target_arch = "x86_64"))] _team: Option<()>,
     ) -> crate::Result<Self> {
         debug_assert!(kernel.is_available());
-        let row_bytes = kind.row_bytes(columns).expect("validated matrix row width");
-        debug_assert_eq!(bytes.len() % row_bytes, 0);
+        let row_bytes = kind
+            .row_bytes(columns)
+            .filter(|&n| n != 0)
+            .ok_or_else(|| crate::Error::invalid("CPU matrix row width"))?;
+        if bytes.is_empty() || !bytes.len().is_multiple_of(row_bytes) {
+            return Err(crate::Error::invalid("CPU matrix byte count"));
+        }
+        if !matches!(kind, WeightType::F32 | WeightType::Q8_0) {
+            kind.validate(&bytes)?;
+        }
         let rows = bytes.len() / row_bytes;
         #[cfg(target_arch = "x86_64")]
         let storage = if kind == WeightType::Q8_0
@@ -180,6 +200,15 @@ impl Matrix {
                 packed::Layout::Columns
             };
             Storage::Packed(Box::new(packed::Packed::new(&bytes, row_bytes, layout)?))
+        } else if kernel == CpuKernel::Avx2Packed
+            && matches!(
+                kind,
+                WeightType::Bf16 | WeightType::Q5_0 | WeightType::Q4K | WeightType::Q6K
+            )
+        {
+            Storage::Quant(Box::new(quant_packed::PackedQuant::new(
+                kind, columns, rows, &bytes,
+            )?))
         } else {
             Storage::Encoded(bytes)
         };
@@ -188,6 +217,7 @@ impl Matrix {
         Ok(Self {
             kind,
             kernel,
+            columns,
             row_bytes,
             rows,
             storage,
@@ -203,6 +233,8 @@ impl Matrix {
             Storage::Encoded(bytes) => bytes,
             #[cfg(target_arch = "x86_64")]
             Storage::Packed(packed) => return packed.read_row(row, dst),
+            #[cfg(target_arch = "x86_64")]
+            Storage::Quant(packed) => return packed.read_row(row, dst),
         };
         let start = row * self.row_bytes;
         let row = &bytes[start..start + self.row_bytes];
@@ -223,6 +255,7 @@ impl Matrix {
                     }
                 }
             }
+            kind => encoded::read(kind, row, dst),
         }
     }
 
@@ -233,6 +266,9 @@ impl Matrix {
         debug_assert_eq!(Some(self.row_bytes), self.kind.row_bytes(x.len()));
         let bytes = match &self.storage {
             Storage::Encoded(bytes) => bytes,
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: this layout is constructed only for detected AVX2/F16C.
+            Storage::Quant(packed) => return unsafe { packed.project(x, dst) },
             #[cfg(target_arch = "x86_64")]
             Storage::Packed(packed) => {
                 // SAFETY: packing is selected only after feature detection.
@@ -280,6 +316,7 @@ impl Matrix {
                             .fold(0.0, |sum, (&w, &v)| sum + w as i8 as f32 * v);
                         sum + scale * dot
                     }),
+                kind => encoded::project(kind, row, x),
             };
         }
     }
@@ -310,6 +347,9 @@ impl Matrix {
 
         let bytes = match &self.storage {
             Storage::Encoded(bytes) => bytes,
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: tile shapes and AVX2/F16C support were checked.
+            Storage::Quant(packed) => return unsafe { packed.project(input, output) },
             #[cfg(target_arch = "x86_64")]
             Storage::Packed(packed) => {
                 #[cfg(feature = "cpu-timing")]
@@ -369,100 +409,19 @@ impl Matrix {
             return Err(crate::Error::invalid("CPU projection shape mismatch"));
         }
         #[cfg(target_arch = "x86_64")]
-        if let (Some(team), Storage::Packed(packed)) = (&self.team, &self.storage) {
-            #[cfg(feature = "cpu-timing")]
-            let _timer = crate::cpu_timing::ProjectionTimer::start(true);
-            return team.project(packed, input, output);
+        if let Some(team) = &self.team {
+            return team.project_group([self], [input], [output], count);
         }
+        self.project_serial(input, output, count);
+        Ok(())
+    }
+
+    fn project_serial(&self, input: &[f32], output: &mut [f32], count: usize) {
         if count == 1 {
             self.project(input, output);
         } else {
             self.project_tile(input, output);
         }
-        Ok(())
-    }
-}
-
-pub(crate) fn f32_at(bytes: &[u8]) -> f32 {
-    f32::from_le_bytes(bytes.try_into().expect("four bytes per F32 value"))
-}
-
-fn half(bits: u16) -> f32 {
-    let sign = (u32::from(bits) & 0x8000) << 16;
-    let exponent = (u32::from(bits) >> 10) & 31;
-    let mantissa = u32::from(bits) & 1023;
-    match exponent {
-        0 if mantissa != 0 => {
-            let value = mantissa as f32 * (1.0 / 16_777_216.0);
-            f32::from_bits(sign | value.to_bits())
-        }
-        0 => f32::from_bits(sign),
-        31 => f32::from_bits(sign | 0x7f80_0000 | (mantissa << 13)),
-        _ => f32::from_bits(sign | ((exponent + 112) << 23) | (mantissa << 13)),
-    }
-}
-
-pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
-    debug_assert_eq!(a.len(), b.len());
-    a.iter().zip(b).fold(0.0, |sum, (&a, &b)| sum + a * b)
-}
-
-pub(crate) fn rms_norm(x: &[f32], weight: &[f32], epsilon: f32, dst: &mut [f32]) {
-    let scale = rms_scale(x, epsilon);
-    for ((value, &x), &weight) in dst.iter_mut().zip(x).zip(weight) {
-        *value = x * scale * weight;
-    }
-}
-
-pub(crate) fn rms_norm_in_place(x: &mut [f32], weight: &[f32], epsilon: f32) {
-    debug_assert_eq!(x.len(), weight.len());
-    let scale = rms_scale(x, epsilon);
-    for (value, &w) in x.iter_mut().zip(weight) {
-        *value = *value * scale * w;
-    }
-}
-
-pub(crate) fn rms_norm_heads(x: &mut [f32], weight: &[f32], epsilon: f32) {
-    for head in x.chunks_exact_mut(weight.len()) {
-        rms_norm_in_place(head, weight, epsilon);
-    }
-}
-
-fn rms_scale(x: &[f32], epsilon: f32) -> f32 {
-    (dot(x, x) / x.len() as f32 + epsilon).sqrt().recip()
-}
-
-/// Rotary embedding in split-half order: pair i with i + head_width / 2.
-pub(crate) fn rope(x: &mut [f32], rotations: &[(f32, f32)]) {
-    for head in x.chunks_exact_mut(rotations.len() * 2) {
-        let (left, right) = head.split_at_mut(rotations.len());
-        for ((a, b), &(sin, cos)) in left.iter_mut().zip(right).zip(rotations) {
-            (*a, *b) = (*a * cos - *b * sin, *b * cos + *a * sin);
-        }
-    }
-}
-
-pub(crate) fn softmax(x: &mut [f32]) {
-    let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut total = 0.0;
-    for v in x.iter_mut() {
-        *v = (*v - max).exp();
-        total += *v;
-    }
-    for v in x {
-        *v /= total;
-    }
-}
-
-pub(crate) fn swiglu(gate: &mut [f32], up: &[f32]) {
-    for (gate, &up) in gate.iter_mut().zip(up) {
-        *gate = (*gate / (1.0 + (-*gate).exp())) * up;
-    }
-}
-
-pub(crate) fn add_in_place(dst: &mut [f32], src: &[f32]) {
-    for (dst, &src) in dst.iter_mut().zip(src) {
-        *dst += src;
     }
 }
 

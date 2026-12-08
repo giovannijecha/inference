@@ -70,7 +70,7 @@ fn packed_team_preserves_serial_bits_across_decode_and_partial_prefill() {
         Some(team),
     )
     .unwrap();
-    for count in [1, 2, 7, 8, 9, 13, 128] {
+    for count in [1, 2, 3, 4, 7, 8, 9, 13, 128] {
         let input: Vec<f32> = (0..count * COLUMNS)
             .map(|_| (next() as i8 as f32) / 73.0)
             .collect();
@@ -91,25 +91,81 @@ fn packed_team_preserves_serial_bits_across_decode_and_partial_prefill() {
 }
 
 #[test]
+fn grouped_packed_projections_share_inputs_and_preserve_every_output_bit() {
+    use crate::ops::Ops;
+    if !CpuKernel::Avx2Packed.is_available()
+        || std::thread::available_parallelism().is_ok_and(|n| n.get() < 2)
+    {
+        return;
+    }
+    let cpu = Cpu::configured(CpuConfig {
+        kernel: CpuKernel::Avx2Packed,
+        threads: 2,
+        affinity: None,
+    })
+    .unwrap();
+    let matrices = [29, 67, 11].map(|rows| {
+        let mut bytes = Vec::new();
+        for i in 0..rows * 3 {
+            bytes.extend_from_slice(&0x3400_u16.to_le_bytes());
+            bytes.extend((0..32).map(|k| ((i * 13 + k * 31 + rows) % 253) as u8));
+        }
+        cpu.matrix(WeightType::Q8_0, 96, rows, bytes).unwrap()
+    });
+    let gate = cpu
+        .matrix(
+            WeightType::F32,
+            96,
+            2,
+            [0.03125_f32.to_le_bytes(); 192].concat(),
+        )
+        .unwrap();
+    let group = [&matrices[0], &gate, &matrices[1], &matrices[2]];
+    for count in [1, 7, 17] {
+        let input: Vec<_> = (0..96 * (count + 1))
+            .map(|k| ((k * 7 % 213) as f32 - 56.0) / 113.0)
+            .collect();
+        let mut expected = group.map(|m| vec![f32::INFINITY; m.rows() * (count + 1)]);
+        let mut actual = expected.clone();
+        for (m, out) in group.into_iter().zip(&mut expected) {
+            m.project_serial(&input[..count * 96], &mut out[..count * m.rows()], count);
+        }
+        cpu.project_group(group, &input, actual.each_mut(), count)
+            .unwrap();
+        for (a, b) in actual.iter().zip(&expected) {
+            assert!(a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+    }
+}
+
+#[test]
 fn threaded_attention_preserves_causal_window_and_head_bits() {
-    use crate::ops::{Attention, Batch, Heads, Ops, Sequence};
     if !CpuKernel::Avx2Packed.is_available()
         || std::thread::available_parallelism().is_ok_and(|count| count.get() < 2)
     {
         return;
     }
+    for width in [4, 32] {
+        threaded_attention_wrap(width);
+    }
+}
+
+fn threaded_attention_wrap(width: usize) {
+    use crate::ops::{Attention, Batch, Heads, Ops, Sequence};
     let heads = Heads {
         query: 4,
         kv: 2,
-        width: 4,
+        width,
     };
     let mut serial_cache = KvCache::new(600, heads).unwrap();
-    let mut parallel_cache = KvCache::new(600, heads).unwrap();
+    let mut parallel_cache = KvCache::for_kernel(600, heads, CpuKernel::Avx2Packed).unwrap();
+    let mut ring_cache = KvCache::for_kernel(256, heads, CpuKernel::Avx2Packed).unwrap();
     for position in 0..510 {
-        let key = [position as f32 * 0.001; 8];
-        let value = [position as f32 * 0.002; 8];
+        let key = vec![position as f32 * 0.001; heads.kv_width()];
+        let value = vec![position as f32 * 0.002; heads.kv_width()];
         serial_cache.store(position, &key, &value);
         parallel_cache.store(position, &key, &value);
+        ring_cache.store(position, &key, &value);
     }
     let serial = Cpu::serial(CpuKernel::Avx2Packed);
     let parallel = Cpu::configured(CpuConfig {
@@ -164,10 +220,14 @@ fn threaded_attention_preserves_causal_window_and_head_bits() {
     for (start, count) in [(510, 20), (530, 1)] {
         let expected = run(&serial, &mut serial_cache, start, count);
         let actual = run(&parallel, &mut parallel_cache, start, count);
+        let wrapped = run(&parallel, &mut ring_cache, start, count);
         for (left, right) in [
-            (expected.0, actual.0),
-            (expected.1, actual.1),
-            (expected.2, actual.2),
+            (&expected.0, &actual.0),
+            (&expected.1, &actual.1),
+            (&expected.2, &actual.2),
+            (&expected.0, &wrapped.0),
+            (&expected.1, &wrapped.1),
+            (&expected.2, &wrapped.2),
         ] {
             assert_eq!(
                 left.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),

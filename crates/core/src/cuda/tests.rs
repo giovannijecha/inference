@@ -56,6 +56,7 @@ fn encoded(kind: WeightType, columns: usize, rows: usize) -> Vec<u8> {
                     .chain((0..32).map(move |i| (((block * 7 + i * 13) % 63) as i8 - 31) as u8))
             })
             .collect(),
+        _ => unreachable!("legacy CUDA fixture encoding"),
     }
 }
 
@@ -412,9 +413,52 @@ fn normalization_residual_activation_and_rotary_match_scalar() {
     close(&download(&rotations, expected.len()), &expected, 1e-6);
 }
 
+#[test]
+#[ignore = "requires a CUDA device"]
+fn mellum_rms_widths_keep_scalar_square_order() {
+    let d = gpu();
+    let _guard = d.enter().unwrap();
+    for width in [128, 2304] {
+        let input = values(width * 3, 73);
+        let weights = values(width, 89);
+        let mut expected = vec![0.0; input.len()];
+        for (src, dst) in input
+            .chunks_exact(width)
+            .zip(expected.chunks_exact_mut(width))
+        {
+            cpu::rms_norm(src, &weights, 1e-6, dst);
+        }
+        let gpu_input = d.vector(input).unwrap();
+        let gpu_weights = d.vector(weights).unwrap();
+        let mut gpu_output = d.scratch(expected.len()).unwrap();
+        d.norm(&gpu_input, 0..3, &gpu_weights, 1e-6, &mut gpu_output)
+            .unwrap();
+        let actual = download(&gpu_output, expected.len());
+        let max = actual
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        let differing = actual
+            .iter()
+            .zip(&expected)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        println!("rms_width={width} max_abs={max} bit_differences={differing}");
+        assert!(max < 1e-6);
+    }
+}
+
 mod cohort;
 mod cohort_projection;
+mod encoded_matrices;
+mod long_attention;
+mod ordered_signed;
+mod ordered_sum;
+mod paired_attention;
+mod portable_math;
 mod quantized;
 mod quantized_long;
 mod sequence;
 mod storage;
+mod strict_attention;

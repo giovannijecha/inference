@@ -65,6 +65,48 @@ pub(super) fn piece_len(text: &str) -> usize {
     }
 }
 
+/// Mellum2 isolates every Unicode number before GPT-2 style word splitting.
+pub(super) fn mellum_piece_len(text: &str) -> usize {
+    let Some(first) = text.chars().next() else {
+        return 0;
+    };
+    if is_number(first) {
+        return first.len_utf8();
+    }
+    if let Some(len) = ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"]
+        .into_iter()
+        .find(|suffix| text.starts_with(suffix))
+        .map(str::len)
+    {
+        return len;
+    }
+
+    let prefix = usize::from(first == ' ');
+    let body = &text[prefix..];
+    if let Some(next) = body.chars().next() {
+        if is_letter(next) {
+            return prefix + run_len(body, is_letter);
+        }
+        if !next.is_whitespace() && !is_number(next) {
+            return prefix
+                + run_len(body, |c| {
+                    !c.is_whitespace() && !is_letter(c) && !is_number(c)
+                });
+        }
+    }
+
+    let whitespace = run_len(text, char::is_whitespace);
+    if whitespace == text.len() {
+        return whitespace;
+    }
+    // The trailing-space lookahead leaves one whitespace scalar to join
+    // the following word or symbol when the run has multiple scalars.
+    text[..whitespace]
+        .char_indices()
+        .last()
+        .map_or(whitespace, |(last, _)| last.max(first.len_utf8()))
+}
+
 fn contraction_len(text: &str) -> Option<usize> {
     let mut chars = text.strip_prefix('\'')?.chars();
     let first = chars.next()?;
@@ -111,7 +153,7 @@ fn in_ranges(c: char, ranges: &[(u32, u32)]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::piece_len;
+    use super::{mellum_piece_len, piece_len};
 
     fn split(mut text: &str) -> Vec<&str> {
         let mut pieces = Vec::new();
@@ -123,6 +165,30 @@ mod tests {
             text = rest;
         }
         pieces
+    }
+
+    fn split_mellum(mut text: &str) -> Vec<&str> {
+        let mut pieces = Vec::new();
+        while !text.is_empty() {
+            let len = mellum_piece_len(text);
+            assert_ne!(len, 0);
+            let (piece, rest) = text.split_at(len);
+            pieces.push(piece);
+            text = rest;
+        }
+        pieces
+    }
+
+    #[test]
+    fn mellum_isolates_numbers_and_uses_gpt2_word_boundaries() {
+        assert_eq!(
+            split_mellum("abc123 45"),
+            ["abc", "1", "2", "3", " ", "4", "5"]
+        );
+        assert_eq!(split_mellum("hi!there"), ["hi", "!", "there"]);
+        assert_eq!(split_mellum("we're I'M"), ["we", "'re", " I", "'", "M"]);
+        assert_eq!(split_mellum("  hi\n\n"), [" ", " hi", "\n\n"]);
+        assert_eq!(split_mellum("πⅣ٢中"), ["π", "Ⅳ", "٢", "中"]);
     }
 
     #[test]

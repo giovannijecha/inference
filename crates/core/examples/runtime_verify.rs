@@ -17,6 +17,10 @@ mod chat;
 mod context;
 #[path = "runtime_verify/long_chat.rs"]
 mod long_chat;
+#[path = "runtime_verify/long_context.rs"]
+mod long_context;
+#[path = "runtime_verify/raw.rs"]
+mod raw;
 
 use std::{env, error::Error, io, path::PathBuf, time::Duration};
 
@@ -31,6 +35,7 @@ struct Profile {
     tolerance: Option<f32>,
     threads: usize,
     affinity: Option<Vec<usize>>,
+    gpu_layers: Option<usize>,
 }
 
 impl Profile {
@@ -43,9 +48,17 @@ impl Profile {
             .map_or((selection, 1), |(profile, count)| {
                 (profile, count.parse::<usize>().unwrap_or(0))
             });
+        let gpu_layers = selection
+            .strip_prefix("mixed-")
+            .map(str::parse::<usize>)
+            .transpose()?;
+        if gpu_layers == Some(0) {
+            return Err(io::Error::other("mixed placement needs GPU layers").into());
+        }
         let (device, tolerance) = match selection {
             "scalar" if threads == 1 => (Device::Cpu(CpuKernel::Scalar), None),
             "avx2-packed" if threads > 0 => (Device::Cpu(CpuKernel::Avx2Packed), None),
+            _ if gpu_layers.is_some() && threads > 0 => (Device::cuda(0), Some(1e-4)),
             "cuda-f32" => (
                 Device::Cuda {
                     ordinal: 0,
@@ -62,10 +75,13 @@ impl Profile {
             ),
             _ => return Err(io::Error::other(format!("unknown profile: {name}")).into()),
         };
-        if (threads != 1 || affinity.is_some()) && selection != "avx2-packed" {
+        if (threads != 1 || affinity.is_some())
+            && selection != "avx2-packed"
+            && gpu_layers.is_none()
+        {
             return Err(io::Error::other("thread count and affinity require avx2-packed").into());
         }
-        if selection != "avx2-packed" && selection != name {
+        if selection != "avx2-packed" && selection != name && gpu_layers.is_none() {
             return Err(io::Error::other("profile suffixes require avx2-packed").into());
         }
         let affinity = affinity
@@ -81,10 +97,23 @@ impl Profile {
             tolerance,
             threads,
             affinity,
+            gpu_layers,
         })
     }
 
     fn load(&self, path: &std::path::Path) -> VerifyResult<Model> {
+        if let Some(layers) = self.gpu_layers {
+            return Ok(Model::load_mixed(
+                path,
+                CpuConfig {
+                    kernel: CpuKernel::Avx2Packed,
+                    threads: self.threads,
+                    affinity: self.affinity.clone(),
+                },
+                0,
+                layers,
+            )?);
+        }
         if self.threads > 1 || self.affinity.is_some() {
             let kernel = match self.device {
                 Device::Cpu(kernel) => kernel,
@@ -125,6 +154,72 @@ fn main() -> VerifyResult<()> {
         io::Error::other("missing chat, long-chat, context, context-fingerprints or batch mode")
     })?;
     match mode.as_str() {
+        "raw-generate" => {
+            let profile = Profile::parse(&args.next().ok_or("missing raw profile")?)?;
+            let capacity = args.next().ok_or("missing raw capacity")?.parse()?;
+            let manifest = PathBuf::from(args.next().ok_or("missing raw manifest")?);
+            let output = PathBuf::from(args.next().ok_or("missing raw destination")?);
+            require(args.next().is_none(), "unexpected raw generation argument")?;
+            raw::run(&path, profile, capacity, &manifest, &output)
+        }
+        "long-context-diff" => {
+            let capacity = args.next().ok_or("missing populated capacity")?.parse()?;
+            let reference = PathBuf::from(args.next().ok_or("missing reference anchor")?);
+            let actual = PathBuf::from(args.next().ok_or("missing candidate anchor")?);
+            let profile = Profile::parse(&args.next().ok_or("missing candidate profile")?)?;
+            require(args.next().is_none(), "unexpected long comparison argument")?;
+            long_context::diff(&path, capacity, &reference, &actual, &profile)
+        }
+        "long-context-capture" | "long-context-ids" => {
+            let capacity = args.next().ok_or("missing populated capacity")?.parse()?;
+            let profile = if mode == "long-context-capture" {
+                Some(Profile::parse(
+                    &args.next().ok_or("missing capture profile")?,
+                )?)
+            } else {
+                None
+            };
+            let output = PathBuf::from(args.next().ok_or("missing capture destination")?);
+            require(args.next().is_none(), "unexpected long probe argument")?;
+            long_context::capture(&path, capacity, profile, &output)
+        }
+        "long-context-replay" => {
+            let capacity = args
+                .next()
+                .ok_or("long-context-replay requires a capacity")?
+                .parse()?;
+            let anchor = PathBuf::from(
+                args.next()
+                    .ok_or("long-context-replay requires an anchor")?,
+            );
+            let profile = Profile::parse(
+                &args
+                    .next()
+                    .ok_or("long-context-replay requires a profile")?,
+            )?;
+            let output = args.next().map(PathBuf::from);
+            require(
+                args.next().is_none(),
+                "unexpected long-context-replay arguments",
+            )?;
+            long_context::replay(&path, capacity, &anchor, profile, output.as_deref())
+        }
+        "long-context" => {
+            let capacity = args
+                .next()
+                .ok_or("long-context requires a capacity")?
+                .parse()?;
+            let first =
+                Profile::parse(&args.next().ok_or("long-context requires a first profile")?)?;
+            let second = Profile::parse(
+                &args
+                    .next()
+                    .ok_or("long-context requires a second profile")?,
+            )?;
+            let output = args.next().map(PathBuf::from);
+            require(args.next().is_none(), "unexpected long-context arguments")?;
+            long_context::run(&path, capacity, first, second, output.as_deref())
+        }
         #[cfg(feature = "cuda")]
         "batch" => {
             let profile = Profile::parse(&args.next().ok_or("batch requires a CUDA profile")?)?;

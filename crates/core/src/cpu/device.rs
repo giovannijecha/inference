@@ -1,5 +1,10 @@
 //! CPU placement for the shared causal batch recipe.
 
+mod attention;
+mod projection;
+pub(crate) use attention::Prepared;
+pub(crate) use projection::Projection;
+
 use std::ops::Range;
 
 use super::{self as cpu, CpuConfig, CpuKernel, KvCache, Matrix, ShortConv};
@@ -8,6 +13,11 @@ use crate::{
     ops::{Attention, Heads, Ops, Sequence, TileSize, WeightType},
 };
 
+#[cfg(all(test, feature = "cuda"))]
+thread_local! {
+    static TEST_PACKED_CONTEXT_64K: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(crate) struct Cpu {
     kernel: CpuKernel,
     #[cfg(target_arch = "x86_64")]
@@ -15,6 +25,11 @@ pub(crate) struct Cpu {
 }
 
 impl Cpu {
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) fn set_test_packed_context_64k(enabled: bool) {
+        TEST_PACKED_CONTEXT_64K.with(|flag| flag.set(enabled));
+    }
+
     pub(crate) fn kernel(&self) -> CpuKernel {
         self.kernel
     }
@@ -65,6 +80,8 @@ impl Cpu {
 
 impl Ops for Cpu {
     type Matrix = Matrix;
+    #[cfg(feature = "cuda")]
+    type ExpertTable = ();
     type Vector = Vec<f32>;
     type Buffer = Vec<f32>;
     type Ids = ();
@@ -86,6 +103,26 @@ impl Ops for Cpu {
         #[cfg(not(target_arch = "x86_64"))]
         {
             Ok(())
+        }
+    }
+
+    #[cfg(all(test, feature = "cuda"))]
+    fn probe_row(&self, source: &Vec<f32>, len: usize) -> Result<Vec<f32>> {
+        Ok(source
+            .get(..len)
+            .ok_or_else(|| crate::Error::invalid("CPU diagnostic row exceeds buffer"))?
+            .to_vec())
+    }
+
+    fn verified_context_limit(&self) -> usize {
+        if self.kernel == CpuKernel::Avx2Packed {
+            #[cfg(all(test, feature = "cuda"))]
+            if TEST_PACKED_CONTEXT_64K.with(std::cell::Cell::get) {
+                return 65_536;
+            }
+            32_768
+        } else {
+            4096
         }
     }
 
@@ -149,7 +186,16 @@ impl Ops for Cpu {
     }
 
     fn kv_state(&self, context: usize, heads: Heads) -> Result<KvCache> {
-        KvCache::new(context, heads)
+        KvCache::for_kernel(context, heads, self.kernel)
+    }
+
+    fn kv_state_window(
+        &self,
+        context: usize,
+        heads: Heads,
+        window: Option<usize>,
+    ) -> Result<KvCache> {
+        self.kv_state(context.min(window.unwrap_or(context)), heads)
     }
 
     fn logits_buffer(&self, _vocab: usize) -> Result<()> {
@@ -183,7 +229,7 @@ impl Ops for Cpu {
             .enumerate()
         {
             for (value, &frequency) in row.iter_mut().zip(frequencies) {
-                *value = ((batch.start + i) as f32 * frequency).sin_cos();
+                *value = super::math::rotary_pair((batch.start + i) as f32 * frequency);
             }
         }
         Ok(())
@@ -200,6 +246,34 @@ impl Ops for Cpu {
         let x = &input[..count * matrix.columns()];
         let y = &mut output[..count * matrix.rows()];
         matrix.project_checked(x, y, count)
+    }
+
+    fn project_group<const N: usize>(
+        &self,
+        matrices: [&Matrix; N],
+        input: &Vec<f32>,
+        outputs: [&mut Vec<f32>; N],
+        count: usize,
+    ) -> Result<()> {
+        #[cfg(target_arch = "x86_64")]
+        if let (Some(team), Some(first)) = (&self.team, matrices.first())
+            && matrices.iter().all(|m| m.columns() == first.columns())
+        {
+            let active = count
+                .checked_mul(first.columns())
+                .and_then(|len| input.get(..len))
+                .ok_or_else(|| crate::Error::invalid("CPU grouped projection input width"))?;
+            return team.project_group(
+                matrices,
+                [active; N],
+                outputs.map(Vec::as_mut_slice),
+                count,
+            );
+        }
+        for (matrix, out) in matrices.into_iter().zip(outputs) {
+            self.project(matrix, input, out, count)?;
+        }
+        Ok(())
     }
 
     fn norm(
@@ -270,65 +344,29 @@ impl Ops for Cpu {
         let started = std::time::Instant::now();
         let h = args.heads;
         let batch = args.sequence.batch;
-        #[cfg(target_arch = "x86_64")]
-        let team = self
-            .team
-            .as_ref()
-            .filter(|team| team.should_attend(batch.start, batch.count, h));
-        #[cfg(not(target_arch = "x86_64"))]
-        let team: Option<&()> = None;
-        if let Some(team) = team {
-            for i in 0..batch.count {
-                let position = batch.start + i;
-                let q = row_mut(args.q, h.query_width(), i);
-                let k = row_mut(args.k, h.kv_width(), i);
-                let v = row(args.v, h.kv_width(), i);
-                let rotations = row(args.rotations, h.width / 2, i);
-                cpu::rms_norm_heads(q, args.q_norm, args.epsilon);
-                cpu::rms_norm_heads(k, args.k_norm, args.epsilon);
-                cpu::rope(q, rotations);
-                cpu::rope(k, rotations);
-                cache.store(position, k, v);
-            }
-            #[cfg(target_arch = "x86_64")]
-            team.attend(
-                cache,
-                h,
-                batch.start,
-                batch.count,
-                args.window,
-                &args.q[..batch.count * h.query_width()],
-                &args.gates[..batch.count * h.query],
-                &mut args.output[..batch.count * h.query_width()],
-            )?;
-            #[cfg(not(target_arch = "x86_64"))]
-            let _ = team;
-        } else {
-            for i in 0..batch.count {
-                let position = args.sequence.batch.start + i;
-                let q = row_mut(args.q, h.query_width(), i);
-                let k = row_mut(args.k, h.kv_width(), i);
-                let v = row(args.v, h.kv_width(), i);
-                let gates = row(args.gates, h.query, i);
-                let out = row_mut(args.output, h.query_width(), i);
-                let rotations = row(args.rotations, h.width / 2, i);
-                cpu::rms_norm_heads(q, args.q_norm, args.epsilon);
-                cpu::rms_norm_heads(k, args.k_norm, args.epsilon);
-                let first = args
-                    .window
-                    .map_or(0, |window| (position + 1).saturating_sub(window));
-                cpu::rope(q, rotations);
-                cpu::rope(k, rotations);
-                cache.store(position, k, v);
-                h.attend(cache, first, q, &mut args.scores[first..=position], out);
-                for (head, gate) in out.chunks_exact_mut(h.width).zip(gates) {
-                    let scale = (1.0 + (-*gate).exp()).recip();
-                    for value in head {
-                        *value *= scale;
-                    }
-                }
-            }
+        for i in 0..batch.count {
+            let q = row_mut(args.q, h.query_width(), i);
+            let k = row_mut(args.k, h.kv_width(), i);
+            let rotations = row(args.rotations, h.width / 2, i);
+            cpu::rms_norm_heads(q, args.q_norm, args.epsilon);
+            cpu::rms_norm_heads(k, args.k_norm, args.epsilon);
+            cpu::rope(q, rotations);
+            cpu::rope(k, rotations);
         }
+        self.attend_prepared(
+            cache,
+            Prepared {
+                batch,
+                heads: h,
+                window: args.window,
+                query: args.q,
+                key: args.k,
+                value: args.v,
+                gates: Some(args.gates),
+                scores: args.scores,
+                output: args.output,
+            },
+        )?;
         #[cfg(feature = "cpu-timing")]
         crate::cpu_timing::record_attention(started.elapsed());
         Ok(())

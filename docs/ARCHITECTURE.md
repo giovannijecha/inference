@@ -15,6 +15,7 @@ same execution core across models, devices, and clients.
 | `crates/core/src/ops.rs`, `ops/` | Shared device operation semantics, shapes and independent-sequence storage. |
 | `crates/core/src/cuda/` | Native driver binding, device memory, kernel dispatch and original CUDA C++ operations. |
 | `crates/core/src/lfm3.rs`, `lfm3/` | Architecture validation, tensor binding and forward execution. |
+| `crates/core/src/mellum.rs`, `mellum/` | Routed expert layers, local and global attention, checkpoint-specific rotary parameters and device placement. |
 | `crates/core/src/runtime.rs`, `runtime/` | Model dispatch, checked sessions, sequence state and decode cohorts. |
 | `crates/core/src/generation.rs` | Shared greedy/sampled token generation and streaming events. |
 | `crates/core/src/sampling.rs`, `stream.rs` | Seeded sampling and incremental UTF-8 decoding. |
@@ -87,6 +88,13 @@ single-sequence path. Cohort logits and greedy IDs are read per lane;
 sampling remains per request. Cross-request prefill fusion is not part of
 this execution path.
 
+Packed LFM3 CPU decode can likewise evaluate two independent sessions in
+one layer recipe. Its packed projections share weight reads across both
+rows; convolution history, rotary position, attention and KV state remain
+owned by each session. The cohort charges two vocabulary score buffers
+to the shared reservation. Single-lane decode is unchanged. Scalar CPU
+and target-only Mellum CPU do not use this cohort.
+
 CUDA global attention supports the bounded longer context through a larger
 score-buffer kernel and a block-wide merge of 64-token partials. Short
 capacities retain the original short-score and single-warp merge paths.
@@ -105,13 +113,14 @@ Identical logits and settings establish reproducibility; approximate compute
 profiles need not produce identical sampled outputs across backends.
 
 `Model::conversation` creates a conversation on a fixed-capacity `Session`
-using the recognized model-specific text template. It frames the first turn
-with the optional system message and appends only the new user/assistant
-prefix on later turns. All emitted IDs and the closing frame are evaluated
-into the session before committing the exact transcript. The last emitted
-ID on the output-limit path is retained too; a selected end token is not emitted
-and the canonical closing frame is retained once. A fresh replay of those
-same IDs is the correctness oracle for cached turns.
+using the recognized model-specific text template. LFM3 appends the new user
+turn and assistant prefix to its retained IDs. Mellum renders the conversation
+again when a new user turn changes how the template represents prior reasoning.
+The session can rewind to the common prefix if the sliding cache still holds
+every key required by its next query. Otherwise the engine rebuilds the state.
+The session commits the emitted IDs, including the final ID on a length stop,
+and one canonical closing frame. A fresh replay of those IDs is the
+correctness oracle for cached turns.
 
 A conversation turn can be advanced through bounded prefill, single-token
 decode, and closing-frame commit steps. The synchronous conversation API
@@ -157,15 +166,16 @@ state. By default, the service retains at most two conversations and
 processes one connection at a time. Concurrent mode is explicit. One
 compute owner admits bounded work, alternates ready decode with a bounded
 prefill quantum, and completes closing frames before successful terminal
-delivery. Multiple ready CUDA decode lanes can run as a real cohort;
-CPU requests share the same compute team and advance cooperatively.
+delivery. Multiple ready CUDA decode lanes or two packed LFM3 CPU lanes
+can run as a real cohort. Other CPU profiles share one compute team and
+advance cooperatively.
 There is no deliberate batch-formation delay for a lone ready request.
 Retained sessions permit only one active turn. Reset and release are
 explicit; a failed generation or uncertain delivery invalidates retained
 state.
 
-Admission accounts for per-session state and scratch, lazily shared CUDA
-cohorts, and an idle workspace reservation in addition to the one loaded
+Admission accounts for per-session state and scratch, shared decode
+cohort workspaces, and an idle workspace reservation in addition to the one loaded
 model. It enforces configured active, retained, queued and workspace bounds,
 and checks current host/device memory headroom before allocating another
 workspace. Independent, bounded I/O workers and per-connection frame queues

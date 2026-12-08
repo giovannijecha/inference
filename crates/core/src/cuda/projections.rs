@@ -1,5 +1,28 @@
 //! Matrices, shared input preparation and projection dispatch on CUDA.
 
+#[cfg(test)]
+mod packing_tests;
+#[cfg(test)]
+pub(super) mod q4_affine;
+#[cfg(test)]
+mod q4_mma_tests;
+
+use super::context::Kernel;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU8, Ordering};
+
+#[cfg(test)]
+static ENCODED_DIAGNOSTIC_SUM: AtomicU8 = AtomicU8::new(0);
+#[cfg(test)]
+static ENCODED_DIAGNOSTIC_ROLES: AtomicU8 = AtomicU8::new(0xff);
+
+#[cfg(test)]
+pub(super) fn encoded_test_selection() -> (u8, u8) {
+    (
+        ENCODED_DIAGNOSTIC_SUM.load(Ordering::Relaxed),
+        ENCODED_DIAGNOSTIC_ROLES.load(Ordering::Relaxed),
+    )
+}
 use super::{
     ActivationPacking, Cuda, Matrix, Packing,
     buffer::Buffer,
@@ -11,7 +34,60 @@ use crate::{
 };
 
 impl Cuda {
-    fn with_packing(
+    #[cfg(test)]
+    pub(crate) fn set_encoded_diagnostic_sum(mode: u8, roles: u8) {
+        assert!(mode <= 5);
+        ENCODED_DIAGNOSTIC_SUM.store(mode, Ordering::Relaxed);
+        ENCODED_DIAGNOSTIC_ROLES.store(roles, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn project_encoded_diagnostic(
+        &self,
+        matrix: &Matrix,
+        input: &Buffer,
+        output: &mut Buffer,
+        serial: bool,
+    ) -> Result<()> {
+        check_shape(matrix, input, output, 1)?;
+        let encoding = encoded_kind(matrix)?;
+        let kernel = if serial {
+            Kernel::ProjectEncodedSerial
+        } else {
+            Kernel::ProjectEncodedBlockOrdered
+        };
+        launch!(self, (kernel), [dim(matrix.rows).div_ceil(4), 1, 1], 128;
+            matrix.data.pointer(), input.pointer(), output.pointer(),
+            dim(matrix.columns), dim(matrix.rows), encoding)
+    }
+
+    /// Small routed cohorts can keep single-token accumulation order while
+    /// consuming multiple independent rows in the same grid.
+    pub(crate) fn project_small_rows(
+        &self,
+        m: &Matrix,
+        input: &Buffer,
+        output: &mut Buffer,
+        count: usize,
+    ) -> Result<()> {
+        check_shape(m, input, output, count)?;
+        let w = m.data.pointer();
+        let x = input.pointer();
+        let y = output.pointer();
+        let columns = dim(m.columns);
+        let rows = dim(m.rows);
+        match m.kind {
+            WeightType::Q8_0 => {
+                launch!(self, ProjectQ8, [rows.div_ceil(16),dim(count),1],256; w,x,y,columns,rows)
+            }
+            WeightType::F32 => {
+                launch!(self, ProjectF32, [rows.div_ceil(4),dim(count),1],128; w,x,y,columns,rows)
+            }
+            _ => self.project_matrix(m, input, output, count),
+        }
+    }
+
+    pub(super) fn with_packing(
         &self,
         input: &Buffer,
         columns: usize,
@@ -37,6 +113,8 @@ impl Cuda {
                 digits: Buffer::new(&self.context, capacity * 5, false)?,
                 scales: self.allocate(groups, false)?,
                 residuals: self.allocate(capacity, false)?,
+                #[cfg(test)]
+                q4_sums: self.allocate(groups, false)?,
                 flags: self.allocate(groups, false)?,
             }));
         }
@@ -63,7 +141,16 @@ impl Cuda {
         let grid = [rows.div_ceil(16), tokens.div_ceil(threads / 4), 1];
         let split = tokens.is_multiple_of(32)
             && (tokens == 32 || matrix.columns >= 4096 || !tokens.is_multiple_of(threads / 4));
-        if rows.is_multiple_of(16) && split {
+        if rows >= 1024 && rows.is_multiple_of(32) && tokens >= 128 && tokens.is_multiple_of(64) {
+            let (kernel, height) = if split {
+                (Kernel::BatchQ8Int8WideSplit, 32)
+            } else {
+                (Kernel::BatchQ8Int8Wide, 64)
+            };
+            launch!(self, (kernel), [rows / 32, tokens / height, 1], 256;
+                matrix.data.pointer(), matrix.scale_pointer(), scratch.digits.pointer(), scratch.scales.pointer(),
+                scratch.residuals.pointer(), scratch.flags.pointer(), output.pointer(), dim(matrix.columns), rows)
+        } else if rows.is_multiple_of(16) && split {
             launch!(self, BatchQ8Int8SplitK, [rows / 16, tokens / 32, 1], 256;
                 matrix.data.pointer(), matrix.scale_pointer(), scratch.digits.pointer(), scratch.scales.pointer(),
                 scratch.residuals.pointer(), scratch.flags.pointer(), output.pointer(),
@@ -89,6 +176,40 @@ impl Cuda {
         count: usize,
     ) -> Result<()> {
         check_shape(matrix, input, output, count)?;
+        #[cfg(test)]
+        if q4_affine::selected(matrix, count) {
+            return self.q4_affine_projection(matrix, input, output, count, None);
+        }
+        #[cfg(test)]
+        {
+            let (mode, roles) = encoded_test_selection();
+            if mode >= 2
+                && roles & 64 != 0
+                && matrix.kind == WeightType::F32
+                && (matrix.columns, matrix.rows) == (2304, 64)
+            {
+                if mode == 5 {
+                    return launch!(self, ProjectOrderedRows4, [dim(matrix.rows).div_ceil(128),dim(count.div_ceil(4)),1],128;
+                        matrix.data.pointer(), input.pointer(), output.pointer(), dim(matrix.columns), dim(matrix.rows), 0u32, dim(count));
+                }
+                if mode == 4 && matrix.columns.is_multiple_of(32) {
+                    return launch!(self, ProjectF32OrderedWarp, [dim(matrix.rows).div_ceil(4),dim(count),1],128;
+                        matrix.data.pointer(), input.pointer(), output.pointer(), dim(matrix.columns), dim(matrix.rows));
+                }
+                return launch!(self, ProjectF32Serial, [dim(matrix.rows).div_ceil(128),dim(count),1],128;
+                    matrix.data.pointer(), input.pointer(), output.pointer(),
+                    dim(matrix.columns), dim(matrix.rows));
+            }
+            if mode >= 2 && roles & 32 != 0 && matrix.kind == WeightType::Q8_0 {
+                if mode == 5 {
+                    return launch!(self, ProjectOrderedRows4, [dim(matrix.rows).div_ceil(128),dim(count.div_ceil(4)),1],128;
+                        matrix.data.pointer(), input.pointer(), output.pointer(), dim(matrix.columns), dim(matrix.rows), 8u32, dim(count));
+                }
+                return launch!(self, ProjectQ8Scalar, [dim(matrix.rows).div_ceil(128),dim(count),1],128;
+                    matrix.data.pointer(), input.pointer(), output.pointer(),
+                    dim(matrix.columns), dim(matrix.rows));
+            }
+        }
         if matrix.kind == WeightType::Q8_0 && self.quant_planes() != 0 {
             return self.quantized_matrix(matrix, input, output, count);
         }
@@ -115,6 +236,47 @@ impl Cuda {
                 launch!(self, BatchF32, [rows.div_ceil(32), dim(count).div_ceil(32), 1], 256;
                     w, x, y, columns, rows, dim(count))
             }
+            (_, _) => {
+                let encoding = encoded_kind(matrix)?;
+                #[cfg(test)]
+                {
+                    let role = match (matrix.columns, matrix.rows) {
+                        (_, 98_304) => 1,
+                        (4096, 2304) => 2,
+                        (2304, 4096 | 512) => 4,
+                        _ => 8,
+                    };
+                    let mode = if ENCODED_DIAGNOSTIC_ROLES.load(Ordering::Relaxed) & role != 0 {
+                        ENCODED_DIAGNOSTIC_SUM.load(Ordering::Relaxed)
+                    } else {
+                        0
+                    };
+                    let mode = if mode == 4 && !matrix.columns.is_multiple_of(32) {
+                        3
+                    } else {
+                        mode
+                    };
+                    if mode == 5 {
+                        return launch!(self, ProjectOrderedRows4, [rows.div_ceil(128),dim(count.div_ceil(4)),1],128;
+                            w,x,y,columns,rows,encoding,dim(count));
+                    }
+                    let kernel = match mode {
+                        1 => Kernel::ProjectEncodedBlockOrdered,
+                        2 => Kernel::ProjectEncodedSerial,
+                        3 => Kernel::ProjectEncodedRowSerial,
+                        4 => Kernel::ProjectEncodedOrderedWarp,
+                        _ => Kernel::ProjectEncoded,
+                    };
+                    let group = if mode == 3 { 128 } else { 4 };
+                    launch!(self, (kernel), [rows.div_ceil(group), dim(count), 1], 128;
+                        w, x, y, columns, rows, encoding)
+                }
+                #[cfg(not(test))]
+                {
+                    launch!(self, ProjectEncoded, [rows.div_ceil(4), dim(count), 1], 128;
+                        w, x, y, columns, rows, encoding)
+                }
+            }
         }
     }
 
@@ -132,6 +294,24 @@ impl Cuda {
             check_shape(matrix, input, output, count)?;
         }
         let columns = matrices[0].columns;
+        #[cfg(test)]
+        if encoded_test_selection().0 >= 2
+            && encoded_test_selection().1 & 32 != 0
+            && matrices
+                .iter()
+                .any(|matrix| matrix.kind == WeightType::Q8_0)
+        {
+            for (matrix, output) in matrices.into_iter().zip(outputs) {
+                self.project_matrix(matrix, input, output, count)?;
+            }
+            return Ok(());
+        }
+        #[cfg(test)]
+        if matrices.iter().all(|m| m.columns == columns)
+            && matrices.iter().any(|m| q4_affine::selected(m, count))
+        {
+            return self.q4_affine_group(matrices, input, outputs, count);
+        }
         let compatible = matrices
             .iter()
             .all(|m| m.kind == WeightType::Q8_0 && m.columns == columns);
@@ -230,6 +410,24 @@ impl Cuda {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+pub(super) const Q4_PANEL_ENCODING: u32 = 0x104;
+
+pub(super) fn encoded_kind(matrix: &Matrix) -> Result<u32> {
+    #[cfg(test)]
+    if matrix.q4_panels {
+        return Ok(Q4_PANEL_ENCODING);
+    }
+    let kind = matrix.kind;
+    match kind {
+        WeightType::Bf16 => Ok(1),
+        WeightType::Q4K => Ok(4),
+        WeightType::Q5_0 => Ok(5),
+        WeightType::Q6K => Ok(6),
+        _ => Err(Error::unsupported(format!("CUDA matrix encoding {kind:?}"))),
     }
 }
 

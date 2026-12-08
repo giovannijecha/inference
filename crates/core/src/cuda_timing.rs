@@ -1,6 +1,9 @@
 //! Intrusive per-kernel timing; never use this build for performance claims.
 
-use std::{cell::RefCell, collections::BTreeMap};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct KernelTiming {
@@ -10,10 +13,43 @@ pub struct KernelTiming {
     pub wall_ms: f64,
 }
 
+/// Successful explicit host/device copies issued by the calling thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Transfers {
+    pub upload_calls: u64,
+    pub upload_bytes: u64,
+    pub download_calls: u64,
+    pub download_bytes: u64,
+}
+
 thread_local! {
     static STATS: RefCell<BTreeMap<&'static str, KernelTiming>> = const {
         RefCell::new(BTreeMap::new())
     };
+    static TRANSFERS: Cell<Transfers> = Cell::default();
+}
+
+pub(crate) fn upload(bytes: usize) {
+    TRANSFERS.with(|t| {
+        let mut v = t.get();
+        v.upload_calls += 1;
+        v.upload_bytes += bytes as u64;
+        t.set(v);
+    });
+}
+
+pub(crate) fn download(bytes: usize) {
+    TRANSFERS.with(|t| {
+        let mut v = t.get();
+        v.download_calls += 1;
+        v.download_bytes += bytes as u64;
+        t.set(v);
+    });
+}
+
+/// Drain byte and call counts independently of the synchronized kernel times.
+pub fn take_transfers() -> Transfers {
+    TRANSFERS.with(Cell::take)
 }
 
 pub(crate) fn record(name: &'static str, device_ms: f64, wall_ms: f64) {

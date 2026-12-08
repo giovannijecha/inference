@@ -124,8 +124,15 @@ DEVICE float root(float x) {
     return out;
 }
 
+#include "ordered_sum.cuh"
+
 DEVICE float ordered_scale(u32 width, float epsilon, float *scratch) {
-    if (thread_x() == 0) {
+    if (width >= 1024 && block_size() >= 32) {
+        if (thread_x() < 32) {
+            const float sum = ordered_positive_sum(scratch, width);
+            if (thread_x() == 0) scratch[0] = 1.0f / root(sum / static_cast<float>(width) + epsilon);
+        }
+    } else if (thread_x() == 0) {
         float sum = 0.0f;
         // Retain the scalar oracle's F32 addition order in the scale.
         #pragma unroll 16

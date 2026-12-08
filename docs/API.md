@@ -14,15 +14,17 @@ inference serve "/path/to/LFM3-1.7B-Q8_0.gguf" --device cpu --kernel avx2-packed
 ```
 
 Use a CUDA-enabled build and `--device cuda --cuda-compute q16` to select
-the verified Q16 profile. The default device is scalar CPU; no fallback
-occurs. The default model ID is `lfm3-1.7b-q8_0`; `--model-id ID` changes its
-HTTP identifier, not its weights or supported architecture. `--port 0`
+the verified LFM3 Q16 profile. The default device is scalar CPU.
+The model supplies its default HTTP identifier. LFM3 Q8_0 uses
+`lfm3-1.7b-q8_0` and Mellum Thinking Q8_0 uses
+`mellum2.1-12b-a2.5b-thinking-q8_0`. Use `--model-id ID` to choose an
+alias for the loaded file. `--port 0`
 selects an available loopback port reported at readiness. The default port
 is 8080. The process loads the model once, verifies the text profile and
 context, then prints the listening URL. Stop the process to unload the model.
 
-`--context` sets the server capacity (at most the model's verified limit of
-4,096 tokens); the default is that limit. `--max-new-tokens` sets the default
+`--context` sets the server capacity up to the loaded profile's limit.
+The default is that limit. `--max-new-tokens` sets the default
 request output budget (256); the sampling flags described in the README set
 the default sampling policy. No request can load another file, change the
 selected device, or increase the verified context.
@@ -35,7 +37,7 @@ recommendation to use every available CPU.
 
 | Method and path | Result |
 |---|---|
-| `GET /health` | Readiness, model ID, capacity, text capability and retained session count/limit. |
+| `GET /health` | Readiness, model ID, execution placement, capacity, text capability and retained session count/limit. |
 | `GET /v1/models` | One loaded model in the standard model-list shape. |
 | `POST /v1/responses` | Transient text generation. |
 | `POST /v1/sessions` | Start a retained native conversation. |
@@ -66,7 +68,7 @@ inference serve "/path/to/LFM3-1.7B-Q8_0.gguf" --device cuda --cuda-compute q16 
 | Option | Default | Meaning |
 |---|---:|---|
 | `--max-active N` | 1 | Simultaneously admitted generation turns, 1–8; use more than 1 for concurrent scheduling. |
-| `--max-batch N` | 1 | Maximum ready decode lanes per evaluation, at most the active limit; CUDA supports 1–8, CPU requires 1. |
+| `--max-batch N` | 1 | Maximum ready decode lanes per evaluation, at most the active limit. LFM3 supports up to 8 on CUDA and 2 on packed CPU; target-only Mellum supports up to 2 on CUDA or packed mixed placement. Other profiles, including draft-assisted generation, require 1. |
 | `--max-retained N` | 2 | Native conversations kept in memory, 1–8, independently of active turns. |
 | `--max-pending N` | 16 | Concurrent pending request queue, 0–16. |
 | `--workspace-mib N` | 4096 | Combined host/device engine workspace reservation limit, 1–16384 MiB, excluding loaded model weights. |
@@ -74,8 +76,9 @@ inference serve "/path/to/LFM3-1.7B-Q8_0.gguf" --device cuda --cuda-compute q16 
 | `--timing true\|false` | false | Numeric phase/ID timestamps on stderr in concurrent mode; no prompt or generated-text logging. |
 
 The scheduler advances independent conversations on the same model and
-device. CUDA can group ready decode lanes; CPU runs one compute team and
-interleaves generation steps. Long prefill yields at the configured quantum;
+device. CUDA can group ready decode lanes; LFM3 packed CPU can group two
+ready decode lanes on one compute team. Single-lane CPU profiles interleave
+generation steps. Long prefill yields at the configured quantum;
 work is not delayed just to accumulate a batch. This is not fused
 cross-request prefill. The hardware-dependent best batch and prefill
 settings are described with the measured workloads in
@@ -191,14 +194,15 @@ server capacity. For each `POST /v1/sessions/{id}/turns`, send:
 
 The native turn also accepts `top_k` and `seed`, using the same sampler as
 the CLI. The response reports `session_id`, `text`, `token_ids`, newly
-evaluated `input_tokens`, `output_tokens`, prior `cached_tokens`, committed
+evaluated `input_tokens`, `output_tokens`, reused prefix `cached_tokens`, committed
 `position`, `remaining`, and `stop_reason` (`end_of_sequence` or
 `token_limit`). For streaming, the events are `session.started`,
-`text.delta` and `session.completed` (with the full result); on failure
-`session.failed` replaces completion. Completed turns retain their exact
-generated IDs and closing frames in the session. Only new input is evaluated
-on the next turn; neither the client nor the server re-tokenizes committed
-history. Reset clears it; deletion releases the session. Retained state is
+`text.delta` and `session.completed` (with the full result). A failed turn
+emits `session.failed`. LFM3 retains the exact generated IDs and closing
+frame. Mellum's chat template strips the prior assistant's reasoning when a
+new user message arrives. The server reuses the common token prefix while
+its keys are available and evaluates the rest of the canonical conversation.
+Reset clears the conversation. Deletion releases the session. Retained state is
 in-memory only and ends with the process. The default and opt-in concurrent
 limits are described above.
 

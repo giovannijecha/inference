@@ -43,7 +43,83 @@ projection profile. Other unverified architecture/device combinations fail
 explicitly. See [Performance](PERFORMANCE.md) for the numerical gates and
 populated-context coverage.
 
-## Text conversation
+An experimental strict F32 attention path independently populated 65,536
+tokens on both Windows and native Ubuntu WSL against a fixed packed CPU
+anchor. It retained every next-token winner and met the full-logit F32
+tolerance. That path remains test-only; its result does not establish
+qualified 64K API, Q16 or concurrent production configurations.
+
+## Mellum2.1-12B-A2.5B-Thinking
+
+The verified Q8_0 artifact is `Mellum2.1-12B-A2.5B-Thinking-Q8_0.gguf`.
+It contains 12,925,417,760 bytes and has SHA-256
+`69e0ac02a16586c2c9e991f1e3b8a1eb403882e7ab9e69ea01eb23dbbbc6841f`.
+Use revision `42f68c5f53975b7b88bd6dca61161ae88dc3c149`. [Publisher GGUF files](https://huggingface.co/JetBrains/Mellum2.1-12B-A2.5B-Thinking-GGUF/tree/42f68c5f53975b7b88bd6dca61161ae88dc3c149)
+
+Additional pinned development artifacts from that revision are:
+
+| File suffix | Bytes | SHA-256 |
+|---|---:|---|
+| `-Q6_K.gguf` | 10,879,834,400 | `12aec619f6a2c82b1ea8998f03665b3b5fc5bb758af97efdf4b1ec7a822b8668` |
+| `-Q4_K_M.gguf` | 8,071,295,264 | `ecc4d5b8107fc219e23c494b2d107552137637b6c6002ee713e0ba8af7fa2755` |
+| `mtp-Mellum2.1-12B-A2.5B-Thinking-BF16.gguf` | 1,766,609,280 | `9c7b2c37dcdcb28140118debc81175cfc22bb00a7aa51bcaf0be1768bcfd139b` |
+
+The Q6_K and Q4_K_M development profiles have original encoded matrix
+and routed execution primitives, exercised with the actual model tensors.
+Their strict numerical, long-context and quality qualification remains
+separate from Q8_0. The native BF16 artifact above is a draft head, not
+general resident BF16 base-model support.
+
+Each of the 28 layers selects eight of 64 experts. The model has roughly
+12 billion total and 2.5 billion active parameters per token. Seven layers
+use global grouped-query attention with YaRN rotary embeddings. The other
+21 attend to a trained 1,024-token window. The router normalizes the
+selected probabilities before combining the expert outputs.
+
+Two short greedy probes used a configured 512-token session. The raw prompt
+`2 + 2 =` tokenized as `[52, 523, 255, 52, 346]` and generated
+`[255, 54, 233, 233, 1901, 46, 255, 54]`. The Thinking frame for
+`What is 2 + 2?` contained 16 input IDs and generated
+`[23, 233, 20320, 46, 302, 1297, 6617, 46]`. ID 23 opens the reasoning
+segment. Windows scalar, Windows packed CPU and native Linux packed CPU
+under WSL agreed on every generated ID. The Windows scalar and packed
+paths also matched on every full-vocabulary logit fingerprint. Both probes
+stopped at the eight-token test budget.
+
+With 24 packed CPU threads, Q8_0 populated a 16,384-token session on
+Windows and native Ubuntu under WSL. Each run evaluated 16,320 input IDs
+followed by 64 prescribed continuations. All 65 next-token winners
+matched across systems. Across the 98,304 logits at each endpoint, the
+maximum Windows/Linux differences were 0.033344 after prefill and
+0.025921 after the final step. Those differences exceed the strict
+0.0001 numerical threshold.
+
+On Windows and native Linux under WSL, `--device cuda --gpu-layers 12`
+and `--kernel avx2-packed --threads 24` placed the first 16 layers on CPU
+and the final 12 layers and output head on the RTX 5070 Ti Laptop GPU.
+The retained-session endpoint produced all eight Thinking-frame IDs above.
+Terminal chat and the Responses API returned the same text.
+
+The matching `mtp-Mellum2.1-12B-A2.5B-Thinking-BF16.gguf` can be attached
+with `--draft FILE` for greedy generation. The target model verifies each
+proposed ID. On those two short mixed-placement probes, Windows and WSL
+accepted two of five proposals on the raw input and four of four on the
+Thinking frame. Both runs preserved all 16 target IDs. In a separate
+target-only run, two sessions decoded eight steps together on each
+platform. Their two prefix distributions and sixteen decode distributions
+each matched the corresponding single-session replay bit for bit across
+all 98,304 logits. The first lane used a five-ID prompt and the second a
+twenty-ID prompt.
+
+The resident Q4_K_M backend populated 8,128 prefix IDs and 64 forced
+continuation IDs on Windows and native Ubuntu WSL. Both CUDA runs
+produced identical full-vocabulary distributions at the prefix and final
+positions and agreed on all 65 winners. Packed CPU and CUDA on Windows
+also agreed on those winners. Their largest full-logit differences were
+0.02238 at the prefix and 0.11056 after the continuation, above the
+0.0001 strict qualification limit for this configuration.
+
+## LFM3 text conversation
 
 The pinned GGUF contains the LFM3 chat template and associated control
 tokens. Inference recognizes this exact template profile and token
@@ -71,9 +147,13 @@ Use `Get-FileHash -Algorithm SHA256` on Windows or `sha256sum` on Linux to
 verify the downloaded file. The engine accepts a caller-supplied local path;
 it does not fetch or convert weights.
 
-- Little-endian, single-file GGUF v3; file limit 2 GiB, header limit 16 MiB.
-- F32 vectors and F32 or Q8_0 matrices for the implemented architecture profile.
-- At most 4,096 session tokens and a conservative 256 MiB KV budget. The
+- The reader accepts little-endian single-file GGUF v3 with a 32 GiB file
+  limit and a 16 MiB header limit. It validates offsets, sizes, block
+  boundaries, overlaps and the shapes of individual expert slices before
+  a device consumes a tensor. Trained-model coverage is specific to the
+  profiles above.
+- The LFM3 adapter binds F32 vectors and F32 or Q8_0 matrices.
+- The established LFM3 regression profile uses 4,096 session tokens. The
   checkpoint declares a training context of 262,144 tokens; this does not
   override the engine's independently verified limit. The input, requested
   output and (for conversation) closing frame must fit the remaining context.

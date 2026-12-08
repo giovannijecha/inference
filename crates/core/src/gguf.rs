@@ -1,5 +1,8 @@
 //! Bounded reader for the supported GGUF v3 subset.
 
+mod metadata;
+mod series;
+mod tensor;
 #[cfg(test)]
 mod tests;
 
@@ -11,12 +14,18 @@ use std::{
 };
 
 use crate::{Error, Result, cpu, ops::WeightType};
+use metadata::Reader;
+use series::{read_allocated, read_expert_series, read_expert_series_prefetched};
+use tensor::ggml_type;
+pub(crate) use tensor::{GgmlType, GgufTensor};
 
-const MAX_FILE_BYTES: u64 = 2 << 30;
+const MAX_FILE_BYTES: u64 = 32 << 30;
 const MAX_HEADER_BYTES: u64 = 16 << 20;
 const MAX_RECORDS: u64 = 4096;
 const MAX_ARRAY_ITEMS: u64 = 1 << 20;
 const MAX_STRING_BYTES: u64 = 1 << 20;
+const MAX_TENSOR_DIM: u64 = 1 << 24;
+const MAX_READ_BYTES: u64 = 1 << 30;
 
 #[derive(Debug)]
 enum Value {
@@ -31,22 +40,15 @@ enum Value {
 }
 
 #[derive(Debug)]
-struct Tensor {
-    shape: Vec<usize>,
-    kind: WeightType,
-    offset: u64,
-    bytes: usize,
-}
-
-#[derive(Debug)]
 struct Catalog {
     metadata: HashMap<String, Value>,
-    tensors: HashMap<String, Tensor>,
+    tensors: HashMap<String, GgufTensor>,
 }
 
 pub(crate) struct Gguf {
     file: File,
     catalog: Catalog,
+    prefetch_experts: bool,
 }
 
 impl Gguf {
@@ -61,11 +63,33 @@ impl Gguf {
         Ok(Self {
             file: reader.into_inner(),
             catalog,
+            prefetch_experts: match std::env::var("INFERENCE_EXPERIMENT_GGUF_READAHEAD").as_deref()
+            {
+                Ok("1") => true,
+                Ok("0") => false,
+                _ => cfg!(windows),
+            },
         })
     }
 
     pub(crate) fn keys(&self) -> impl Iterator<Item = &str> {
         self.catalog.metadata.keys().map(String::as_str)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn tensor_sizes(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.catalog
+            .tensors
+            .iter()
+            .map(|(name, tensor)| (name.as_str(), tensor.bytes))
+    }
+
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) fn tensor_kinds(&self) -> impl Iterator<Item = (&str, WeightType)> {
+        self.catalog
+            .tensors
+            .iter()
+            .map(|(name, tensor)| (name.as_str(), tensor.kind()))
     }
 
     pub(crate) fn contains_key(&self, key: &str) -> bool {
@@ -145,11 +169,24 @@ impl Gguf {
         columns: usize,
         rows: usize,
     ) -> Result<(WeightType, Vec<u8>)> {
-        self.tensor(name, &[columns, rows], false)
+        let tensor = self.take_matrix(name, columns, rows)?;
+        let kind = match tensor.kind {
+            GgmlType::F32 | GgmlType::Q8_0 => tensor.kind,
+            kind => {
+                return Err(Error::unsupported(format!(
+                    "GGUF tensor type {kind:?} has no legacy execution kernel"
+                )));
+            }
+        };
+        Ok((kind, self.read_matrix(&tensor)?))
     }
 
     pub(crate) fn floats(&mut self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
-        let (_, bytes) = self.tensor(name, shape, true)?;
+        let tensor = self.take_tensor(name, shape)?;
+        if tensor.kind != GgmlType::F32 {
+            return Err(Error::unsupported(format!("tensor {name} must be F32")));
+        }
+        let bytes = self.read_bytes(tensor.offset, tensor.bytes)?;
         let values: Vec<_> = bytes.chunks_exact(4).map(cpu::f32_at).collect();
         if values.iter().any(|value| !value.is_finite()) {
             return Err(Error::invalid(format!(
@@ -159,16 +196,30 @@ impl Gguf {
         Ok(values)
     }
 
-    fn tensor(
+    pub(crate) fn take_matrix(
         &mut self,
         name: &str,
-        shape: &[usize],
-        require_f32: bool,
-    ) -> Result<(WeightType, Vec<u8>)> {
+        columns: usize,
+        rows: usize,
+    ) -> Result<GgufTensor> {
+        self.take_tensor(name, &[columns, rows])
+    }
+
+    pub(crate) fn take_experts(
+        &mut self,
+        name: &str,
+        columns: usize,
+        rows: usize,
+        experts: usize,
+    ) -> Result<GgufTensor> {
+        self.take_tensor(name, &[columns, rows, experts])
+    }
+
+    fn take_tensor(&mut self, name: &str, shape: &[usize]) -> Result<GgufTensor> {
         let tensor = self
             .catalog
             .tensors
-            .remove(name)
+            .get(name)
             .ok_or_else(|| Error::invalid(format!("missing tensor {name}")))?;
         if tensor.shape != shape {
             return Err(Error::invalid(format!(
@@ -176,25 +227,84 @@ impl Gguf {
                 tensor.shape
             )));
         }
-        if require_f32 && tensor.kind != WeightType::F32 {
-            return Err(Error::unsupported(format!("tensor {name} must be F32")));
-        }
-        self.file.seek(SeekFrom::Start(tensor.offset))?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(tensor.bytes)
-            .map_err(|_| Error::invalid(format!("could not allocate tensor {name}")))?;
-        bytes.resize(tensor.bytes, 0);
-        self.file.read_exact(&mut bytes)?;
-        Ok((tensor.kind, bytes))
+        Ok(self
+            .catalog
+            .tensors
+            .remove(name)
+            .expect("validated tensor exists"))
     }
 
-    pub(crate) fn finish(self) -> Result<()> {
+    pub(crate) fn read_matrix(&mut self, tensor: &GgufTensor) -> Result<Vec<u8>> {
+        if tensor.shape.len() != 2 {
+            return Err(Error::invalid("expected a rank-two GGUF tensor"));
+        }
+        self.read_bytes(tensor.offset, tensor.bytes)
+    }
+
+    /// Reads expert slabs in file order using one seek and one bounded buffer
+    /// per callback. A range of one reads a selected expert without other slabs.
+    pub(crate) fn for_each_expert(
+        &mut self,
+        tensor: &GgufTensor,
+        visit: impl FnMut(Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
+        self.for_each_expert_range(tensor, 0, tensor.shape.last().copied().unwrap_or(0), visit)
+    }
+
+    pub(crate) fn for_each_expert_range(
+        &mut self,
+        tensor: &GgufTensor,
+        start: usize,
+        count: usize,
+        visit: impl FnMut(Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
+        let slab_bytes = tensor.expert_bytes()?;
+        if count == 0
+            || start
+                .checked_add(count)
+                .is_none_or(|end| end > tensor.shape[2])
+        {
+            return Err(Error::invalid("invalid GGUF expert range"));
+        }
+        let relative = slab_bytes
+            .checked_mul(start as u64)
+            .ok_or_else(|| Error::invalid("GGUF expert offset overflow"))?;
+        let offset = tensor
+            .offset
+            .checked_add(relative)
+            .ok_or_else(|| Error::invalid("GGUF expert offset overflow"))?;
+        let length = checked_read_length(slab_bytes)?;
+        if self.prefetch_experts && count >= 3 && length <= 8 << 20 {
+            read_expert_series_prefetched(&mut self.file, offset, length, count, visit)
+        } else {
+            read_expert_series(&mut self.file, offset, length, count, visit)
+        }
+    }
+
+    fn read_bytes(&mut self, offset: u64, length: u64) -> Result<Vec<u8>> {
+        let length = checked_read_length(length)?;
+        self.file.seek(SeekFrom::Start(offset))?;
+        read_allocated(&mut self.file, length)
+    }
+
+    pub(crate) fn validate_catalog(&self) -> Result<()> {
         if let Some(name) = self.catalog.tensors.keys().min() {
             return Err(Error::unsupported(format!("unexpected tensor {name}")));
         }
         Ok(())
     }
+
+    pub(crate) fn finish(self) -> Result<()> {
+        self.validate_catalog()
+    }
+}
+
+fn checked_read_length(length: u64) -> Result<usize> {
+    if length > MAX_READ_BYTES {
+        return Err(Error::unsupported("GGUF tensor read exceeds 1 GiB"));
+    }
+    usize::try_from(length)
+        .map_err(|_| Error::unsupported("GGUF tensor read exceeds platform address space"))
 }
 
 fn bad_key(key: &str, kind: &str) -> Error {
@@ -204,7 +314,7 @@ fn bad_key(key: &str, kind: &str) -> Error {
 impl Catalog {
     fn read(source: impl Read, file_bytes: u64) -> Result<Self> {
         if file_bytes > MAX_FILE_BYTES {
-            return Err(Error::unsupported("GGUF files larger than 2 GiB"));
+            return Err(Error::unsupported("GGUF files larger than 32 GiB"));
         }
         let limit = file_bytes.min(MAX_HEADER_BYTES);
         let mut reader = Reader(source.take(limit));
@@ -243,34 +353,26 @@ impl Catalog {
             }
             let mut shape = Vec::with_capacity(rank);
             for _ in 0..rank {
-                let size = reader.count(MAX_FILE_BYTES, "tensor dimension")?;
+                let size = reader.count(MAX_TENSOR_DIM, "tensor dimension")?;
                 if size == 0 {
                     return Err(Error::invalid(format!("zero dimension in tensor {name}")));
                 }
                 shape.push(size);
             }
-            let kind = match reader.u32()? {
-                0 => WeightType::F32,
-                8 => WeightType::Q8_0,
-                id => {
-                    return Err(Error::unsupported(format!(
-                        "tensor {name} has GGUF type {id}"
-                    )));
-                }
-            };
+            let kind = ggml_type(reader.u32()?)?;
             let bytes = kind
-                .row_bytes(shape[0])
+                .row_bytes_u64(shape[0] as u64)
                 .and_then(|row_bytes| {
                     shape[1..]
                         .iter()
-                        .try_fold(row_bytes, |total, size| total.checked_mul(*size))
+                        .try_fold(row_bytes, |total, size| total.checked_mul(*size as u64))
                 })
                 .ok_or_else(|| Error::invalid(format!("invalid byte size for tensor {name}")))?;
             let offset = reader.u64()?;
             if offset % alignment != 0 {
                 return Err(Error::invalid(format!("unaligned tensor {name}")));
             }
-            let tensor = Tensor {
+            let tensor = GgufTensor {
                 shape,
                 kind,
                 offset,
@@ -281,7 +383,10 @@ impl Catalog {
             }
         }
         let header_bytes = limit - reader.0.limit();
-        let data_start = header_bytes.div_ceil(alignment) * alignment;
+        let data_start = header_bytes
+            .checked_add(alignment - 1)
+            .map(|n| n / alignment * alignment)
+            .ok_or_else(|| Error::invalid("GGUF header alignment overflow"))?;
         if data_start > file_bytes {
             return Err(Error::invalid("truncated GGUF header padding"));
         }
@@ -294,7 +399,7 @@ impl Catalog {
                 .ok_or_else(|| Error::invalid("tensor offset overflow"))?;
             let end = tensor
                 .offset
-                .checked_add(tensor.bytes as u64)
+                .checked_add(tensor.bytes)
                 .ok_or_else(|| Error::invalid("tensor size overflow"))?;
             if tensor.offset < previous_end || end > file_bytes {
                 return Err(Error::invalid("overlapping or truncated GGUF tensor data"));
@@ -302,125 +407,5 @@ impl Catalog {
             previous_end = end;
         }
         Ok(Self { metadata, tensors })
-    }
-}
-
-struct Reader<R>(std::io::Take<R>);
-
-impl<R: Read> Reader<R> {
-    fn bytes<const N: usize>(&mut self) -> Result<[u8; N]> {
-        let mut bytes = [0; N];
-        self.0.read_exact(&mut bytes)?;
-        Ok(bytes)
-    }
-
-    fn u64(&mut self) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.bytes()?))
-    }
-
-    fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.bytes()?))
-    }
-
-    fn count(&mut self, limit: u64, label: &str) -> Result<usize> {
-        let count = self.u64()?;
-        if count > limit {
-            return Err(Error::invalid(format!("{label} exceeds the reader limit")));
-        }
-        Ok(count as usize)
-    }
-
-    fn text(&mut self) -> Result<String> {
-        let len = self.count(MAX_STRING_BYTES, "string length")?;
-        if len as u64 > self.0.limit() {
-            return Err(Error::invalid("truncated GGUF string"));
-        }
-        let mut bytes = vec![0; len];
-        self.0.read_exact(&mut bytes)?;
-        String::from_utf8(bytes).map_err(|_| Error::invalid("GGUF string is not UTF-8"))
-    }
-
-    fn skip(&mut self, bytes: usize) -> Result<()> {
-        if std::io::copy(&mut (&mut self.0).take(bytes as u64), &mut std::io::sink())?
-            != bytes as u64
-        {
-            return Err(Error::invalid("truncated GGUF metadata"));
-        }
-        Ok(())
-    }
-
-    fn value(&mut self, kind: u32, key: &str) -> Result<Value> {
-        Ok(match kind {
-            4 => Value::U32(self.u32()?),
-            6 => Value::F32(f32::from_le_bytes(self.bytes()?)),
-            7 => Value::Bool(self.boolean()?),
-            8 => Value::Text(self.text()?),
-            9 => self.array(key)?,
-            id => {
-                self.skip(scalar_bytes(id)?)?;
-                Value::Ignored
-            }
-        })
-    }
-
-    fn boolean(&mut self) -> Result<bool> {
-        match self.bytes::<1>()?[0] {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(Error::invalid("GGUF bool must be 0 or 1")),
-        }
-    }
-
-    fn array(&mut self, key: &str) -> Result<Value> {
-        let kind = self.u32()?;
-        let count = self.count(MAX_ARRAY_ITEMS, "metadata array length")?;
-        if kind == 8 {
-            if (count as u64) * 8 > self.0.limit() {
-                return Err(Error::invalid("truncated GGUF string array"));
-            }
-            if matches!(key, "tokenizer.ggml.tokens" | "tokenizer.ggml.merges") {
-                let mut texts = Vec::with_capacity(count);
-                for _ in 0..count {
-                    texts.push(self.text()?);
-                }
-                return Ok(Value::Texts(texts));
-            }
-            for _ in 0..count {
-                let len = self.count(MAX_STRING_BYTES, "string length")?;
-                self.skip(len)?;
-            }
-        } else {
-            let len = count * scalar_bytes(kind)?;
-            if len as u64 > self.0.limit() {
-                return Err(Error::invalid("truncated GGUF scalar array"));
-            }
-            match (kind, key) {
-                (5, "tokenizer.ggml.token_type" | "lfm3.attention.head_count_kv") => {
-                    let values = (0..count)
-                        .map(|_| Ok(i32::from_le_bytes(self.bytes()?)))
-                        .collect::<Result<_>>()?;
-                    return Ok(Value::I32s(values));
-                }
-                (7, "lfm3.attention.sliding_window_pattern") => {
-                    let values = (0..count).map(|_| self.boolean()).collect::<Result<_>>()?;
-                    return Ok(Value::Bools(values));
-                }
-                _ => {}
-            }
-            self.skip(len)?;
-        }
-        Ok(Value::Ignored)
-    }
-}
-
-fn scalar_bytes(kind: u32) -> Result<usize> {
-    match kind {
-        0 | 1 | 7 => Ok(1),
-        2 | 3 => Ok(2),
-        4..=6 => Ok(4),
-        10..=12 => Ok(8),
-        _ => Err(Error::unsupported(format!(
-            "GGUF metadata element type {kind}"
-        ))),
     }
 }

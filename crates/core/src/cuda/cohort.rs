@@ -195,6 +195,11 @@ impl CohortOps for Cuda {
                 && pairs > 0
                 && dst.len() >= 2 * rows.count * pairs,
         )?;
+        #[cfg(test)]
+        if let Some(table) = self.rotary_table(frequencies)? {
+            return launch!(self, CohortRotationsTable, grid(rows.count * pairs, 256), 256;
+                table, dst.pointer(), dim(pairs), rows.ids.pointer(), dim(rows.count));
+        }
         launch!(self, CohortRotations, grid(rows.count * pairs, 256), 256;
             frequencies.pointer(), dst.pointer(), dim(pairs), rows.ids.pointer(), dim(rows.count))
     }

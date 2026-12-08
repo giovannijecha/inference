@@ -1,6 +1,7 @@
 // Lossless Q8_0 fragment storage and F32 embedding/projection kernels.
 #pragma once
 #include "common.cuh"
+#include "encoded.cuh"
 
 using U32x4 = u32 __attribute__((ext_vector_type(4)));
 using F32x4 = float __attribute__((ext_vector_type(4)));
@@ -47,9 +48,13 @@ KERNEL void embed(const u8 *weights, const u32 *ids, float *out,
     if (index >= columns * count) return;
     const u32 column = index % columns;
     const u32 token = ids[1 + index / columns];
-    out[index] = kind == 8
-        ? q8_weight(weights, columns, rows, token, column)
-        : reinterpret_cast<const float *>(weights)[token * columns + column];
+    if (kind == 8) {
+        out[index] = q8_weight(weights, columns, rows, token, column);
+    } else if (kind == 0) {
+        out[index] = reinterpret_cast<const float *>(weights)[token * columns + column];
+    } else {
+        out[index] = encoded_at(weights, token, columns, column, kind);
+    }
 }
 
 DEVICE float dot_four(u32 packed, F32x4 input) {
@@ -107,7 +112,8 @@ DEVICE void project_q8_tile(const u8 *weights, const float *input, float *out,
 
 KERNEL void project_q8(const u8 *weights, const float *input, float *out,
                        u32 columns, u32 rows) {
-    project_q8_tile(weights, input, out, columns, rows, block_x());
+    const unsigned long long token = block_y();
+    project_q8_tile(weights, input + token * columns, out + token * rows, columns, rows, block_x());
 }
 
 KERNEL void project_q8_group4(const u8 *w0, const u8 *w1, const u8 *w2, const u8 *w3,
@@ -187,6 +193,9 @@ KERNEL void project_swiglu_q8(const u8 *gate, const u8 *up, const float *input,
 
 KERNEL void project_f32(const u8 *weights, const float *input, float *out,
                         u32 columns, u32 rows) {
+    const unsigned long long token = block_y();
+    input += token * columns;
+    out += token * rows;
     const u32 tid = thread_x();
     const u32 lane = tid % 32;
     const u32 row = block_x() * (block_size() / 32) + tid / 32;

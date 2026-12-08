@@ -2,6 +2,26 @@
 
 use std::io;
 
+pub(super) fn host_headroom(context: usize, total: usize) -> usize {
+    let ordinary = (total / 20).max(512 * 1024 * 1024);
+    if context <= 4096 {
+        return ordinary;
+    }
+    #[cfg(windows)]
+    let floor = 3 * 1024 * 1024 * 1024;
+    #[cfg(target_os = "linux")]
+    let floor = if std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .is_ok_and(|release| release.to_ascii_lowercase().contains("microsoft"))
+    {
+        1536 * 1024 * 1024
+    } else {
+        0
+    };
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let floor = 0;
+    ordinary.max(floor)
+}
+
 #[cfg(windows)]
 pub(super) fn host_memory() -> io::Result<(usize, usize)> {
     #[repr(C)]

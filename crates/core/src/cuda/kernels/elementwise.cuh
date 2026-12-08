@@ -175,3 +175,12 @@ KERNEL void rotations(const float *frequencies, float *out, u32 pairs,
     const float angle = static_cast<float>(cursor[0] + i / pairs) * frequencies[i % pairs];
     rotation_pair(angle, out + i * 2);
 }
+
+KERNEL void rotations_table(const float *table, float *out, u32 pairs,
+                            const u32 *cursor, u32 count) {
+    const u32 i = block_x() * block_size() + thread_x();
+    if (i >= count * pairs) return;
+    const u32 position = cursor[0] + i / pairs;
+    out[2 * i] = table[2 * (position * pairs + i % pairs)];
+    out[2 * i + 1] = table[2 * (position * pairs + i % pairs) + 1];
+}

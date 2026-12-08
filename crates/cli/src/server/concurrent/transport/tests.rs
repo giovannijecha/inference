@@ -134,7 +134,9 @@ fn ingress_stages_eight_connections_while_worker_is_busy() {
     let mut response = String::new();
     first.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 200 OK"));
-    for mut client in clients {
+    // Reply to every staged request before reading the clients. The OS may
+    // accept established connections in a different order than connect().
+    for _ in &clients {
         loop {
             match transport.recv_timeout(Duration::from_secs(5)).unwrap() {
                 Event::Request { mut sink, .. } => {
@@ -145,6 +147,8 @@ fn ingress_stages_eight_connections_while_worker_is_busy() {
                 Event::Fatal(error) => panic!("transport failure: {error}"),
             }
         }
+    }
+    for mut client in clients {
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();

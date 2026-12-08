@@ -172,7 +172,7 @@ DEVICE void attention_impl(const float *q, const float *k, const float *v,
     for (u32 t = thread_x(); t < length; t += block_size())
         scores[t] /= total;
     barrier();
-    const float gate = sigmoid(gates[i]);
+    const float gate = gates == nullptr ? 1.0f : sigmoid(gates[i]);
     for (u32 d = thread_x(); d < width; d += block_size()) {
         float sum = 0.0f;
         for (u32 t = 0; t < length; ++t)
@@ -202,7 +202,7 @@ KERNEL void attention_long(const float *q, const float *k, const float *v,
                            const float *gates, float *out, const u32 *cursor,
                            u32 query, u32 kv, u32 width, u32 window,
                            u32 capacity, u32 ring_mask, u8 *digits, float *scales, u32 *flags) {
-    attention_impl<INFERENCE_MAX_CONTEXT_TOKENS>(q, k, v, keys, values, gates, out,
+    attention_impl<4096>(q, k, v, keys, values, gates, out,
                          block_x(), cursor[0] + block_x() / query, cursor[0],
                          query, kv, width, window, capacity, ring_mask, digits, scales, flags);
 }
@@ -341,7 +341,7 @@ KERNEL void commit_attention(const float *k, const float *v,
 DEVICE void merge_attention_values(const float *base, const float *weights,
                            const float *gates, float *out, float denominator,
                            u32 head, u32 width, u32 chunks, u8 *digits, float *scales, u32 *flags) {
-    const float gate = sigmoid(gates[head]);
+    const float gate = gates == nullptr ? 1.0f : sigmoid(gates[head]);
     for (u32 d = thread_x(); d < width; d += block_size()) {
         float sum = 0.0f;
         for (u32 c = 0; c < chunks; ++c)
@@ -372,15 +372,42 @@ KERNEL void attention_merge(const float *partials, const float *gates, float *ou
     merge_attention_values(base, weights, gates, out, denominator, head, width, chunks, digits, scales, flags);
 }
 
-// A 4,096-token global cache has 64 independent 64-token chunks. Reduce
-// across the block rather than reading beyond the short single-warp layout.
+// Keep the original ordered merge through 128 chunks. Larger contexts use
+// bounded scratch and re-read chunk weights in causal order for each value.
 DEVICE void attention_merge_long_impl(const float *partials, const float *gates, float *out,
                             u32 head, u32 width, u32 chunks, u8 *digits, float *scales, u32 *flags) {
-    static_assert((INFERENCE_MAX_CONTEXT_TOKENS + 63) / 64 <= 128, "long merge needs a larger block");
-    SHARED float weights[(INFERENCE_MAX_CONTEXT_TOKENS + 63) / 64];
+    SHARED float weights[128];
     SHARED float reduction[32];
     const u32 c = thread_x();
     const float *base = partials + head * chunks * (width + 2);
+    if (chunks > 128) {
+        float local_maximum = negative_infinity();
+        for (u32 chunk = c; chunk < chunks; chunk += block_size()) {
+            const float value = base[chunk * (width + 2)];
+            local_maximum = local_maximum > value ? local_maximum : value;
+        }
+        const float maximum = reduce_max(local_maximum, reduction);
+        float local_total = 0.0f;
+        for (u32 chunk = c; chunk < chunks; chunk += block_size()) {
+            const float *p = base + chunk * (width + 2);
+            if (p[1] != 0.0f) local_total += exponential(p[0] - maximum) * p[1];
+        }
+        const float denominator = reduce_sum(local_total, reduction);
+        const float gate = gates == nullptr ? 1.0f : sigmoid(gates[head]);
+        for (u32 d = c; d < width; d += block_size()) {
+            float sum = 0.0f;
+            for (u32 chunk = 0; chunk < chunks; ++chunk) {
+                const float *p = base + chunk * (width + 2);
+                if (p[1] != 0.0f)
+                    sum += exponential(p[0] - maximum) * p[2 + d];
+            }
+            const float value = (sum / denominator) * gate;
+            out[head * width + d] = value;
+            if (digits != nullptr)
+                qpack_store_vector(value, head * width + d, digits, scales, flags);
+        }
+        return;
+    }
     const float *p = base + (c < chunks ? c : 0) * (width + 2);
     const float maximum = reduce_max(c < chunks ? p[0] : negative_infinity(), reduction);
     const float total = c < chunks ? p[1] : 0.0f;

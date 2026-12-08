@@ -62,7 +62,7 @@ impl Buffer {
 
     /// A bounded F32 view of an arena. The device schedule must keep
     /// overlapping views in disjoint phases; no host references are exposed.
-    pub(super) fn view(&self, offset: usize, len: usize) -> Result<Self> {
+    pub(crate) fn view(&self, offset: usize, len: usize) -> Result<Self> {
         if !offset.is_multiple_of(4) || len == 0 || offset > self.len() || len > self.len() - offset
         {
             return Err(Error::invalid("CUDA scratch view outside aligned arena"));
@@ -205,7 +205,10 @@ impl Buffer {
         self.owner.context.api.check(
             unsafe { (self.owner.context.api.upload)(self.pointer(), pointer, bytes) },
             "upload CUDA buffer",
-        )
+        )?;
+        #[cfg(feature = "cuda-timing")]
+        crate::cuda_timing::upload(bytes);
+        Ok(())
     }
 
     pub(super) fn download_f32(&self, destination: &mut [f32]) -> Result<()> {
@@ -225,7 +228,10 @@ impl Buffer {
         self.owner.context.api.check(
             unsafe { (self.owner.context.api.download)(destination, self.pointer(), bytes) },
             "download CUDA logits",
-        )
+        )?;
+        #[cfg(feature = "cuda-timing")]
+        crate::cuda_timing::download(bytes);
+        Ok(())
     }
 }
 

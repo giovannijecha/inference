@@ -9,22 +9,34 @@ Rust dependencies.
 
 ## Status
 
-Early development. The verified model profile is
-[LFM3-1.7B Q8_0](docs/MODELS.md#lfm3-17b), with scalar and accelerated x86-64
-CPU execution and native NVIDIA CUDA execution. The engine provides raw text
+Early development. LFM3-1.7B Q8_0 runs on scalar and accelerated x86-64
+CPU kernels and native NVIDIA CUDA kernels. The engine provides raw text
 continuation and a shared, stateful text generation runtime, including plain
 multi-turn chat, streaming, and seeded sampling. A loopback HTTP service
 exposes a text-only Responses API subset and native retained sessions.
-The packed CPU backend supports an explicit persistent compute team;
-CUDA supports independent-sequence decode cohorts, and the service
-can schedule concurrent requests with bounded admission and memory.
+The packed CPU backend supports an explicit persistent compute team and
+two-lane LFM3 decode cohorts. CUDA also supports independent-sequence
+decode cohorts, and the service can schedule concurrent requests with
+bounded admission and memory.
+[LFM3 model profile](docs/MODELS.md#lfm3-17b)
+
+The shared engine also executes the routed-expert Mellum2.1 Thinking Q8_0
+checkpoint. Short greedy traces matched across Windows and native Linux
+under WSL. On both platforms the terminal, Responses API and retained-session API
+also reproduced the same eight-token reasoning continuation with 16 CPU
+layers and 12 CUDA layers. The model catalog records the exact artifact,
+inputs and limits of these checks. [Mellum2.1 Thinking](docs/MODELS.md#mellum21-12b-a25b-thinking)
 
 Compatibility is restricted to the documented artifacts and configurations,
 not every model packaged in GGUF. The runtime and full populated 4,096-token
 context checks passed on Windows x86-64 and native Linux under WSL.
-The scalability verification passed 161 workspace tests on each platform,
+At the preceding sealed 4,096-token regression checkpoint the scalability
+verification passed 161 workspace tests on each platform,
 including explicit native CUDA tests, and measured multicore execution,
 independent decode cohorts and bounded concurrent service workloads.
+The current source checkpoint passed 161 non-ignored workspace tests and
+61 explicit CUDA operation tests on each platform, with no failures.
+Trained-model diagnostics and measured configurations are reported separately.
 The loopback API passed real text, streaming, session and error checks on
 both platforms; an isolated Codex CLI 0.174.0 text-only client was verified on
 Windows. See [Local API](docs/API.md) for the intentionally limited contract.
@@ -117,8 +129,9 @@ Explicit native sessions keep their token history and KV state between turns.
 The default preserves serial serving. Use `--max-active 4 --max-batch 4
 --max-retained 4` to opt into four active and retained slots and CUDA
 decode cohorts of up to four lanes, subject to admission memory checks.
-For concurrent CPU serving, use `--max-batch 1` and the selected compute-team
-budget.
+For LFM3 with `--kernel avx2-packed`, `--max-active 2 --max-batch 2`
+enables two-lane packed CPU decode on one compute team. Other CPU model
+profiles currently require `--max-batch 1`.
 See [Local API](docs/API.md) for the supported contract, limitations and
 client configuration.
 
@@ -146,20 +159,26 @@ cargo clippy --locked --offline --workspace --all-targets -- -D warnings
 cargo test --locked --offline --workspace --all-targets
 ```
 
-For an enabled CUDA build, run the explicit device tests with
-`cargo test --release --locked --offline --workspace --features cuda -- --ignored --test-threads=1`.
+Run the CUDA operation tests on the selected NVIDIA device with
+`cargo test --release --locked --offline -p inference-core --features cuda --lib cuda:: -- --ignored --skip pinned_q4_output_projection_isolates_single_matrix_error --skip pinned_q4_first_query_with_real_normalized_embeddings --test-threads=1`.
+The two separate trained Q4 projection diagnostics read the checkpoint
+selected by `INFERENCE_Q4_MODEL`; the first-query diagnostic also reads
+the input IDs selected by `INFERENCE_ROUTE_MANIFEST`.
 See [Performance](docs/PERFORMANCE.md) for deterministic regressions, context
 and generation verification, and measured workloads.
 
 ## Current limits
 
-Single-file GGUF v3 with supported tensor encodings; text-only inference and
-plain conversation with the documented model profile. Context capacity is
-bounded by the verified implementation and KV budget (at most 4,096 tokens).
+The engine runs text inference and conversation from single-file GGUF v3
+checkpoints with the documented tensor encodings and model profiles. Context capacity
+depends on the architecture, placement and available KV memory. The LFM3
+4,096-token regression and longer populated probes are described in the
+model and performance documentation.
 Other chat templates, multimodal inputs, tool calling, complete provider API
-compatibility, multi-device placement, and fused cross-request prefill are
-not implemented. Independent-sequence decode batching is limited to the
-verified single-device LFM3 CUDA profiles.
+compatibility, multi-GPU placement, and fused cross-request prefill are
+not implemented. Independent-sequence decode batching is available for
+the documented LFM3 packed CPU and CUDA profiles and the Mellum target-only
+CUDA and packed mixed-placement profiles.
 
 ## License
 

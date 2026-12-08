@@ -5,6 +5,7 @@ mod prefill;
 
 use super::packed::{LANES, Packed};
 pub(super) use decode::project_groups as project_decode_groups;
+pub(super) use decode::short_groups;
 pub(super) use prefill::{prepare, project_groups as project_prefill_groups};
 use std::arch::x86_64::*;
 
@@ -22,6 +23,17 @@ pub(super) unsafe fn project(packed: &Packed, input: &[f32], output: &mut [f32])
     } else if input.len() == columns {
         // SAFETY: one complete token and the detected features.
         unsafe { decode::project(packed, input, output) };
+    } else if input.len() / columns <= 4 {
+        // Sparse expert batches often contain only two to four real tokens.
+        unsafe {
+            short_groups(
+                packed,
+                input,
+                output.as_mut_ptr(),
+                0,
+                packed.rows.div_ceil(LANES),
+            )
+        };
     } else {
         // SAFETY: complete tokens at the validated matrix width.
         unsafe { prefill::project(packed, input, output) };

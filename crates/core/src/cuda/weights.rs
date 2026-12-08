@@ -8,6 +8,9 @@ use crate::{Error, Result, ops::WeightType};
 const WEIGHT_BATCH_BYTES: usize = 128 << 20;
 const MATRIX_ALIGNMENT: usize = 256;
 
+#[cfg(test)]
+static Q4_PANELS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// A matrix owns its arena view after the enclosing weight batch is flushed.
 pub(super) struct MatrixStorage(Arc<OnceLock<Buffer>>);
 
@@ -25,6 +28,8 @@ struct PendingMatrix {
     packed_bytes: usize,
     offset: usize,
     kind: WeightType,
+    #[cfg(test)]
+    q4_panels: bool,
     columns: u32,
     rows: u32,
     destination: Arc<OnceLock<Buffer>>,
@@ -62,6 +67,11 @@ impl WeightBatch {
 }
 
 impl Cuda {
+    #[cfg(test)]
+    pub(crate) fn set_q4_panel_probe(enabled: bool) {
+        Q4_PANELS.store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub(super) fn begin_weight_batch(&self) -> Result<()> {
         let mut pending = self
             .pending_weights
@@ -100,6 +110,9 @@ impl Cuda {
         if row_bytes.checked_mul(rows) != Some(encoded.len()) {
             return Err(Error::invalid("CUDA matrix byte count"));
         }
+        if !matches!(kind, WeightType::F32 | WeightType::Q8_0) {
+            kind.validate(&encoded)?;
+        }
         let columns_u32 = u32::try_from(columns)
             .map_err(|_| Error::invalid("CUDA matrix columns exceed device range"))?;
         let rows_u32 = u32::try_from(rows)
@@ -109,7 +122,18 @@ impl Cuda {
             .ok_or_else(|| Error::invalid("CUDA matrix element count overflow"))?;
         u32::try_from(elements)
             .map_err(|_| Error::invalid("CUDA matrix indices exceed device range"))?;
-        let packed_bytes = if kind == WeightType::Q8_0 {
+        #[cfg(test)]
+        let q4_panels = kind == WeightType::Q4K
+            && rows.is_multiple_of(16)
+            && Q4_PANELS.load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(test))]
+        let q4_panels = false;
+        let packed_bytes = if q4_panels {
+            (rows / 16)
+                .checked_mul(columns / 256)
+                .and_then(|n| n.checked_mul(2368))
+                .ok_or_else(|| Error::invalid("CUDA Q4 panel size overflow"))?
+        } else if kind == WeightType::Q8_0 {
             let padded = rows
                 .div_ceil(16)
                 .checked_mul(16)
@@ -121,7 +145,11 @@ impl Cuda {
                 .map_err(|_| Error::invalid("CUDA packed matrix exceeds device range"))?;
             packed
         } else {
-            encoded.len()
+            encoded
+                .len()
+                .checked_add(3)
+                .map(|bytes| bytes & !3)
+                .ok_or_else(|| Error::invalid("CUDA matrix size overflow"))?
         };
         if packed_bytes == 0 || !packed_bytes.is_multiple_of(4) {
             return Err(Error::invalid("CUDA packed matrix alignment"));
@@ -129,6 +157,8 @@ impl Cuda {
         let destination = Arc::new(OnceLock::new());
         let matrix = Matrix {
             data: MatrixStorage(Arc::clone(&destination)),
+            #[cfg(test)]
+            q4_panels,
             kind,
             columns,
             rows,
@@ -139,6 +169,8 @@ impl Cuda {
             offset: 0,
             kind,
             columns: columns_u32,
+            #[cfg(test)]
+            q4_panels,
             rows: rows_u32,
             destination,
         };
@@ -179,6 +211,20 @@ impl Cuda {
         let arena = Buffer::new(&self.context, batch.bytes, false)?;
         for matrix in batch.matrices {
             let view = arena.view(matrix.offset / 4, matrix.packed_bytes / 4)?;
+            #[cfg(test)]
+            if matrix.q4_panels {
+                let raw = Buffer::new(&self.context, matrix.encoded.len(), false)?;
+                raw.upload_bytes(&matrix.encoded)?;
+                let panels = (matrix.rows / 16) * (matrix.columns / 256);
+                launch!(self, PackQ4Tiles, [panels,1,1],256;
+                    raw.pointer(), view.pointer(), matrix.columns)?;
+                self.context.synchronize()?;
+                matrix
+                    .destination
+                    .set(view)
+                    .map_err(|_| Error::invalid("CUDA matrix storage initialized twice"))?;
+                continue;
+            }
             if matrix.kind == WeightType::Q8_0 {
                 let raw = Buffer::new(&self.context, matrix.encoded.len(), false)?;
                 raw.upload_bytes(&matrix.encoded)?;

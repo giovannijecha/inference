@@ -131,10 +131,13 @@ pub(super) fn run(
         }
     );
     require(
-        model.context_limit() == 4096,
-        "expected pinned 4096-token context",
+        model.context_limit() >= 4096,
+        "verified context is below the 4096-token batch regression",
     )?;
-    require(model.session(4097).is_err(), "capacity 4097 was accepted")?;
+    require(
+        model.session(model.context_limit() + 1).is_err(),
+        "capacity above the verified limit was accepted",
+    )?;
     require(
         model.tokenizer().vocab_size() == 128_000,
         "expected pinned 128000-token vocabulary",

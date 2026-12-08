@@ -13,6 +13,7 @@ use crate::{
 
 #[cfg(feature = "cuda")]
 mod cohort;
+mod cpu_cohort;
 #[cfg(feature = "cuda")]
 pub(super) use cohort::CohortWorkspace;
 
@@ -35,6 +36,55 @@ pub(crate) struct Workspace<D: Ops> {
 impl<D: Ops> Workspace<D> {
     pub(crate) fn tile_capacity(&self) -> usize {
         self.tile.capacity
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+impl Workspace<crate::cuda::Cuda> {
+    pub(super) fn probe_global_kv(
+        &self,
+        device: &crate::cuda::Cuda,
+        layer: usize,
+        positions: usize,
+        heads: crate::ops::Heads,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let _guard = device.enter()?;
+        let mixer::State::Attention(cache) = &self.memories[layer] else {
+            panic!("expected global attention state");
+        };
+        device.probe_kv_prefix(cache, positions, heads)
+    }
+
+    pub(super) fn probe_strict_attention_stages(
+        &self,
+        device: &crate::cuda::Cuda,
+        layer: usize,
+        position: usize,
+        heads: crate::ops::Heads,
+        query: &[f32],
+        gates: &[f32],
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let _guard = device.enter()?;
+        let mixer::State::Attention(cache) = &self.memories[layer] else {
+            panic!("expected global attention state");
+        };
+        device.probe_strict_attention_stages(cache, position, heads, query, gates)
+    }
+
+    pub(super) fn probe_normalized(
+        &self,
+        device: &crate::cuda::Cuda,
+        host: &mut [f32],
+    ) -> Result<()> {
+        let _guard = device.enter()?;
+        device.probe_download(&self.decode.activations.normalized, host)
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+impl Workspace<crate::cpu::Cpu> {
+    pub(super) fn probe_normalized(&self, host: &mut [f32]) {
+        host.copy_from_slice(&self.decode.activations.normalized[..host.len()]);
     }
 }
 
@@ -181,6 +231,15 @@ impl<D: Ops> Network<D> {
         {
             let batch = Batch { start, count: 1 };
             d.prepare_batch(batch, tokens, &mut buffers.ids)?;
+            #[cfg(all(test, feature = "cuda"))]
+            if super::diagnostic::capture_active()
+                || crate::cuda::Cuda::cpu_order_long_attention_active()
+                || crate::cuda::Cuda::gpu_order_long_attention_active()
+            {
+                self.eval_batch(batch, tokens, memories, buffers)?;
+                self.finish_logits(buffers, device_logits, 1, host)?;
+                return self.read_output(device_logits, host, greedy);
+            }
             d.execute_schedule(schedule, || {
                 self.eval_batch(batch, tokens, memories, buffers)?;
                 self.finish_logits(buffers, device_logits, 1, host)
@@ -318,6 +377,14 @@ impl<D: Ops> Network<D> {
             &mut buffers.normalized,
         )?;
         for (index, layer) in self.layers.iter().enumerate() {
+            #[cfg(all(test, feature = "cuda"))]
+            super::diagnostic::capture_stage(
+                d,
+                index,
+                "pre_mixer_norm",
+                &buffers.normalized,
+                self.config.width,
+            )?;
             layer.mixer.forward(
                 d,
                 rows,
@@ -327,6 +394,15 @@ impl<D: Ops> Network<D> {
                 &mut buffers.branch,
                 &mut buffers.mixer,
             )?;
+            #[cfg(all(test, feature = "cuda"))]
+            super::diagnostic::capture_mixer(
+                d,
+                index,
+                &buffers.mixer,
+                &buffers.branch,
+                self.config.heads,
+                self.config.width,
+            )?;
             d.residual_norm(
                 &mut buffers.tokens,
                 &mut buffers.branch,
@@ -335,6 +411,23 @@ impl<D: Ops> Network<D> {
                 count,
                 &mut buffers.normalized,
             )?;
+            #[cfg(all(test, feature = "cuda"))]
+            {
+                super::diagnostic::capture_stage(
+                    d,
+                    index,
+                    "post_attention_tokens",
+                    &buffers.tokens,
+                    self.config.width,
+                )?;
+                super::diagnostic::capture_stage(
+                    d,
+                    index,
+                    "pre_ffn_norm",
+                    &buffers.normalized,
+                    self.config.width,
+                )?;
+            }
             rows.gated_projection(
                 d,
                 [&layer.gate, &layer.up],
@@ -348,6 +441,14 @@ impl<D: Ops> Network<D> {
                 &layer.down,
                 &buffers.mixer.layers.gate,
                 &mut buffers.branch,
+            )?;
+            #[cfg(all(test, feature = "cuda"))]
+            super::diagnostic::capture_stage(
+                d,
+                index,
+                "ffn_branch",
+                &buffers.branch,
+                self.config.width,
             )?;
             if let Some(next) = self.layers.get(index + 1) {
                 d.residual_norm(
@@ -367,6 +468,14 @@ impl<D: Ops> Network<D> {
                     count,
                 )?;
             }
+            #[cfg(all(test, feature = "cuda"))]
+            super::diagnostic::capture_stage(
+                d,
+                index,
+                "post_ffn_tokens",
+                &buffers.tokens,
+                self.config.width,
+            )?;
         }
         Ok(())
     }

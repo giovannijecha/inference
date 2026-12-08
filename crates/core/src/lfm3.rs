@@ -1,6 +1,8 @@
 //! LFM3: sandwich-normalized tri-hybrid layers and tied logits.
 
 mod config;
+#[cfg(all(test, feature = "cuda"))]
+mod diagnostic;
 mod execution;
 mod memory;
 mod mixer;
@@ -57,14 +59,14 @@ impl<D: Ops> Network<D> {
             return Err(Error::unsupported("LFM3 RoPE factors below 1"));
         }
         let frequency = |base: f32, pair: usize| base.powf(-((2 * pair) as f32) / head as f32);
-        let global_freqs = device.vector(
+        let global_freqs = device.rotary_frequencies(
             factors
                 .into_iter()
                 .enumerate()
                 .map(|(pair, factor)| frequency(config.full_base, pair) / factor)
                 .collect(),
         )?;
-        let sliding_freqs = device.vector(
+        let sliding_freqs = device.rotary_frequencies(
             (0..head / 2)
                 .map(|pair| frequency(config.sliding_base, pair))
                 .collect(),
@@ -102,7 +104,9 @@ impl<D: Ops> Network<D> {
     }
 
     pub(crate) fn context_limit(&self) -> usize {
-        self.config.context_limit
+        self.config
+            .context_limit
+            .min(self.device.verified_context_limit())
     }
 
     #[cfg(feature = "cuda")]

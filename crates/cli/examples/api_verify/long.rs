@@ -147,8 +147,8 @@ pub(super) fn run(
     listener: &TcpListener,
 ) -> VerifyResult<()> {
     require(
-        model.context_limit() == CONTEXT,
-        "expected pinned 4096-token model",
+        model.context_limit() >= CONTEXT,
+        "verified context is below the 4096-token API regression",
     )?;
     let tokenizer = model.tokenizer();
     let created = http::served(

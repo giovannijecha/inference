@@ -4,8 +4,9 @@ use std::ops::Range;
 
 use super::{
     Conv, Cuda, Kv, Logits, Matrix,
+    attention::PreparedAttention,
     buffer::Buffer,
-    context::{Current, Kernel},
+    context::Current,
     dispatch::{dim, grid, launch, require},
     graph::Graph,
 };
@@ -26,6 +27,7 @@ impl Cuda {
 
 impl Ops for Cuda {
     type Matrix = Matrix;
+    type ExpertTable = std::sync::OnceLock<super::routed::ExpertTable>;
     type Vector = Buffer;
     type Buffer = Buffer;
     type Ids = Buffer;
@@ -38,6 +40,18 @@ impl Ops for Cuda {
 
     fn enter(&self) -> Result<Current<'_>> {
         self.context.enter()
+    }
+
+    #[cfg(all(test, feature = "cuda"))]
+    fn probe_row(&self, source: &Buffer, len: usize) -> Result<Vec<f32>> {
+        let view = source.view(0, len)?;
+        let mut values = vec![0.0; len];
+        self.probe_download(&view, &mut values)?;
+        Ok(values)
+    }
+
+    fn verified_context_limit(&self) -> usize {
+        65_536
     }
 
     fn tile_size(&self, context: usize) -> TileSize {
@@ -123,6 +137,11 @@ impl Ops for Cuda {
         let buffer = self.allocate(values.len(), false)?;
         buffer.upload_f32(&values)?;
         Ok(buffer)
+    }
+
+    #[cfg(test)]
+    fn rotary_frequencies(&self, values: Vec<f32>) -> Result<Buffer> {
+        self.register_rotary_frequencies(values)
     }
 
     fn scratch(&self, len: usize) -> Result<Buffer> {
@@ -215,6 +234,7 @@ impl Ops for Cuda {
         let kind = match matrix.kind {
             WeightType::F32 => 0_u32,
             WeightType::Q8_0 => 8,
+            _ => super::projections::encoded_kind(matrix)?,
         };
         launch!(self, Embed, grid(tokens.len() * width, 256), 256;
             matrix.data.pointer(), ids.pointer(), out.pointer(),
@@ -231,6 +251,17 @@ impl Ops for Cuda {
         let pairs = frequencies.len();
         let len = batch.count * pairs;
         require(batch.count > 0 && dst.len() >= 2 * len)?;
+        #[cfg(test)]
+        if let Some(table) = self.rotary_table(frequencies)? {
+            require(
+                batch
+                    .start
+                    .checked_add(batch.count)
+                    .is_some_and(|end| end <= MAX_CONTEXT_TOKENS),
+            )?;
+            return launch!(self, RotationsTable, grid(len, 256), 256;
+                table, dst.pointer(), dim(pairs), sequence.ids.pointer(), dim(batch.count));
+        }
         launch!(self, Rotations, grid(len, 256), 256;
             frequencies.pointer(), dst.pointer(), dim(pairs), sequence.ids.pointer(), dim(batch.count))
     }
@@ -358,6 +389,7 @@ impl Ops for Cuda {
                 && end <= MAX_CONTEXT_TOKENS
                 && width.is_multiple_of(2)
                 && width <= 512
+                && (cache.capacity <= 4096 || width == 128)
                 && h.kv > 0
                 && h.query.is_multiple_of(h.kv)
                 && args.q_norm.len() == width
@@ -381,71 +413,27 @@ impl Ops for Cuda {
         } else {
             u32::MAX
         };
-        let [digits, scales, flags] =
-            self.producer_encoding(args.output, h.query_width(), batch.count)?;
         launch!(self, PrepareAttention, [dim(batch.count * (h.query + h.kv)), 1, 1], 128;
             args.q.pointer(), args.k.pointer(), args.v.pointer(), args.q_norm.pointer(),
             args.k_norm.pointer(), args.rotations.pointer(), cache.keys.pointer(),
             cache.values.pointer(), args.sequence.ids.pointer(), dim(h.query), dim(h.kv), dim(width),
             args.epsilon, dim(cache.capacity), dim(batch.count), dim(args.window.unwrap_or(0)),
             ring_mask)?;
-        if batch.count == 1 && cache.context >= 128 {
-            let chunks = cache.capacity.div_ceil(64);
-            require(args.scores.len() >= h.query * chunks * (width + 2))?;
-            if width == 128 {
-                launch!(self, AttentionPartial128, [dim(h.query * chunks), 1, 1], 256;
-                    args.q.pointer(), cache.keys.pointer(), cache.values.pointer(), args.scores.pointer(),
-                    args.sequence.ids.pointer(), dim(h.query), dim(h.kv), dim(width),
-                    dim(args.window.unwrap_or(0)), dim(cache.capacity), ring_mask, dim(chunks))?;
-            } else {
-                launch!(self, AttentionPartial, [dim(h.query * chunks), 1, 1], 128;
-                    args.q.pointer(), cache.keys.pointer(), cache.values.pointer(), args.scores.pointer(),
-                    args.sequence.ids.pointer(), dim(h.query), dim(h.kv), dim(width),
-                    dim(args.window.unwrap_or(0)), dim(cache.capacity), ring_mask, dim(chunks))?;
-            }
-            let merge = if chunks <= 16 {
-                Kernel::AttentionMerge
-            } else {
-                Kernel::AttentionMergeLong
-            };
-            launch!(self, (merge), [dim(h.query), 1, 1], 128;
-                args.scores.pointer(), args.gates.pointer(), args.output.pointer(),
-                dim(width), dim(chunks), digits, scales, flags)?;
-        } else if width == 128 && batch.count >= 32 {
-            let sharing = h.query / h.kv;
-            let (head_shift, threads) = if sharing.is_multiple_of(4) {
-                (2u32, 512u32)
-            } else {
-                (0, 256)
-            };
-            let heads = 1 << head_shift;
-            let tokens = threads as usize / 32 / heads;
-            launch!(self, AttentionBatch128, [dim(h.query / heads), dim(batch.count.div_ceil(tokens)), 1], threads;
-                args.q.pointer(), args.k.pointer(), args.v.pointer(), cache.keys.pointer(),
-                cache.values.pointer(), args.gates.pointer(), args.output.pointer(),
-                args.sequence.ids.pointer(), dim(h.query), dim(h.kv), dim(width),
-                dim(args.window.unwrap_or(0)), dim(cache.capacity), ring_mask, dim(batch.count), head_shift)?;
-        } else {
-            // Select by capacity, not the current position: captured schedules
-            // can replay at later positions with the same batch shape.
-            let attention = if cache.capacity <= 1024 {
-                Kernel::Attention
-            } else {
-                Kernel::AttentionLong
-            };
-            launch!(self, (attention), [dim(batch.count * h.query), 1, 1], 128;
-                args.q.pointer(), args.k.pointer(), args.v.pointer(), cache.keys.pointer(),
-                cache.values.pointer(), args.gates.pointer(),
-                args.output.pointer(), args.sequence.ids.pointer(), dim(h.query), dim(h.kv),
-                dim(width), dim(args.window.unwrap_or(0)), dim(cache.capacity), ring_mask, digits, scales, flags)?;
-        }
-        if args.window.is_some() && batch.count > 1 {
-            launch!(self, CommitAttention, [dim(batch.count.min(cache.capacity) * h.kv), 1, 1], 128;
-                args.k.pointer(), args.v.pointer(), cache.keys.pointer(), cache.values.pointer(),
-                args.sequence.ids.pointer(), dim(h.kv), dim(width), dim(cache.capacity),
-                dim(batch.count), ring_mask)?;
-        }
-        Ok(())
+        self.attend_prepared(
+            cache,
+            PreparedAttention {
+                batch,
+                heads: h,
+                window: args.window,
+                ids: args.sequence.ids,
+                q: args.q,
+                k: args.k,
+                v: args.v,
+                gates: Some(args.gates),
+                output: args.output,
+                scores: args.scores,
+            },
+        )
     }
 
     fn logits(

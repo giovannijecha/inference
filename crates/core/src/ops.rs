@@ -9,21 +9,7 @@ mod cohort;
 #[cfg(feature = "cuda")]
 pub(crate) use cohort::{Cohort, CohortOps, LaneOutput, StateRef};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum WeightType {
-    F32,
-    Q8_0,
-}
-
-impl WeightType {
-    pub(crate) fn row_bytes(self, columns: usize) -> Option<usize> {
-        match self {
-            Self::F32 => columns.checked_mul(4),
-            Self::Q8_0 if columns.is_multiple_of(32) => (columns / 32).checked_mul(34),
-            _ => None,
-        }
-    }
-}
+pub(crate) use crate::weights::WeightType;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Heads {
@@ -124,6 +110,8 @@ impl<'a, D: Ops, S> Attention<'a, D, S> {
 /// in the inner CPU path or host access to device-resident activations.
 pub(crate) trait Ops: Sized {
     type Matrix;
+    #[cfg(feature = "cuda")]
+    type ExpertTable: Default;
     type Vector;
     type Buffer;
     type Ids;
@@ -137,6 +125,13 @@ pub(crate) trait Ops: Sized {
         Self: 'a;
 
     fn enter(&self) -> Result<Self::Guard<'_>>;
+    #[cfg(all(test, feature = "cuda"))]
+    fn probe_row(&self, _source: &Self::Buffer, _len: usize) -> Result<Vec<f32>> {
+        Err(crate::Error::invalid("diagnostic buffer read unsupported"))
+    }
+    fn verified_context_limit(&self) -> usize {
+        4096
+    }
     fn tile_size(&self, context: usize) -> TileSize;
     fn reuse_workspace(&self) -> bool {
         false
@@ -161,6 +156,9 @@ pub(crate) trait Ops: Sized {
         bytes: Vec<u8>,
     ) -> Result<Self::Matrix>;
     fn vector(&self, values: Vec<f32>) -> Result<Self::Vector>;
+    fn rotary_frequencies(&self, values: Vec<f32>) -> Result<Self::Vector> {
+        self.vector(values)
+    }
     fn scratch(&self, len: usize) -> Result<Self::Buffer>;
     fn projection_input(&self, width: usize, count: usize) -> Result<Self::Buffer> {
         self.scratch(width * count)
