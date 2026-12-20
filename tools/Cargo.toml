@@ -1,0 +1,17 @@
+[package]
+name = "inference-tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+default-run = "inference-tools"
+
+[features]
+cpu-timing = ["inference-engine/cpu-timing"]
+cuda = ["inference-engine/cuda", "inference-server/cuda"]
+cuda-timing = ["cuda", "inference-engine/cuda-timing"]
+
+[dependencies]
+inference-engine = { path = "../crates/engine" }
+inference-server = { path = "../crates/server" }

@@ -3,20 +3,28 @@
 version = 4
 
 [[package]]
-name = "inference-cli"
+name = "inference-control"
 version = "0.1.0"
 dependencies = [
- "inference-core",
- "inference-wire",
+ "inference-engine",
+ "inference-server",
 ]
 
 [[package]]
-name = "inference-core"
+name = "inference-engine"
+version = "0.1.0"
+
+[[package]]
+name = "inference-server"
 version = "0.1.0"
 dependencies = [
- "inference-wire",
+ "inference-engine",
 ]
 
 [[package]]
-name = "inference-wire"
+name = "inference-tools"
 version = "0.1.0"
+dependencies = [
+ "inference-engine",
+ "inference-server",
+]

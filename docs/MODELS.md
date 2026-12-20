@@ -1,11 +1,21 @@
 # Models
 
-Model support is established against pinned artifacts. Merely using a known
-container or architecture name does not establish compatibility. Download
-weights from their publishers, keep them outside the repository, and verify
-the complete artifact before loading it.
+Model support is established against pinned, SHA-256-verified artifacts.
+Merely matching a container or architecture name does not establish
+compatibility. Download weights from their publishers, keep them outside the
+repository, and verify checksums before loading.
+
+Use [Control](CONTROL.md) to register an existing artifact or pull selected
+files explicitly. For a split GGUF, keep all parts together, register the
+first shard and verify the entire recorded file set with
+`inference models verify ID`. The catalog stores file hashes separately
+from execution settings. A context ceiling describes capacity. Occupancy,
+concurrency and the actual KV tier depend on placement and free memory.
 
 ## LFM3-1.7B
+
+Fixed regression baseline retained across milestones for comparable CPU and
+CUDA verification.
 
 | Field | Value |
 |---|---|
@@ -16,156 +26,147 @@ the complete artifact before loading it.
 | SHA-256 | `8f6b24182258205e9e01e21f1f24a1f208c1e8115578825d202ce39976af20b6` |
 | Artifact license | [LFM Open License v1.0](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/blob/cd0c74c575b5c416f3011b5b4c298077f26ca8c2/LICENSE) |
 
-The verified profile contains 24 blocks: 13 gated causal short convolution
-layers, six global attention layers, and five sliding attention layers.
-The sliding attention window contains 256 tokens. The tokenizer uses the
-LFM pre-tokenizer and byte BPE embedded in the artifact.
+The verified profile contains 24 blocks: 13 gated causal short-convolution
+layers, 6 global attention layers, and 5 sliding attention layers (window 256).
+The tokenizer uses the embedded LFM2 byte-BPE pre-tokenizer and verified
+plain non-thinking LFM3 chat framing.
 
-A reproducible CLI example:
+Reproducible CLI check:
 
 ```sh
-cargo run --release --locked --offline -p inference-cli -- run "/path/to/LFM3-1.7B-Q8_0.gguf" "La capitale d'Italia è" --max-new-tokens 6 --context 128
+cargo run --release --locked --offline -p inference-tools --bin run -- "/path/to/LFM3-1.7B-Q8_0.gguf" "La capitale d'Italia è" --max-new-tokens 6 --context 128
 ```
 
-The expected raw continuation is ` Roma. La città è situ`. The prompt token
-IDs are `[2501, 36848, 277, 39211, 3292]`, and the generated IDs are
-`[15740, 22, 1596, 19247, 3292, 2736]`.
+Expected prompt IDs: `[2501, 36848, 277, 39211, 3292]`. Expected raw greedy
+continuation: ` Roma. La città è situ` (`[15740, 22, 1596, 19247, 3292, 2736]`).
 
-The scalar backend and the exact-order `avx2-packed` path were checked on the
-pinned artifact. The accelerated path requires x86-64 AVX2 and F16C.
+Verified backends: CPU (`Scalar`, `Avx2Packed`, `AvxVnni`, up to 2 decode lanes
+on packed CPU) and CUDA (`balanced` default and `strict` F32, up to 8 decode
+lanes, Radix and SSD prefix cache).
 
-The native CUDA backend was checked on the pinned artifact on Windows x86-64
-and in native Linux executables under WSL, with a GeForce RTX 5070 Ti Laptop
-GPU (compute capability 12.0). It retains the original Q8_0 weights and F32
-KV state. Select a CUDA-enabled build and `--device cuda` for default F32
-activation compute; `--cuda-compute q16` explicitly selects the fixed-point
-projection profile. Other unverified architecture/device combinations fail
-explicitly. See [Performance](PERFORMANCE.md) for the numerical gates and
-populated-context coverage.
+## Nanbeige4.3-3B
 
-An experimental strict F32 attention path independently populated 65,536
-tokens on both Windows and native Ubuntu WSL against a fixed packed CPU
-anchor. It retained every next-token winner and met the full-logit F32
-tolerance. That path remains test-only; its result does not establish
-qualified 64K API, Q16 or concurrent production configurations.
+Looped dense GQA checkpoint (`nanbeige`, 22 physical layers looped 2× into 44
+logical layers, `D = 128`, SentencePiece `llama` tokenizer, ChatML + tool
+calling framing, native context `131,072`).
 
-## Mellum2.1-12B-A2.5B-Thinking
+| Artifact | Size | Format | Role |
+|---|---:|---|---|
+| `Nanbeige4.3-3B-Q4_K_M.gguf` | ~2.60 GiB | GGUF v3 (`Q4_K`, `Q5_K`, `Q6_K`) | Primary dense serving & long-prefill target |
+| `Nanbeige4.3-3B-Q8_0.gguf` | ~4.13 GiB | GGUF v3 (`Q8_0`) | High-precision quantized baseline |
+| `Nanbeige4.3-3B-BF16.gguf` / Safetensors | ~7.77 GiB | GGUF v3 / HF Safetensors (`BF16`) | Full-vocabulary KL teacher & resident BF16 target |
 
-The verified Q8_0 artifact is `Mellum2.1-12B-A2.5B-Thinking-Q8_0.gguf`.
-It contains 12,925,417,760 bytes and has SHA-256
-`69e0ac02a16586c2c9e991f1e3b8a1eb403882e7ab9e69ea01eb23dbbbc6841f`.
-Use revision `42f68c5f53975b7b88bd6dca61161ae88dc3c149`. [Publisher GGUF files](https://huggingface.co/JetBrains/Mellum2.1-12B-A2.5B-Thinking-GGUF/tree/42f68c5f53975b7b88bd6dca61161ae88dc3c149)
+Supported capabilities and 0.1.0 verification scope:
+- 0 tokenization mismatches across 86 test strings (24,791 tokens, including
+  all 77 sealed corpus prompts).
+- Architectural capacity covers `balanced` CUDA execution across `F16`, `Q8_0`,
+  and `Q4_0` paged KV caches, zero-copy Radix prefix cache, persistent SSD
+  prefix cache, continuous batching up to `C = 16` with CUDA Graphs, and
+  adaptive n-gram speculation.
+- 0.1.0 real-checkpoint CUDA verification on Ubuntu WSL2 (12 GiB VRAM) observed
+  `BF16 strict` (`C = 1`) and `Q4_K_M balanced` (`C = 1`, `C = 2`, and `C = 4`,
+  including packed/single/batch transitions and Radix/SSD prefix caching).
+  Supported loader formats retain `Q8_0` and Safetensors alongside `Q4_K_M` and
+  `BF16`; earlier `Q8_0`, `C = 16`, 77-case full-vocabulary KL, and `128K`
+  needle checks are preserved as historical pre-0.1.0 records in
+  [Performance](PERFORMANCE.md).
 
-Additional pinned development artifacts from that revision are:
+## Inkling 2 Mini (`NVFP4`)
 
-| File suffix | Bytes | SHA-256 |
-|---|---:|---|
-| `-Q6_K.gguf` | 10,879,834,400 | `12aec619f6a2c82b1ea8998f03665b3b5fc5bb758af97efdf4b1ec7a822b8668` |
-| `-Q4_K_M.gguf` | 8,071,295,264 | `ecc4d5b8107fc219e23c494b2d107552137637b6c6002ee713e0ba8af7fa2755` |
-| `mtp-Mellum2.1-12B-A2.5B-Thinking-BF16.gguf` | 1,766,609,280 | `9c7b2c37dcdcb28140118debc81175cfc22bb00a7aa51bcaf0be1768bcfd139b` |
+Looped routed MoE checkpoint (`inkling2_loop`, 24 physical layers with core
+layers `6..18` looped 3× into 48 logical layers, 128 experts top-8, `26B` total
+/ `5.4B` active parameters, `o200k` `Inkling2` tokenizer, `131,072` context).
 
-The Q6_K and Q4_K_M development profiles have original encoded matrix
-and routed execution primitives, exercised with the actual model tensors.
-Their strict numerical, long-context and quality qualification remains
-separate from Q8_0. The native BF16 artifact above is a draft head, not
-general resident BF16 base-model support.
+| Field | Value |
+|---|---|
+| File | `Inkling-2-Mini-NVFP4.gguf` |
+| Size | ~16.42 GiB |
+| SHA-256 | `d4fcaf47c7f3efbbe057bcf2e516076b7a517017308284b2032c92851edfbd37` |
+| Primary encoding | Hardware Blackwell `NVFP4` (`GGML_TYPE_NVFP4 = 40`) + `Q8_0` |
 
-Each of the 28 layers selects eight of 64 experts. The model has roughly
-12 billion total and 2.5 billion active parameters per token. Seven layers
-use global grouped-query attention with YaRN rotary embeddings. The other
-21 attend to a trained 1,024-token window. The router normalizes the
-selected probabilities before combining the expert outputs.
+Supported capabilities and 0.1.0 verification scope:
+- 0 tokenization mismatches across 84 test strings (317,800 tokens).
+- Composes Block AttnRes, low-rank loop control gates, static and dynamic
+  causal short convolutions, 40 sliding-window (`1,024`) + 8 global
+  relative-bias attention layers with attention sinks, and SiTU routed MoE.
+- Execution-weighted `PlacementPlanner` places the 3×-looped core `100%`
+  GPU-resident and manages outer experts via a disjoint pinned-RAM GPU LRU
+  cache (`0 B/tok` disk I/O during decode).
+- Fixed-size sliding-window KV rings retain a `>= Q8_0` floor while global
+  layers support `F16`, `Q8_0`, and `Q4_0`, persistent SSD prefix caching, and
+  continuous batching capacity up to `C = 16`.
+- 0.1.0 real-checkpoint CUDA verification on Ubuntu WSL2 (12 GiB VRAM) observed
+  `C = 1` at `context = 4608` in both `balanced F16` and `strict F32`
+  (including core and outer CUDA Graph replay/recapture, Radix/SSD prefix
+  recovery, and live host-expert and post-softcap sampling fallback). Earlier
+  sealed-corpus `Q8_0`/`Q4_0` KV, `32K`/`128K` needle, and `C = 2`/`C = 16`
+  runs are archived as historical pre-0.1.0 records in
+  [Performance](PERFORMANCE.md).
+- Unsupported variants (`loop.varying = true`, vision/`mmproj` tensors) fail
+  explicitly on load.
 
-Two short greedy probes used a configured 512-token session. The raw prompt
-`2 + 2 =` tokenized as `[52, 523, 255, 52, 346]` and generated
-`[255, 54, 233, 233, 1901, 46, 255, 54]`. The Thinking frame for
-`What is 2 + 2?` contained 16 input IDs and generated
-`[23, 233, 20320, 46, 302, 1297, 6617, 46]`. ID 23 opens the reasoning
-segment. Windows scalar, Windows packed CPU and native Linux packed CPU
-under WSL agreed on every generated ID. The Windows scalar and packed
-paths also matched on every full-vocabulary logit fingerprint. Both probes
-stopped at the eight-token test budget.
+## Qwen4-35B-A3B (`UD-IQ3_XXS`)
 
-With 24 packed CPU threads, Q8_0 populated a 16,384-token session on
-Windows and native Ubuntu under WSL. Each run evaluated 16,320 input IDs
-followed by 64 prescribed continuations. All 65 next-token winners
-matched across systems. Across the 98,304 logits at each endpoint, the
-maximum Windows/Linux differences were 0.033344 after prefill and
-0.025921 after the final step. Those differences exceed the strict
-0.0001 numerical threshold.
+Beyond-memory sparse hybrid MoE checkpoint (`qwen4exp`, 40 main layers: 30
+Gated DeltaNet + 10 Lightning sparse-indexer gated GQA, plus native `blk.40`
+MTP layer; 256 experts top-8; lazy per-layer embeddings; full native context
+`1,048,576`).
 
-On Windows and native Linux under WSL, `--device cuda --gpu-layers 12`
-and `--kernel avx2-packed --threads 24` placed the first 16 layers on CPU
-and the final 12 layers and output head on the RTX 5070 Ti Laptop GPU.
-The retained-session endpoint produced all eight Thinking-frame IDs above.
-Terminal chat and the Responses API returned the same text.
+| Field | Value |
+|---|---|
+| Files | `Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf` + `00002-of-00002` (split GGUF v3) |
+| Total size | 28,735,222,048 bytes (~26.76 GiB) |
+| Primary encodings | `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `IQ4_NL`, `Q4_K`, `Q8_0` |
 
-The matching `mtp-Mellum2.1-12B-A2.5B-Thinking-BF16.gguf` can be attached
-with `--draft FILE` for greedy generation. The target model verifies each
-proposed ID. On those two short mixed-placement probes, Windows and WSL
-accepted two of five proposals on the raw input and four of four on the
-Thinking frame. Both runs preserved all 16 target IDs. In a separate
-target-only run, two sessions decoded eight steps together on each
-platform. Their two prefix distributions and sixteen decode distributions
-each matched the corresponding single-session replay bit for bit across
-all 98,304 logits. The first lane used a five-ID prompt and the second a
-twenty-ID prompt.
-
-The resident Q4_K_M backend populated 8,128 prefix IDs and 64 forced
-continuation IDs on Windows and native Ubuntu WSL. Both CUDA runs
-produced identical full-vocabulary distributions at the prefix and final
-positions and agreed on all 65 winners. Packed CPU and CUDA on Windows
-also agreed on those winners. Their largest full-logit differences were
-0.02238 at the prefix and 0.11056 after the continuation, above the
-0.0001 strict qualification limit for this configuration.
-
-## LFM3 text conversation
-
-The pinned GGUF contains the LFM3 chat template and associated control
-tokens. Inference recognizes this exact template profile and token
-inventory; it does not execute arbitrary Jinja. A checkpoint with a missing
-or unrecognized chat template may still support raw continuation if its
-model and tokenizer configuration are supported.
-
-The supported mode is text-only, with an optional system message and user
-and assistant turns. The adapter inserts verified BOS and turn controls and
-the plain non-thinking assistant prefix. Literal control spellings in raw
-message content do not become role delimiter IDs. Generated end tokens
-stop the reply before emission. Completed replies retain their exact token
-IDs and a canonical end-of-turn frame, including when capped by the output
-budget. Unexpected non-text generation tokens are rejected instead of being
-silently retained as role controls. Literal user-defined text markers, if
-generated, remain text; the non-thinking prompt does not guarantee that a
-model never emits such spellings. This token-native history does not re-render
-or re-tokenize earlier replies through the full embedded template.
-Thinking-mode history rewriting, tools, and multimodal template branches
-are not supported.
+Supported capabilities and 0.1.0 verification scope:
+- Split GGUF loading with lazy disk-backed PLE (`LazyTensor`, `pread`/`seek_read`)
+  and disjoint pinned-RAM GPU LRU + double-buffered PCIe MoE streaming under
+  planner-selected host and device budgets. Expert placement can change
+  arithmetic. SSD entries are isolated by arithmetic class.
+- Indexer-driven tiered sparse KV capacity (`Vram`, `PinnedHost`, or `SsdBacked`)
+  up to native `1,048,576` context with persistent SSD prefix caching.
+- Native `blk.40` MTP speculative decoding. On CUDA `balanced`, omitting
+  both `speculation` and `mtp_depth` defaults to target-only (`off`,
+  `mtp_depth = 0`) so greedy generation is not routed through
+  wall-clock-driven drafting; `Model::set_mtp_draft_depth` cannot enable MTP on
+  an implicit (or explicit `off`/`ngram`) CUDA `balanced` load. Opt in through
+  library `LoadOptions` or the `inference-tools` `run` binary (`--speculation
+  auto|mtp` or `--mtp-depth 1..=2`; passing `--mtp-depth` alone selects
+  adaptive `auto`, not fixed `mtp`). `inference serve` has no speculation
+  setting in 0.1.0 and uses this target-only default. Explicit `auto` can vary
+  its verify schedule with step timing, and explicit `mtp` on CUDA `balanced`
+  is not guaranteed to match direct target-only greedy output token-for-token;
+  sampled-output distributional equivalence across routes is not claimed.
+- **Experimental Windows status in 0.1.0 and deferred `0.1.x` checks:** The
+  Qwen4 adapter is retained in 0.1.0, but Windows Qwen4 support is experimental
+  and is not qualified for dependable unattended use (no other platform is
+  qualified by implication). Loading this split beyond-memory checkpoint can
+  encounter host memory pressure alongside other host memory usage; keep
+  built-in memory and reserve checks enabled. Three real-hardware 0.1.0 Windows
+  checks remain unverified and are deferred to `0.1.x`:
+  1. explicit `Off` SSD prefix restore and paired fixed-seed sampled control;
+  2. explicit `Mtp` depth-2 SSD cache isolation and positive drafting;
+  3. authenticated loaded-model `/health?detail=1` in `inference serve`.
+- **Historical pre-0.1.0 long-context observation (distinct from 0.1.0
+  qualification):** An earlier Windows run on one 12 GiB VRAM / 32 GiB RAM
+  workstation with `UD-IQ3_XXS` mixed weights exercised `1,048,576` configured
+  capacity against `1,024,052` actual input IDs and recovered three requested
+  codes (see [Performance](PERFORMANCE.md#restored-context-and-correctness)
+  and [Windows Native long-context records](PERFORMANCE.md#windows-native-qwen4-35b-a3b-long-context-44k-125k-and-measured-1m-capability)).
+  That historical record is distinct from 0.1.0 qualification and does not
+  qualify every token position, other weight quantizations, general task
+  quality, other platforms, or current-release timing or comparative speed.
 
 ## Compatibility limits
 
-Use `Get-FileHash -Algorithm SHA256` on Windows or `sha256sum` on Linux to
-verify the downloaded file. The engine accepts a caller-supplied local path;
-it does not fetch or convert weights.
+Verify downloaded files with `Get-FileHash -Algorithm SHA256` (Windows) or
+`sha256sum` (Linux). For a pinned catalog entry, `inference models verify ID` rehashes the
+recorded files. The service never fetches or converts weights automatically.
 
-- The reader accepts little-endian single-file GGUF v3 with a 32 GiB file
-  limit and a 16 MiB header limit. It validates offsets, sizes, block
-  boundaries, overlaps and the shapes of individual expert slices before
-  a device consumes a tensor. Trained-model coverage is specific to the
-  profiles above.
-- The LFM3 adapter binds F32 vectors and F32 or Q8_0 matrices.
-- The established LFM3 regression profile uses 4,096 session tokens. The
-  checkpoint declares a training context of 262,144 tokens; this does not
-  override the engine's independently verified limit. The input, requested
-  output and (for conversation) closing frame must fit the remaining context.
-  Multicore execution, CUDA decode cohorts and concurrent serving do not
-  extend the per-session limit. Independent sessions share immutable model
-  weights, not their KV or conversation history.
-- F32 reference activations and KV state. The explicit CUDA Q16 profile
-  encodes Q8_0 projection inputs using block-scaled fixed-point values,
-  while retaining F32 sequence state and logits.
-- Raw UTF-8 byte-BPE, greedy or sampled generation, the verified plain
-  text conversation profile, and the documented [local text API](API.md).
-  No general chat-template interpreter, tool calling or vision.
-
-These are implementation limits, not claims about the model's full published
-capabilities. Model licenses remain separate from the engine license.
+- GGUF v3 (single and split) and HuggingFace Safetensors containers are
+  validated as untrusted input (bounds, alignment, shapes, overflow, and
+  JSON depth limits).
+- Each checkpoint's native context limit is enforced explicitly (`MAX_CONTEXT_TOKENS = 1,048,576`).
+- Text-only inference and structured chat/tool/JSON-Schema serving; vision and
+  audio modalities are rejected explicitly.
+- Model weights remain governed by their respective publisher licenses.

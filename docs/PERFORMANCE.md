@@ -2,48 +2,59 @@
 
 Measure the actual execution workload and validate the generated result
 before comparing speed. The included benchmark runs the same shared model
-and generation path as the CLI.
+and generation path as the service.
 
-## Large model startup
+## Historical pre-0.1.0 verification scope
 
-A native packed CPU process loaded the 12,925,417,760-byte Mellum2.1-12B-A2.5B-Thinking
-Q8_0 GGUF on a Core Ultra 9 275HX with 24 worker threads and one Samsung NVMe
-SSD. Each process evaluated the same five input IDs and selected ID 255.
-The times run from model load to the first selected ID and exclude process
-startup and HTTP transport.
+The measurements below predate the current 0.1.0 development candidate and are
+retained as historical pre-0.1.0 reference records rather than 0.1.0 release
+benchmarks. The entries below describe native release builds on an Intel Core Ultra 9
+275HX laptop with 32 GiB of RAM and a 12 GiB GeForce RTX 5070 Ti Laptop GPU.
+The Linux runs used Ubuntu under WSL with 16 GiB assigned to the guest.
+The compute profile was `balanced`. Results are specific to these artifacts,
+input IDs, output lengths and power conditions.
 
-| Operating system and model filesystem | First load | First ID | Reopen load | First ID after reopening |
-|---|---:|---:|---:|---:|
-| Windows, NTFS | 10.588 s | 10.714 s | 10.431 s | 10.561 s |
-| Ubuntu WSL, Windows volume mounted at `/mnt/c` | 81.987 s | 82.168 s | 84.436 s | 84.658 s |
-| Ubuntu WSL, ext4 | 11.416 s | 11.585 s | 11.025 s | 11.698 s |
+### Warm model, fresh prompt
 
-These are individual first-open/reopen pairs. Each pair reproduced its
-full-logit fingerprint. The Linux native-filesystem probe found zero of
-3,155,620 file pages resident before the first load and 496,651 resident
-before the reopen. The second load still incurred 13.16 GB of process
-reads and the guest used approximately 1.10 GiB of swap during the run.
-The original Windows-volume and ext4 pairs used different development
-executables. A later Windows-volume repeat used the same Linux evaluator
-binary and model as the ext4 pair, with identical selected ID and full-logit
-fingerprint. Its cold and warm loads were 82.830 and 86.240 s; the matching
-ext4 loads were 11.416 and 11.025 s. The separate pairs include storage,
-validation and CPU packing; they are not an interleaved filesystem benchmark.
-The Windows-volume repeat read 13.157 and 12.244 GB from the whole drive.
+The [paired harness](../tools/README.md#paired-measurements) ran one native
+sequence at a time with 4,096 populated input tokens, capacity 4,608 and
+no prefix hit. Model load and a disjoint warm-up were outside the timer.
+Each row reports the median and range of ten native bursts under Linux.
+Every burst reproduced the model's sealed IDs. GPU memory clock samples
+stayed at 14,001 MHz throughout each burst. These are short, direct engine
+measurements. They exclude HTTP overhead and do not establish sustained
+service throughput.
 
-A source-isolated GGUF expert read-ahead comparison used the same Q8_0
-artifact, release evaluator, five input IDs and CPU packing within each
-platform. The reader overlaps at most one future expert slab of at most
-8 MiB with packing the current slab. In ABBA then BAAB order, mean model
-load time changed from 9.115 to 6.228 s (31.7%) then 9.118 to 6.849 s
-(24.9%) on Windows NTFS. On WSL ext4, it changed from 9.501 to 7.257 s
-(23.6%) then 11.079 to 8.723 s (21.3%). Every pair selected the same ID
-and reproduced its platform's full-logit fingerprint; sampled peak process
-memory was comparable. Windows enables this bounded reader by default.
-Linux retains serial reading: paging varied substantially between runs,
-and a separate single-file-handle `POSIX_FADV_NOREUSE` trial did not produce
-a repeatable load or paging benefit. These are model-load measurements, not
-end-to-end generation speedups.
+| Model | Output IDs | Time to first ID (ms) | Decode after first ID (tokens/s) | Output including prefill (tokens/s) |
+| --- | ---: | ---: | ---: | ---: |
+| LFM3-1.7B Q8_0 | 64 | 284.85 [283.51–287.30] | 269.75 [260.68–270.17] | 123.50 [120.99–123.64] |
+| Nanbeige4.3-3B Q4_K_M | 32 | 1,211.95 [1,208.16–1,232.57] | 79.83 [79.53–80.06] | 19.99 [19.72–20.04] |
+
+### Restored context and correctness
+
+LFM3 with capacity 131,072 restored 130,544 of 130,560 prompt IDs from
+SSD on Linux. For 64 generated IDs, the median decode rate after the first
+ID was 38.88 [36.67–38.98] tokens/s across ten runs at 14,001 MHz. This
+excludes SSD restore time. With capacity 262,144 and 261,616 of 261,632
+IDs restored, the corresponding median was 20.86 [20.77–20.91] tokens/s.
+
+A separate Windows Qwen4 UD-IQ3_XXS check used capacity 1,048,576 and
+1,024,052 input IDs. Cold prefill of the first 1,024,048 took 1,083 seconds.
+A new process restored that prefix and generated all three requested codes
+in order. This was one retrieval check. Clock transitions prevented
+qualification of a matched Windows timing series.
+
+On Linux, all four pinned models replayed eight full-vocabulary rows each,
+including a fresh-process check of the 1,024-token SSD prefix. A separate
+daytime service run handled 7,200 requests across three APIs, including
+720 deliberate mid-stream disconnects and 12 planned restarts. The service
+run used a 2,048-token context and measured reliability only.
+
+## Historical measurements
+
+The following sections describe earlier builds. Historical workload options,
+startup commands and verification counts refer to the cited revisions. See
+[Control](CONTROL.md) for the current interface.
 
 ## Packed CPU independent decode
 
@@ -67,7 +78,11 @@ platforms; the median decode ratios were 1.455x and 1.434x respectively.
 These are small within-engine diagnostics, not a final serving campaign,
 complete long-context API verification, or a comparison with another engine.
 
-## Experimental strict long-context attention
+## Experimental strict long-context attention *(historical — commit `895dfc2`)*
+
+> **Historical note**: Measured on commit `895dfc2` with a test-only F32 CUDA
+> attention probe removed in a later cleanup. Retained as historical numerical
+> evidence only.
 
 A test-only F32 CUDA attention candidate was evaluated against a packed
 CPU anchor from the pinned LFM3 Q8_0 checkpoint. The CPU reference
@@ -99,7 +114,7 @@ Use the pinned [LFM3-1.7B Q8_0](MODELS.md#lfm3-17b) checkpoint, a native Rust
 logical CPU with `--cpu`.
 
 ```sh
-cargo run --release --locked --offline -p inference-core --example cpu_bench -- "/path/to/LFM3-1.7B-Q8_0.gguf" --cpu 0 --context 512 --prompts 32,128 --new-tokens 8 --repeat 9 --kernel avx2-packed
+cargo run --release --locked --offline -p inference-tools --bin cpu_bench -- "/path/to/LFM3-1.7B-Q8_0.gguf" --cpu 0 --context 512 --prompts 32,128 --new-tokens 8 --repeat 9 --kernel avx2-packed
 ```
 
 The benchmark constructs deterministic text with exactly the requested
@@ -154,12 +169,13 @@ target hardware rather than extrapolating these results.
 ## CUDA reproduction
 
 The CUDA build requires the native driver and the NVPTX-enabled compiler
-described in the [README](../README.md). Select the explicit Q16 profile for
-the following measurements. Run the two workload groups independently:
+described in the [README](../README.md). Current builds support the explicit
+`f32` (`strict`) and `balanced` CUDA compute profiles (`q16` was retired after
+`balanced` superseded it in both speed and model coverage):
 
 ```sh
-cargo run --release --locked --offline -p inference-core --example cpu_bench --features cuda -- "/path/to/LFM3-1.7B-Q8_0.gguf" --device cuda --cuda-compute q16 --cpu all --context 512 --workload short --repeat 9 --cuda-warmups 8 --cuda-idle-ms 20000
-cargo run --release --locked --offline -p inference-core --example cpu_bench --features cuda -- "/path/to/LFM3-1.7B-Q8_0.gguf" --device cuda --cuda-compute q16 --cpu all --context 512 --workload sliding --repeat 9 --cuda-warmups 8 --cuda-idle-ms 20000
+cargo run --release --locked --offline -p inference-tools --bin cpu_bench --features cuda -- "/path/to/LFM3-1.7B-Q8_0.gguf" --device cuda --cuda-compute balanced --cpu all --context 512 --workload short --repeat 9 --cuda-warmups 8 --cuda-idle-ms 20000
+cargo run --release --locked --offline -p inference-tools --bin cpu_bench --features cuda -- "/path/to/LFM3-1.7B-Q8_0.gguf" --device cuda --cuda-compute balanced --cpu all --context 512 --workload sliding --repeat 9 --cuda-warmups 8 --cuda-idle-ms 20000
 ```
 
 The short workloads contain 32 or 128 populated input tokens and eight
@@ -171,7 +187,12 @@ results. Eight full-shape warmups precede the nine measured repetitions.
 The optional fixed idle interval precedes each engine load and each
 shape warmup, outside measured intervals, to limit thermal carryover.
 
-## CUDA measurements
+## CUDA measurements *(historical Q16 baseline — commit `28cd743`)*
+
+> **Historical note**: The Q16 results below were measured on commit `28cd743`
+> (2026-12-05). The legacy `Q16` profile was subsequently superseded and
+> retired in favor of `balanced`; these tables are retained as historical
+> regression evidence.
 
 Measured on 2026-12-05 on an NVIDIA GeForce RTX 5070 Ti Laptop GPU
 (compute capability 12.0, driver 621.24), Windows x86-64, Intel Core
@@ -230,18 +251,20 @@ CLI, rather than constructing a separate inference implementation. Use the
 pinned LFM3 checkpoint and the explicit profile being evaluated:
 
 ```sh
-cargo run --release --locked --offline -p inference-core --example runtime_verify -- "/path/to/LFM3-1.7B-Q8_0.gguf" chat avx2-packed
-cargo run --release --locked --offline -p inference-core --example runtime_verify --features cuda -- "/path/to/LFM3-1.7B-Q8_0.gguf" chat cuda-q16
-cargo run --release --locked --offline -p inference-core --example runtime_verify --features cuda -- "/path/to/LFM3-1.7B-Q8_0.gguf" long-chat cuda-q16
-cargo run --release --locked --offline -p inference-core --example runtime_verify --features cuda -- "/path/to/LFM3-1.7B-Q8_0.gguf" context avx2-packed cuda-f32 cuda-q16
+cargo run --release --locked --offline -p inference-tools --bin runtime_verify -- "/path/to/LFM3-1.7B-Q8_0.gguf" chat avx2-packed
+cargo run --release --locked --offline -p inference-tools --bin runtime_verify --features cuda -- "/path/to/LFM3-1.7B-Q8_0.gguf" chat cuda-balanced
+cargo run --release --locked --offline -p inference-tools --bin runtime_verify --features cuda -- "/path/to/LFM3-1.7B-Q8_0.gguf" long-chat cuda-balanced
+cargo run --release --locked --offline -p inference-tools --bin runtime_verify --features cuda -- "/path/to/LFM3-1.7B-Q8_0.gguf" context avx2-packed cuda-f32 cuda-balanced
 ```
 
 `chat` checks exact conversation framing, newly evaluated input counts,
 cached versus fresh token replay, streaming versus joined decoding,
 seeded sampling, stopping, preflight rejection, invalidation and reset.
 The supported profiles are `scalar`, `avx2-packed`, `cuda-f32`, and
-`cuda-q16`. Use `context avx2-packed` without the CUDA feature for the
-CPU-only long-context comparison. The scalar oracle is intentionally slow.
+`cuda-balanced` (the historical table below reports `cuda-q16` as measured
+on commit `713dad9` before `Q16` was retired). Use `context avx2-packed`
+without the CUDA feature for the CPU-only long-context comparison. The scalar
+oracle is intentionally slow.
 
 `context` actually evaluates 4,096 tokens in mixed prefill and decode
 operations, rather than merely allocating that capacity. The fixed input
@@ -287,15 +310,15 @@ frame. A shorter prefill is not a guarantee of lower total latency on
 every GPU shape. Sampled generation reads full logits into the host
 sampler; raw greedy benchmark rates are not sampled-stream rates.
 
-## Stateful-runtime performance regression
+## Stateful-runtime performance regression *(historical Q16 — commit `713dad9`)*
 
-The stateful runtime was compared with the preceding native engine at
-`2369415` rebuilt from its exact Git source, on the same Windows workstation
-and pinned LFM3 Q8_0 weights. Both builds used Rust 1.95 and Clang 22.
-Two paired campaigns reversed engine order; each measured nine samples
-per shape, for 18 samples per engine and shape. The CPU was pinned to
-logical CPU 0; CUDA used the explicit Q16 profile, context 512, eight
-full-shape warmups and 20-second idle intervals. The CPU also had a
+The stateful runtime at commit `713dad9` was compared with the preceding native
+engine at `2369415` rebuilt from its exact Git source, on the same Windows
+workstation and pinned LFM3 Q8_0 weights. Both builds used Rust 1.95 and Clang
+22. Two paired campaigns reversed engine order; each measured nine samples per
+shape, for 18 samples per engine and shape. The CPU was pinned to logical CPU
+0; CUDA used the historical Q16 profile (later retired), context 512,
+eight full-shape warmups and 20-second idle intervals. The CPU also had a
 20-second idle interval before each engine load. No sample was discarded.
 
 The predeclared regression gate required identical input fingerprints and
@@ -320,14 +343,16 @@ memory was 1,831.4 / 1,829.8 MiB on CPU and 419.6 / 419.7 MiB on CUDA.
 Model-owned CUDA peaks were unchanged at 1,781.8 MiB for the short shapes
 and 1,800.9 MiB for the sliding shapes.
 
-## Longer-context CUDA workload
+## Longer-context CUDA workload *(historical Q16 — commit `713dad9`)*
 
-On the same RTX 5070 Ti Laptop GPU and driver, a separate native Q16 run
-used capacity 4,096, 64 generated IDs, eight full-shape warmups, nine
-samples per shape and 20-second idle intervals:
+On the same RTX 5070 Ti Laptop GPU and driver, a separate native Q16 run on
+commit `713dad9` (before `Q16` was retired in favor of `balanced`) used
+capacity 4,096, 64 generated IDs, eight full-shape warmups, nine samples per
+shape and 20-second idle intervals. On current builds, run the equivalent
+long-context workload with `--cuda-compute balanced`:
 
 ```sh
-cargo run --release --locked --offline -p inference-core --example cpu_bench --features cuda -- "/path/to/LFM3-1.7B-Q8_0.gguf" --device cuda --cuda-compute q16 --cpu all --context 4096 --prompts 1024,3072,4032 --new-tokens 64 --repeat 9 --cuda-warmups 8 --cuda-idle-ms 20000
+cargo run --release --locked --offline -p inference-tools --bin cpu_bench --features cuda -- "/path/to/LFM3-1.7B-Q8_0.gguf" --device cuda --cuda-compute balanced --cpu all --context 4096 --prompts 1024,3072,4032 --new-tokens 64 --repeat 9 --cuda-warmups 8 --cuda-idle-ms 20000
 ```
 
 | Populated input | Prefill ms | TTFT ms | Decode tok/s |
@@ -352,9 +377,9 @@ frame. Each run then filled all 4,096 committed positions and passed
 rejection and reset. This is a fixed long-prefix cache-reuse workload,
 not a universal chatbot quality or latency claim.
 
-## Local API regression
+## Local API regression *(historical Q16 — commit `136cb74`)*
 
-The local API candidate retained the preceding native numerical and
+The local API candidate at commit `136cb74` retained the preceding native numerical and
 performance gates against the pinned checkpoint. The two native paired
 campaigns were repeated against freshly rebuilt `713dad9` on the same
 Windows CPU/GPU and toolchain. All 216 observations retained identical input
@@ -382,12 +407,14 @@ The generated IDs and input fingerprints matched the prior archived run.
 
 The model-owned peak was unchanged at 1,895.4 MiB for this long workload.
 
-## Local API overhead
+## Local API overhead *(historical Q16 — commit `136cb74`)*
 
-Use the pinned checkpoint and the matched direct/API benchmark:
+Use the pinned checkpoint and the matched direct/API benchmark (the historical
+tables below were measured on commit `136cb74` before `Q16` was retired and
+`inference-server` was extracted):
 
 ```sh
-cargo run --release --locked --offline -p inference-cli --example api_bench --features cuda -- "/path/to/LFM3-1.7B-Q8_0.gguf" --profile cuda-q16 --mode responses --context 4096 --prompt-tokens 3072 --output-tokens 64 --warmups 8 --pairs 9
+cargo run --release --locked --offline -p inference-tools --bin api_bench --features cuda -- "/path/to/LFM3-1.7B-Q8_0.gguf" --profile cuda-balanced --mode responses --context 4096 --prompt-tokens 3072 --output-tokens 64 --warmups 8 --pairs 9
 ```
 
 The benchmark loads one model, executes direct and real loopback requests
@@ -395,7 +422,8 @@ sequentially, alternates their order, and checks each matched result. It times
 from request start to the first visible UTF-8 chunk and to the final committed
 result; the API time includes TCP connection setup, request JSON and SSE.
 Model load is excluded. For `responses`, fresh conversation setup is timed
-on both paths. For `cached`, native session creation and the matching first
+on both paths. For `cached` (the historical `136cb74` mode name; current
+`api_bench` uses `--mode history`), native session creation and the matching first
 turn are outside the measured follow-up. Text, usage and stop states must
 match exactly, with exact token IDs also checked for native sessions. The
 standard Responses contract does not expose token IDs.
@@ -464,8 +492,8 @@ Select the compute budget explicitly. For example, the measured Windows
 all-core configuration and the selected WSL guest configuration:
 
 ```sh
-cargo run --release --locked --offline -p inference-core --example cpu_bench -- "/path/to/LFM3-1.7B-Q8_0.gguf" --context 512 --prompts 32,128 --new-tokens 8 --repeat 9 --kernel avx2-packed --threads 24 --affinity 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23
-cargo run --release --locked --offline -p inference-core --example cpu_bench -- "/path/to/LFM3-1.7B-Q8_0.gguf" --context 512 --prompts 32,128 --new-tokens 8 --repeat 9 --kernel avx2-packed --threads 16 --affinity 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+cargo run --release --locked --offline -p inference-tools --bin cpu_bench -- "/path/to/LFM3-1.7B-Q8_0.gguf" --context 512 --prompts 32,128 --new-tokens 8 --repeat 9 --kernel avx2-packed --threads 24 --affinity 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23
+cargo run --release --locked --offline -p inference-tools --bin cpu_bench -- "/path/to/LFM3-1.7B-Q8_0.gguf" --context 512 --prompts 32,128 --new-tokens 8 --repeat 9 --kernel avx2-packed --threads 16 --affinity 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
 ```
 
 Use logical CPU IDs valid for the target process. The one-thread reference
@@ -537,16 +565,18 @@ IDs/s. All generated IDs matched the baseline. The Windows development
 run with 24 threads had 17.26 s prefill and 30.13 IDs/s at the 3,072/64
 shape versus 104.99 s and 10.17 IDs/s on the archived matching baseline.
 
-## Independent CUDA decode cohorts
+## Independent CUDA decode cohorts *(historical Q16/F32 — commit `deac8ff`)*
 
 The cohort benchmark prefills independent sessions on one loaded model,
 then advances every lane with either one ordinary decode evaluation per
 lane or one true cross-sequence decode evaluation. It does not count
-causal-tile prefill as request batching.
+causal-tile prefill as request batching. The historical tables below were
+measured on commit `deac8ff` (before `Q16` was retired); on current builds use
+`cuda-balanced` or `cuda-f32`:
 
 ```sh
-cargo run --release --locked --offline -p inference-core --features cuda --example runtime_verify -- "/path/to/LFM3-1.7B-Q8_0.gguf" batch cuda-q16 9 2 forward
-cargo run --release --locked --offline -p inference-core --features cuda --example runtime_verify -- "/path/to/LFM3-1.7B-Q8_0.gguf" batch cuda-f32 9 2 forward
+cargo run --release --locked --offline -p inference-tools --features cuda --bin runtime_verify -- "/path/to/LFM3-1.7B-Q8_0.gguf" batch cuda-balanced 9 2 forward
+cargo run --release --locked --offline -p inference-tools --features cuda --bin runtime_verify -- "/path/to/LFM3-1.7B-Q8_0.gguf" batch cuda-f32 9 2 forward
 ```
 
 Use the same pinned artifact and a CUDA-enabled release build without
@@ -666,7 +696,7 @@ decode duration. Apparent improvements at some short shapes reflect
 different observed clock-state distributions and are not claimed
 as intrinsic single-sequence optimizations.
 
-## Concurrent service workloads
+## Concurrent service workloads *(historical Q16/F32/CPU — commit `deac8ff`)*
 
 The mixed-request benchmark drives an actual independently started
 loopback CLI server. It checks each response against isolated execution
@@ -675,12 +705,14 @@ and compares the same deterministic fixtures across configurations.
 Aggregate throughput measures the completed output IDs of the entire
 burst, including prefill and scheduling; it is not decode-only throughput.
 TTFT is from the client's request start to its first visible UTF-8 chunk.
-Use a separately built `136cb74` CLI for the legacy serial comparison.
+The historical tables below were measured on commit `deac8ff` (comparing
+against a separately built `136cb74` CLI on the retired `cuda-q16` profile).
+On current builds, build the `inference` CLI binary and `inference-tools`'
+`api_bench` binary and run with `--profile cuda-balanced` or `--profile cuda-f32`:
 
 ```sh
-cargo build --release --locked --offline -p inference-cli --features cuda --bin inference --example api_bench
-target/release/examples/api_bench "/path/to/LFM3-1.7B-Q8_0.gguf" --concurrent --binary "/path/to/baseline/inference" --profile cuda-q16 --mode responses --context 4096 --parallel 4 --bursts 50 --warmup-bursts 3 --arrival staggered --oracle once
-target/release/examples/api_bench "/path/to/LFM3-1.7B-Q8_0.gguf" --concurrent --binary target/release/inference --profile cuda-q16 --mode responses --context 4096 --parallel 4 --bursts 50 --warmup-bursts 3 --arrival staggered --oracle once --serve-option --max-active=4 --serve-option --max-batch=4 --serve-option --max-retained=4 --serve-option --max-pending=16 --serve-option --prefill-quantum=512
+cargo build --release --locked --offline -p inference-control -p inference-tools --features cuda --bin inference --bin api_bench
+target/release/api_bench "/path/to/LFM3-1.7B-Q8_0.gguf" --concurrent --binary target/release/inference --profile cuda-balanced --mode responses --context 4096 --parallel 4 --bursts 50 --warmup-bursts 3 --arrival staggered --oracle once --serve-option --max-active=4 --serve-option --max-batch=4 --serve-option --max-pending=16
 ```
 
 Use the platform's executable suffix and valid paths, and use quantum
@@ -945,3 +977,307 @@ Repeat allocation/release checks returned to stable shared
 workspace reservations and owned device allocation. The isolated
 real Codex CLI 0.174.0 text/rejection replay passed on Windows;
 see [Local API](API.md).
+
+## Concurrent serving and Radix prefix caching
+
+Measured on 2026-12-09 on Ubuntu WSL Linux (ext4 storage) with an NVIDIA
+GeForce RTX 5070 Ti Laptop GPU (12 GiB VRAM, default `balanced` CUDA profile,
+release build with `--features cuda`, fixed idle cooldown between repetitions,
+active mid-run VRAM clock sampled per run). Every workload ran over loopback
+HTTP/1.1 `POST /v1/chat/completions` with streaming SSE.
+
+### Concurrent aggregate decode throughput (`C = 1..16`)
+
+Uniform bursts of `C` simultaneous requests (`~50`-token prompt, `64` output
+tokens) with CUDA device 0, 16 active slots and a batch ceiling of 16
+(LFM3 measurements from commit `febc0da`):
+
+| Model | Format / profile | Concurrency (`C`) | Sampling | Aggregate decode (tok/s) | TTFT p95 (ms) | ITL p95 (ms) | Observed VRAM clock (MHz) |
+|---|---|---:|---|---:|---:|---:|---|
+| LFM3-1.7B *(febc0da)* | Q8_0 GGUF, `balanced` | 1 | greedy | 265.1 | 19.7 | 3.70 | 14,001 |
+| LFM3-1.7B *(febc0da)* | Q8_0 GGUF, `balanced` | 4 | greedy | 620.8 | 97.6 | 6.10 | 14,001 |
+| LFM3-1.7B *(febc0da)* | Q8_0 GGUF, `balanced` | 8 | greedy | 937.2 | 127.0 | 8.50 | 14,001 |
+
+### Radix prefix cache (`>5,600`-token shared system prefix)
+
+Second-turn TTFT on a warm server reusing the shared system-prompt KV blocks
+and synchronized recurrent/sliding checkpoint versus a fresh cold server
+evaluating the identical second-turn prompt (`temperature = 0`, exact output
+parity checked on the recorded LFM3 workload at `febc0da`).
+
+| Model | Prompt tokens | Cached tokens | Cold TTFT (ms) | Warm TTFT (ms) | Speedup | Cold-replay parity |
+|---|---:|---:|---:|---:|---:|---|
+| LFM3-1.7B Q8_0 *(febc0da)* | 5,157 | 5,136 | 420.3 | 51.8 | 8.12× | Exact |
+
+## Beyond-memory MoE execution and long-context retrieval *(historical baseline — commit `81075d4`)*
+
+> **Historical note**: Measured on 2026-12-10 at commit `81075d4` before hybrid
+> Full-GPU + Host-RAM MoE offload, maximal GPU-segment CUDA Graphs, split-K
+> `Q4_0` sparse attention, and opt-in MTP defaults. Retained as a historical
+> baseline only.
+
+Measured on 2026-12-10 on Ubuntu WSL Linux (ext4 storage, 16 GiB RAM + 8 GiB
+swap guest) with an NVIDIA GeForce RTX 5070 Ti Laptop GPU (12 GiB VRAM, default
+`balanced` CUDA profile, release build with `--features cuda` at commit
+`81075d4`). Automatic placement (`PlacementPlanner`) keeps shared weights and a
+bounded per-layer LRU expert cache in VRAM (`DisjointExpertCache`) while
+streaming cold experts and 11.52 GB per-layer embeddings (`LazyTensor`) from
+read-only disk with 4-thread parallel `pread`, keeping host RSS under 300 MiB.
+
+### Loopback HTTP streaming (`C = 1`, 5× steady-state runs, commit `81075d4`)
+
+Medians and observed `[min..max]` ranges over five steady-state `>=22 s` HTTP
+SSE windows (`context = 4,096`, `max_tokens = 128`, `temperature = 0`):
+
+| Model | Artifact size | Placement / KV | Boot (s) | Prefill (tok/s) | Decode (tok/s) | ITL p95 (ms) | Peak VRAM (MiB) | Peak RSS / Swap (MiB) |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| Qwen4-35B-A3B UD-IQ3_XXS | 28.74 GB (2 shards) | MoE offload + lazy PLE + MTP2, `Q4_0` KV | 4.02 [3.81–5.53] | 344.6 [325.6–376.3] | 27.84 [27.22–28.91] | 84.8 [78.6–86.3] | 9,944 | 210.4 / 77.5 |
+
+### Populated long-context needle retrieval (`Qwen4-35B-A3B UD-IQ3_XXS`, commit `81075d4`)
+
+Single cold populated prompts with three embedded needle tokens followed by an
+incremental continuation turn (`balanced` profile, `Q4_0` paged KV + sparse
+indexer `top_k = 2048`):
+
+| Configured context | Populated prompt tokens | Cold prefill (tok/s) | Cold decode (tok/s) | Needles recovered | Continuation | Peak VRAM (MiB) | Peak host HWM / Swap |
+|---:|---:|---:|---:|---|---|---:|---|
+| 32,768 | 31,680 | 385.4 (82.2 s) | 24.6 | 3/3 | Exact (`1,977 ms`) | 9,829 | 2.63 GiB / 0 MiB |
+| 131,072 | 127,932 | 329.3 (388.5 s) | 25.1 | 3/3 | Exact (`1,225 ms`) | 10,591 | 2.63 GiB / 79 MiB |
+
+## Hybrid GPU + Host-RAM MoE offload and wide BF16 serving *(historical — commit `8b3e073`)*
+
+> **Historical note**: The `--host-cache-mib`, `--draft`, `--mtp-depth`, and
+> `--speculation` CLI flags cited in the historical `8b3e073`–`e7e5e72` records
+> below belonged to the retired pre-control-plane server CLI. On 0.1.0,
+> `inference serve` reads JSONC settings only, has no speculation flag, and
+> defaults Qwen4 CUDA `balanced` to target-only `off` (see [Models](MODELS.md)
+> and [Control](CONTROL.md)).
+
+Measured on 2026-12-11 on Ubuntu WSL Linux (ext4 storage, 16 GiB RAM + 8 GiB
+swap guest) with an NVIDIA GeForce RTX 5070 Ti Laptop GPU (12 GiB VRAM, default
+`balanced` CUDA profile, release build with `--features cuda` at commit
+`8b3e073`). `plan_placement_split` fills VRAM with complete GPU-resident MoE
+layers (captured in CUDA Graphs) and holds remaining MoE layers in an explicit
+host-RAM budget (`--host-cache-mib`, AVX-VNNI `CpuMoePool`), eliminating MoE
+disk reads during decode without swap growth. Speculative MTP (`--draft`,
+`--mtp-depth`) is opt-in and disabled by default (`0`).
+
+### Beyond-memory loopback HTTP streaming (`C = 1`, 5× steady-state runs)
+
+Medians and observed `[min..max]` ranges over five steady-state `>=22 s` HTTP
+SSE windows (`context = 4,096`, `max_tokens = 128`, `temperature = 0`):
+
+| Model | Placement / KV | Boot (s) | Prefill (tok/s) | Decode (tok/s) | ITL p95 (ms) | Decode disk I/O (MB/tok) | Peak RSS / Swap delta (MiB) | VRAM clock (MHz) |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| Qwen4-35B-A3B UD-IQ3_XXS (`K=0`, default) | Hybrid GPU+RAM MoE + lazy PLE, `Q4_0` KV | 7.54 | 398.65 [390.56–412.18] | 49.39 [48.17–53.47] | 24.04 [20.64–27.66] | 0.000–0.028 | 6,828 / −0.3 | 14,001 |
+| Qwen4-35B-A3B UD-IQ3_XXS (`--mtp-depth 2`, opt-in) | Hybrid GPU+RAM MoE + lazy PLE + MTP2, `Q4_0` KV | 7.79 | 380.04 [363.44–391.11] | 46.57 [36.09–53.08] | 55.16 [45.20–78.72] | 0.000–0.039 | 6,710 / 0.0 | 14,001 / 11,001 |
+
+### Populated 130K long-context decode (`Qwen4-35B-A3B UD-IQ3_XXS`, `context = 131,072`)
+
+Cold populated prompt (`123,931` tokens, `256` generated tokens, `temperature = 0`,
+`Q4_0` paged KV + 8-split split-K sparse attention, `14,001 MHz` VRAM clock):
+
+| Mode | Cold prefill (tok/s) | Decode (tok/s) | ITL p50 / p95 (ms) | Decode disk I/O (MB/tok) | Peak RSS / Swap delta (MiB) | Needle recovered |
+|---|---:|---:|---:|---:|---:|---|
+| `K=0` (default) | 311.83 (397.4 s) | 44.85 | 21.94 / 24.48 | 0.000 | 7,745 / −4 | Yes |
+| `K=2` (`--mtp-depth 2`, opt-in) | 286.94 (431.9 s) | 33.57 | 0.03 / 65.58 | 0.067 | 7,933 / −1 | Yes |
+
+### Quality and verification scope
+
+- **Qwen4-35B-A3B UD-IQ3_XXS**: Exact `77/77` prompt tokenization (`351,274`
+  tokens, up to `57,266` tokens/case) and `67/77` (`87.01%`) top-1 agreement
+  (`mean KL = 0.1176`, improved from `0.1212` on `81075d4`) between `balanced`
+  (`Q4_0` KV, hybrid offload, split-K sparse attention) and the `strict` F32
+  reference on the sealed 77-case corpus; `24/24` tool-calling and JSON Schema
+  suite pass (`100%` valid schemas); multi-turn coding agent end-to-end pass;
+  `25/25` (`100%`) natural EOS stop parity; `64/64` exact greedy parity and
+  lossless sampling for opt-in MTP2 plus a 40,000-draw statistical
+  rejection-sampling test on that historical commit (see [Models](MODELS.md)
+  for current 0.1.0 Qwen4 CUDA `balanced` target-only default and non-equivalence
+  policy).
+
+## Native full context, PCIe GPU MoE streaming, SSD prefix cache, and adaptive speculation *(commit `f94f82a`)*
+
+Measured on 2026-12-12 on an NVIDIA GeForce RTX 5070 Ti Laptop GPU (12 GiB VRAM,
+compute capability 12.0, Intel Core Ultra 9 275HX, default `balanced` CUDA
+profile, release build with `--features cuda`).
+
+### Native full-context certification and persistent SSD resume (WSL2 Linux, ext4 NVMe)
+
+Cold prefill, multi-turn continuation, full process-restart persistent SSD
+resume (with `POSIX_FADV_DONTNEED` page-cache drop so reads hit NVMe), partial
+suffix invalidation, and three-needle retrieval across checkpoint-declared native
+context capacities:
+
+| Model (KV tier) | Configured / Populated | Cold prefill | Cold decode / ITL p95 | Process-restart SSD resume | Partial suffix edit hit | Needles (cold / cont / SSD) | Peak VRAM / RSS / Swap (MiB) |
+|---|---:|---:|---:|---:|---:|---|---:|
+| `Qwen4-35B-A3B UD-IQ3_XXS` (`Q4_0 PinnedHost` + F16 Indexer) | `1,048,576` / `125,053` | `986.7 tok/s` (`126.7 s`) | `22.01 tok/s` / `91.3 ms` | **`2.315 s`** (`125,040` cached) | — | `3/3` / `3/3` / `3/3` | `9,448` / `15,533` / `0` |
+| `Qwen4-35B-A3B UD-IQ3_XXS` (`Q4_0 PinnedHost` + F16 Indexer) | `1,048,576` / `500,061` | **`998.9 tok/s`** (`500.6 s`) | `27.32 tok/s` / `89.7 ms` | **`5.268 s`** (`500,048` cached, `95×`) | — | `3/3` / `3/3` / `3/3` | `8,408` / `17,706` / `0` |
+| `Qwen4-35B-A3B UD-IQ3_XXS` (`Q4_0 PinnedHost` + F16 Indexer) | `1,048,576` / **`995,037`** | **`796.7 tok/s`** (`1,249.0 s`) | `18.47–21.65 tok/s` / `149.3 ms` | **`9.705 s`** (`995,024` cached, **`129×`**) | `79.0%` (`786,432` tok) | **`3/3` / `3/3` / `3/3`** | `8,408` / `20,360` / `0` (resume) |
+| `LFM3-1.7B Q8_0` (`F32`) | `262,144` / `238,875` | `1,008.1 tok/s` (`236.9 s`) | `19.19 tok/s` / `53.6 ms` | **`1.159 s`** (`238,864` cached, `204×`) | `55.3%` (`131,072` tok) | `1/3` / `0/3` / `1/3` (exact replay) | `8,486` / `177` / `0` |
+
+### Windows Native long-context Qwen4-35B (PCIe GPU MoE streaming + F16 TC indexer)
+
+Measured on Windows 11 native (`inference.exe serve --speculation auto --disk-cache-mib 0`,
+VRAM clock `14,001 MHz`, `3/3` needles on every run):
+
+| Populated prompt (configured ctx) | Runs | Prefill median `[min–max]` (tok/s) | Decode median `[min–max]` (tok/s) | ITL p95 median (ms) | VRAM (MiB) |
+|---|---:|---:|---:|---:|---:|
+| `45,406` (`131,072`) | 5 | `1,354.28 [1,311.21–1,430.51]` | `49.14 [47.06–52.70]` | `52.17` | `8,602` |
+| `128,929` (`131,072`) | 3 | `1,317.52 [1,308.90–1,361.52]` | `44.42 [42.53–45.34]` | `56.40` | `8,602` |
+| `514,633` (`524,288`) | 1 | `1,013.04` (`508.0 s`) | `28.66` | `95.18` | `10,842` |
+
+## Long-context paged decode, IQ3/LRU MoE decode, and concurrent tail latency *(commit `884a18f`)*
+
+Measured on 2026-12-12/13 on the same NVIDIA GeForce RTX 5070 Ti Laptop GPU
+(12 GiB VRAM, compute capability 12.0, Intel Core Ultra 9 275HX, default
+`balanced` CUDA profile, release build with `--features cuda`).
+
+### Windows Native `Qwen4-35B` (`44K` to `1M`, `14,001 MHz`, `3/3` needles)
+
+Shared-memory `IQ3` lookup staging, 1-spare-slot async pinned disjoint GPU LRU
+swap with hit-route/DMA overlap, coalesced single-sync `TieredSparseKv` DMA, and
+disjoint-host-aware `PinnedHost` KV sizing improved Windows native decode and
+`1M` SSD resume across every populated depth (`--speculation auto`):
+
+| Populated prompt (configured ctx) | Runs | Cold prefill median `[min–max]` (tok/s) | Decode median `[min–max]` (tok/s) | ITL p95 median (ms) | SSD resume (s) | VRAM (MiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| `45,693` (`131,072`) | 5 | `1,333.34 [1,318.40–1,420.01]` | `54.89 [53.67–58.07]` | `33.29` | — | `11,912` |
+| `125,085` (`131,072`) | 5 | `1,298.56 [1,273.91–1,304.06]` | `50.81 [45.31–52.59]` | `36.90` | — | `11,912` |
+| `500,221` (`524,288`) | 1 | `1,030.56` (`485.4 s`) | `33.74` | `74.67` | — | `11,778` |
+| `995,613` (`1,048,576`, `PinnedHost`) | 1 cold + 3 SSD | `886.75` (`1,122.8 s`; `off`: `951.38`, `1,046.5 s`) | `21.29 [18.32–25.20]` (cold `19.94`) | `112.22` (cold `99.89`) | **`4.04 [4.01–5.19]`** (`995,600` cached) | `11,656–11,802` |
+
+
+## Active 4-model matrix, looped architectures, NVFP4, and batched MTP *(historical — commit `b81c8a8`)*
+
+Measured on 2026-12-13/14 on an NVIDIA GeForce RTX 5070 Ti Laptop GPU (12 GiB
+VRAM, compute capability 12.0, Intel Core Ultra 9 275HX, default `balanced`
+CUDA profile, release build with `--features cuda`).
+
+### Loopback HTTP streaming across the 4 active models (WSL2 Linux, ext4 NVMe)
+
+Medians and observed `[min–max]` ranges over loopback `POST /v1/chat/completions`
+SSE (`temperature = 0`, `14,001 MHz` VRAM clock unless noted):
+
+| Model | Workload / KV | Prefill median `[min–max]` (tok/s) | Decode median `[min–max]` (tok/s) | ITL p95 median (ms) | Peak VRAM (MiB) |
+|---|---|---:|---:|---:|---:|
+| `LFM3-1.7B Q8_0` | `C = 1`, `~2K`, `F32` (5×) | `13,441.6 [10,159.2–13,464.5]` | `274.98 [177.36–276.20]` | `3.7` | `2,210` |
+| `LFM3-1.7B Q8_0` | `C = 4` / `C = 8`, `2K` (5×) | — | `628.41` / `1,095.82` agg | `6.3` / `20.0` | `2,460` |
+| `Nanbeige4.3-3B Q4_K_M` | `C = 1`, `~3.5K`, `F16` (3×, `--speculation off`) | `3,649.1 [3,648.4–3,662.3]` | `82.90 [82.57–83.15]` | `12.8` | `4,764` |
+| `Nanbeige4.3-3B Q4_K_M` | `C = 1`, `~30K`, `Q8_0` (`11,001 MHz`, `--speculation off`) | `1,560.1 [1,560.0–1,687.3]` (`1,725.7` @ `b81c8a8`) | `33.42 [33.35–34.39]` (`37.41` @ `b81c8a8`) | `30.8` (`27.7`) | `6,348` |
+| `Nanbeige4.3-3B Q4_K_M` | `C = 4` / `C = 16`, `1K`, `F16` (`11,001 MHz`, 3×) | — | `278.16` / `583.08` agg | `15.8` / `27.3` | `6,030` |
+| `Inkling-2-Mini NVFP4` | `C = 1`, `~3.6K`, `F16` (5×) | `606.5 [571.5–615.4]` | `30.12 [28.76–30.18]` | `38.8` | `10,498` |
+| `Inkling-2-Mini NVFP4` | `C = 4` / `C = 16`, `2K`, `F16` (3×) | — | `55.04` / `25.22` agg | `69.2` / `3,389.5` | `10,368` / `10,620` |
+| `Inkling-2-Mini NVFP4` | `C = 1`, `~28K`, `Q8_0` (1 cold + 3 cached) | `461.1` (`66.9 s`) | `28.59` | `38.4` | `10,498` |
+| `Qwen4-35B-A3B UD-IQ3_XXS` | `C = 1`, `~3K`, `Q4_0` + MTP2 (5×) | `1,186.5 [1,108.1–1,292.8]` | `63.06 [60.01–67.71]` | `38.5` | `9,500` |
+
+### Windows Native `Qwen4-35B-A3B` long-context & `1M` SSD resume (`14,001 MHz`)
+
+Batched `K+1` `FullSparseGqa` verify, spill-free `paged_sparse_attn_q4_gqa4`,
+8-warp `deltanet_decode_multi_snap`, expert-bucketed `dp4a`, and per-layer
+zero-D2H `ram_mirror` upgrades (`--speculation auto`, `3/3` needles on every
+run):
+
+| Populated prompt (configured ctx) | Runs | Cold prefill median `[min–max]` (tok/s) | Decode median `[min–max]` (tok/s) | ITL p95 median (ms) | SSD resume (s) | VRAM (MiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| `45,492` (`131,072`) | 3 | `1,240.71 [1,219.4–1,292.7]` | `69.66 [68.91–69.76]` | `35.93` | — | `9,482` |
+| `128,052` (`131,072`) | 3 | `1,185.67 [1,167.5–1,194.5]` | `72.01 [71.78–72.37]` | `37.05` | — | `9,482` |
+| `514,633` (`524,288`, `a2772e8`) | 1 | `967.0` | `52.50` | `52.64` | — | `10,842` |
+| `1,024,052` (`1,048,576`, `PinnedHost`) | 1 cold + 3 SSD | `812.1` (`1,261.0 s`) | `27.37 [25.93–27.47]` (cold `20.29`) | `87.37` (cold `78.08`) | `5.92 [5.82–6.10]` (`1,024,048` cached, `213×`) | `10,880–11,198` |
+
+### Quality & Dual-OS verification (`b81c8a8`)
+
+- **Nanbeige4.3-3B (`77` sealed cases vs full-vocabulary BF16 teacher)**:
+  `0` tokenization mismatches (`86` strings / `24,791` tokens); `BF16 strict`
+  `mean KL = 0.000125` (`54/54` top-1); `Q8_0` `F16`/`Q8_0` KV `0.002336` /
+  `0.002971`; `Q4_K_M` `F16`/`Q8_0`/`Q4_0` KV `0.063707` / `0.068713` /
+  `0.115890`; `3/3` needles at `128K`, SSD restart hit, `8/8` JSON Schema and
+  `8/8` tool-calling cases passed.
+- **Inkling-2-Mini NVFP4 (`77` sealed cases vs Inference `strict` F32 anchor)**:
+  `0` tokenization mismatches (`84` strings / `317,800` tokens); `balanced`
+  `F16` KV `mean KL = 0.062949` (`89.61%` top-1; `71` `<=16K`: `0.055680`,
+  `90.14%`), `Q8_0` KV `0.057965` (`88.31%` top-1; `6/6 = 100%` on `25K–52K`
+  long cases), `Q4_0` KV (with `>= Q8_0` floor on fixed window rings) `0.131335`
+  (`81.82%` top-1; `71` `<=16K`: `0.119412`, `83.10%`); `3/3` needles at `32K`
+  and `128K`, `11.8×` SSD restart resume (`4.91 s` vs `57.90 s`, exact greedy
+  match), tool calling / JSON Schema / EOS smoke tests passed.
+- **Dual-OS verification gate (`b81c8a8`)**: Locked offline `build`, `fmt`,
+  `check`, dual-feature strict `clippy` (CPU-only and `--all-features -- -D
+  warnings`), `224/224` non-ignored workspace tests, and `79/79` self-contained
+  CUDA tests (`74` core + `5` CLI) passed on both Windows native (`303/303`)
+  and Ubuntu WSL Linux, plus `7/7` real-checkpoint ext4 tests on WSL Linux
+  (`310/310`). Every handwritten source file under `crates/` is at 500 lines or
+  fewer (`0` violations).
+
+## Default-mode serving, tail-latency closeout, and measured 1M capability *(historical — commit `e7e5e72`)*
+
+Measured on 2026-12-14 on the same workstation (NVIDIA GeForce RTX 5070 Ti
+Laptop GPU, 12 GiB VRAM, compute capability 12.0, Intel Core Ultra 9 275HX,
+release build with `--features cuda`). All measurements below ran with that
+commit's historical default serving flags (`--profile balanced`, `--speculation
+auto`, and persistent SSD prefix cache enabled; retired on 0.1.0, see
+[Models](MODELS.md)) over loopback `POST /v1/chat/completions` SSE
+(`temperature = 0`).
+
+Key improvements landed in this cycle:
+- **Non-blocking background SSD prefix writer** (`disk_cache_bg.rs`,
+  `MAX_INFLIGHT = 1`, `32 MiB` channel cap, coalesced paged-KV D2H/H2D, deferred
+  post-response flush): eliminates synchronous SSD writes from cold TTFT and
+  concurrent decode across all four models (`0` disk errors, exact greedy parity
+  after process restart).
+- **Cost-aware hysteretic `AdaptiveSpeculator`** (`runtime/speculative/`):
+  calibrates steady-state plain decode speed, gates n-gram and MTP drafts
+  against realized speedup and verify cost with exponential backoff, eliminating
+  default-mode latency spikes on looped dense models (`Nanbeige` `4K`/`32K`).
+- **Hot PLE cache + overlapped NVMe/GPU MTP** (`arch/qwen4/`): direct-mapped
+  `65,536`-slot hot PLE cache (`9.4 MiB`) + persistent 8-worker parallel NVMe
+  `PleIoPool` overlapped with async `blk.40` GPU drafting.
+- **Zero-spill `T8`/`T16` raw `Q4_K`/`Q5_K`/`Q6_K` small-batch MMQ & 2D `Q8_0`
+  prefill** (`balanced_mmq_small{,_raw}.cuh`), **pooled shared `CudaScratch`**
+  on `Inkling` (dropping `C = 16` peak device memory from `14.92 GiB` to
+  `11.18 GiB`, eliminating PCIe VRAM paging), and **8-slot `LFM3` workspace
+  pooling + balanced cohort dispatch** (`cohort/mod.rs`).
+
+### Default-mode loopback HTTP serving (WSL2 Linux, ext4 NVMe, 3× medians)
+
+| Model | Workload / KV | Prefill median `[min–max]` (tok/s) | Decode / Agg median `[min–max]` (tok/s) | ITL p95 median `[min–max]` (ms) | VRAM clock (MHz) | Peak VRAM (MiB) |
+|---|---|---:|---:|---:|---:|---:|
+| `LFM3-1.7B Q8_0` | `C = 1`, `~2.5K`, `F32` | `14,609.5 [6,198.0–14,708.6]` | `273.15 [271.74–273.75]` | `3.70 [3.69–3.70]` | `14,001` | `2,358` |
+| `LFM3-1.7B Q8_0` | `C = 4`, `2K`, `F32` | — | `696.62 [692.00–703.47]` agg | `5.81 [5.75–5.88]` | `14,001` | `2,488` |
+| `LFM3-1.7B Q8_0` | `C = 8`, `2K`, `F32` | — | `1,259.93 [1,257.85–1,259.98]` agg | `6.98 [6.86–7.62]` | `14,001` | `2,772` |
+| `Nanbeige4.3-3B Q4_K_M` | `C = 1`, `~3.4K`, `F16` (`ca555b1`) | `3,699.6 [3,634.3–3,722.5]` | `82.25 [82.09–82.33]` | `12.74 [12.64–12.78]` | `14,001` | `4,764` |
+| `Nanbeige4.3-3B Q4_K_M` | `C = 1`, `~28K`, `Q8_0` (cold + 3× SSD) | `1,754.1` cold (`11,001 MHz`) | `36.91 [36.90–36.95]` cached | `28.17 [28.16–28.21]` | `14,001` | `6,348` |
+| `Nanbeige4.3-3B Q4_K_M` | `C = 4`, `1K`, `F16` (`dd36705`) | — | `300.22 [298.42–302.78]` agg | `13.69 [13.59–13.70]` | `11,001` | `6,024` |
+| `Nanbeige4.3-3B Q4_K_M` | `C = 16`, `1K`, `F16` (`dd36705`) | — | `810.24 [800.29–820.12]` agg | `20.51 [20.26–20.55]` | `9,001` | `6,106` |
+| `Inkling-2-Mini NVFP4` | `C = 1`, `~3.4K`, `F16` | `575.6 [571.0–583.4]` | `30.64 [27.82–30.76]` | `36.15 [35.38–44.30]` | `14,001` | `10,764` |
+| `Inkling-2-Mini NVFP4` | `C = 4`, `2K`, `F16` (`4622a0e`) | — | `59.66 [59.57–59.68]` agg | `63.71 [62.70–64.93]` | `14,001` | `10,632` |
+| `Inkling-2-Mini NVFP4` | `C = 16`, `2K`, `F16` (`4622a0e`) | — | `94.46 [94.40–95.98]` agg | `334.01 [331.84–335.99]` | `14,001` | `10,914` |
+| `Qwen4-35B-A3B UD-IQ3_XXS` | `C = 1`, `~2.8K`, `Q4_0` + auto MTP | `1,374.5 [1,329.4–1,433.5]` | `65.23 [63.67–65.63]` | `29.96 [29.35–30.41]` | `14,001` | `10,982` |
+
+### Windows Native `Qwen4-35B-A3B` long-context (`44K`, `125K`, and measured `1M` capability)
+
+All Windows Native runs at those historical commits used their default flags
+(`--profile balanced --speculation auto`, SSD prefix cache enabled, `14,001 MHz`
+VRAM clock, `3/3` needles recovered on every run):
+
+| Populated prompt (configured ctx) | Runs / Commit | Cold prefill median `[min–max]` (tok/s) | Decode median `[min–max]` (tok/s) | ITL p95 median `[min–max]` (ms) | Process-restart SSD resume (s) | Peak VRAM (MiB) |
+|---|---|---:|---:|---:|---:|---:|
+| `46,248` (`131,072`) | 3× (`27902cb`) | `1,452.19 [1,047.33–1,481.49]` | `74.23 [73.34–74.76]` | `28.71 [28.45–29.19]` | — | `11,280` |
+| `129,678` (`131,072`) | 3× (`27902cb`) | `1,383.51 [1,346.50–1,384.56]` | `75.47 [74.89–75.82]` | `30.97 [30.95–31.69]` | — | `11,288` |
+| `1,024,052` (`1,048,576`, `PinnedHost`) | 1 cold + 3 SSD (`b81c8a8`) | `812.1` (`21.0 min`) | `27.37 [25.93–27.47]` (cold `20.29`) | `87.37` (cold `78.08`) | `5.92 [5.82–6.10]` (`1,024,048` cached, `213×`) | `10,880–11,198` |
+
+> **1M capability note**: In that historical Windows run at commit `b81c8a8`
+> on this 12 GiB VRAM / 32 GiB RAM laptop workstation, `Qwen4-35B-A3B` ran
+> with `1,048,576` configured native context and `1,024,052` input IDs
+> actually used (`3/3` needles) at `21.0 min` cold prefill, `27.37 tok/s`
+> SSD-resumed decode, and `~5.9 s` full process-restart SSD resume; these
+> figures describe that historical `b81c8a8` workstation run, not the
+> `e7e5e72` snapshot below or 0.1.0 release qualification.
+
+### Historical Dual-OS verification snapshot (`e7e5e72`)
+
+- On historical commit `e7e5e72` (not transferred to 0.1.0), locked offline
+  `build`, `fmt --check`, `check --all-targets`, dual-feature strict `clippy`,
+  `226/226` non-ignored workspace tests, and `79/79` self-contained CUDA tests
+  passed on Windows GNU/LLVM (`305/305`) and Ubuntu WSL (`311/311` including
+  6 real-checkpoint tests).

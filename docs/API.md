@@ -1,110 +1,98 @@
-# Local API
+# HTTP API
 
-Inference serves the loaded model over HTTP/1.1 on `127.0.0.1` only. The
-server is a client of the native generation runtime, not a second inference
-implementation. It provides a bounded text-only subset of the
-[OpenAI Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create)
-and an explicit Inference-native session interface. It is not a general
-OpenAI-compatible server.
+Use `inference config init` and `inference serve`. The service starts with an
+empty catalog on `127.0.0.1:8080`. In another terminal, register a checkpoint
+with `inference models add local model.gguf`. See [Control](CONTROL.md)
+for paths, hardware profiles, optional limits and remote administration.
+Request bodies are UTF-8 JSON. Streaming replies use server-sent events.
 
-## Start the service
+## Routes and credentials
 
-```sh
-inference serve "/path/to/LFM3-1.7B-Q8_0.gguf" --device cpu --kernel avx2-packed --context 4096 --port 8080
-```
+| Route | Result | Credential |
+| --- | --- | --- |
+| `GET /health` | `{"status":"ok"}` even with no loaded models | Inference |
+| `GET /v1/models` | Catalog and load status | Inference |
+| `POST /v1/chat/completions` | Chat Completions subset | Inference |
+| `POST /v1/responses` | Stateless text Responses subset | Inference |
+| `POST /v1/messages` | [Anthropic Messages subset](MESSAGES.md), including SSE and client tools | Inference |
+| `GET /health?detail=1` | Registry, resource use, scheduling, cache and generation status | Admin |
+| `GET /metrics` | Plain-text service metrics | Admin |
+| `POST /v1/models/load`, `POST /v1/models/unload` | Residency change for `{"model":"local"}` | Admin |
+| `POST /admin/v1/…` | Management operations below | Admin |
 
-Use a CUDA-enabled build and `--device cuda --cuda-compute q16` to select
-the verified LFM3 Q16 profile. The default device is scalar CPU.
-The model supplies its default HTTP identifier. LFM3 Q8_0 uses
-`lfm3-1.7b-q8_0` and Mellum Thinking Q8_0 uses
-`mellum2.1-12b-a2.5b-thinking-q8_0`. Use `--model-id ID` to choose an
-alias for the loaded file. `--port 0`
-selects an available loopback port reported at readiness. The default port
-is 8080. The process loads the model once, verifies the text profile and
-context, then prints the listening URL. Stop the process to unload the model.
+Send `Authorization: Bearer TOKEN`. Messages clients can also use `x-api-key`.
+Use one credential header per request. On loopback, inference requests may
+omit the token. A supplied credential must match. Administration always
+requires the distinct administrator token. Do not send it to model routes.
 
-`--context` sets the server capacity up to the loaded profile's limit.
-The default is that limit. `--max-new-tokens` sets the default
-request output budget (256); the sampling flags described in the README set
-the default sampling policy. No request can load another file, change the
-selected device, or increase the verified context.
+An explicit private IPv4 listener requires `allow_lan` and authentication on
+every route, including readiness. Remote administration is disabled unless
+`allow_remote_admin` is also enabled. The service keeps a loopback listener
+for local administration. **HTTP exposes tokens, prompts and replies in clear
+text. Use a trusted network only.**
 
-For packed CPU placement, `--threads N` selects the compute-team size
-(including the caller; default 1). Optional `--affinity CPU,...` supplies
-one distinct logical CPU index per thread, caller first. See
-[Performance](PERFORMANCE.md) for the measured profiles, not a universal
-recommendation to use every available CPU.
+## Administration
 
-| Method and path | Result |
-|---|---|
-| `GET /health` | Readiness, model ID, execution placement, capacity, text capability and retained session count/limit. |
-| `GET /v1/models` | One loaded model in the standard model-list shape. |
-| `POST /v1/responses` | Transient text generation. |
-| `POST /v1/sessions` | Start a retained native conversation. |
-| `GET /v1/sessions/{id}` | State and remaining context. |
-| `POST /v1/sessions/{id}/turns` | Append a user turn and generate a reply. |
-| `POST /v1/sessions/{id}/reset` | Clear history, keep its system message and capacity. Body: `{}`. |
-| `DELETE /v1/sessions/{id}` | Release the retained conversation. |
+Append the action to `/admin/v1/` and POST a JSON object. The paths in
+requests refer to files on the service machine. Unknown fields are rejected.
 
-POST requests use UTF-8 JSON with `Content-Type: application/json` and
-`Content-Length`. Other content encodings, chunked requests, pipelining and
-WebSockets are unsupported. Each response closes its HTTP connection; a
-retained session is application state, not a TCP connection. Header and body
-limits are 16 KiB and 1 MiB, respectively. Reads and each response write have
-a bounded deadline. The service checks the loopback peer and Host and rejects
-browser Origin requests. There is no authentication, TLS, or CORS; use it
-only with trusted local native applications. It must not be exposed through
-an external interface or proxy.
+| Action | Body |
+| --- | --- |
+| `status`, `cache/status` | `{}` or `{"model":"local"}` |
+| `models/list` | `{}` |
+| `models/add` | `{"model":"local","path":"model.gguf","context":4096}` |
+| `models/pull` | `{"model":"local","repo":"OWNER/REPO","revision":"COMMIT","files":[{"name":"model.gguf"}]}` |
+| `models/load`, `models/unload`, `models/verify`, `models/remove` | `{"model":"local"}` |
+| `cache/limit` | `{"limit_mib":1024}` |
+| `cache/clear` | `{"model":"local"}` or `{"all":true}` |
+
+For add and pull, `context` is optional. Replace `COMMIT` with the full
+40-digit hex revision. Each file accepts an optional `sha256` string.
+[Download verification](CONTROL.md#pulling-weights) runs before registration.
+Removing a model preserves its weights. Cache clearing deletes selected SSD
+entries. The CLI requires `--yes` for this operation. Catalog changes and
+cache limit changes persist in the settings file.
 
 ## Concurrent requests
 
-Omitting the concurrency options retains the serial service and its default
-two retained sessions. To opt in, for example on CUDA Q16:
+Supply a registered `model` ID with every generation request. The service
+loads models on demand and can evict idle models in least-recently-used order.
+Active work pins its model. A busy unload fails. All three generation routes
+share admission, memory reservations and the pending queue. Only compatible
+sessions of one model can form a decode batch.
 
-```sh
-inference serve "/path/to/LFM3-1.7B-Q8_0.gguf" --device cuda --cuda-compute q16 --context 4096 --port 8080 --max-active 4 --max-batch 4 --max-retained 4
-```
+The planner bounds `max_active`, `max_pending`, `max_batch` and
+`workspace_mib` using the machine profile and any lower settings. A batch
+may be smaller than the active set. Engine architectural maxima on CUDA are
+16 lanes for Nanbeige and Inkling, eight for LFM3 and one for Qwen4; actual
+capacity depends on available memory, model placement and reserved context,
+and 0.1.0 verified real-checkpoint concurrency limits are documented per model
+in [Models](MODELS.md).
 
-| Option | Default | Meaning |
-|---|---:|---|
-| `--max-active N` | 1 | Simultaneously admitted generation turns, 1–8; use more than 1 for concurrent scheduling. |
-| `--max-batch N` | 1 | Maximum ready decode lanes per evaluation, at most the active limit. LFM3 supports up to 8 on CUDA and 2 on packed CPU; target-only Mellum supports up to 2 on CUDA or packed mixed placement. Other profiles, including draft-assisted generation, require 1. |
-| `--max-retained N` | 2 | Native conversations kept in memory, 1–8, independently of active turns. |
-| `--max-pending N` | 16 | Concurrent pending request queue, 0–16. |
-| `--workspace-mib N` | 4096 | Combined host/device engine workspace reservation limit, 1–16384 MiB, excluding loaded model weights. |
-| `--prefill-quantum N` | native tile | Maximum input tokens per cooperative prefill step, 1–server capacity, only in concurrent mode. |
-| `--timing true\|false` | false | Numeric phase/ID timestamps on stderr in concurrent mode; no prompt or generated-text logging. |
+### Client prompt-ordering guidance for persistent prefix caching
 
-The scheduler advances independent conversations on the same model and
-device. CUDA can group ready decode lanes; LFM3 packed CPU can group two
-ready decode lanes on one compute team. Single-lane CPU profiles interleave
-generation steps. Long prefill yields at the configured quantum;
-work is not delayed just to accumulate a batch. This is not fused
-cross-request prefill. The hardware-dependent best batch and prefill
-settings are described with the measured workloads in
-[Performance](PERFORMANCE.md).
+Prefix cache keys chain cryptographic hashes over aligned 16-token blocks from
+token 0 forward. To maximize hit rate across turns and server restarts:
 
-Admission reserves session state and scratch and bounded shared workspaces
-before allocation. It checks physical memory headroom as well as the
-configured workspace reservation. A configured concurrency limit does not
-guarantee that every slot fits in currently available memory. The reservation
-is conservative engine accounting, not the process's resident memory or
-the whole device's VRAM use.
+1. Place **stable content first**: system instructions, tool schemas, coding
+   rules, and unchanging repository context belong at the beginning of the
+   prompt in a deterministic order.
+2. Append **changing content last**: keep recent conversation turns, latest tool
+   outputs, and the active user query at the end. Persistent SSD storage begins
+   at aligned `save_boundary >= 1,024` tokens (`prompt.len() >= 1,025`), while
+   automatic periodic and near-tail (`save_boundary - 128`) SSD checkpoint
+   planning is enabled only for aligned `save_boundary >= 4,096` tokens
+   (`prompt.len() >= 4,097`). Below `4,096`, automatic periodic/near-tail
+   checkpoints are not generated, though an edit after an already-retained
+   aligned prefix (for example, changing only token `1,300` preserves the
+   aligned `1,296`-token prefix), available RAM Radix entries, older disk
+   prefixes, or caller-supplied prefix hints (such as Chat/Messages turn
+   boundaries) can still be reused; SSD writes are asynchronous and must drain
+   before expecting disk reuse.
+3. Avoid **prefix-busting volatility**: do not inject current timestamps, random
+   request IDs, or reordered tool definitions into the leading system prompt.
 
-In concurrent mode `/health` additionally reports `active_limit`,
-`batch_limit`, `pending_limit`, `active`, `pending`, `peak_active`,
-`decode_batch_steps`, `max_batch_used`, `workspace_reserved_bytes`, and
-`workspace_limit_bytes`; CUDA also reports model-owned
-`device_owned_bytes` and `device_peak_bytes`. The counts describe this
-process only. Generation responses add the header
-`X-Inference-Queue-Wait-Us`: elapsed time from the fully read request to
-its first compute quantum, excluding upload and subsequent scheduling
-pauses. The serial service does not expose this value.
-
-At most one turn on a retained session runs at a time. A follow-up can wait
-for an already completed turn's terminal delivery; concurrent operations on
-different sessions are independent. A busy
-session returns 409 (`session_busy`); a full pending queue or workspace
+A full pending queue or workspace
 reservation returns 429 (`queue_full` or `memory_limit`), and a full
 socket queue can return 429 (`server_busy`). Pending requests that have
 waited 120 seconds are rejected at the next scheduler boundary with 503
@@ -118,8 +106,7 @@ so an active-sized simultaneous burst does not depend on immediate
 worker scheduling. A writer can hold at most
 32 queued frames and 4 MiB of queued or in-flight payload. If generation
 cannot deliver its output, it fails rather than dropping text and reporting
-success. An interrupted native turn requires reset or deletion; a successful
-terminal event is sent only after the transcript has committed. A clean
+success. A clean
 TCP write-side shutdown from a client is not, by itself, proof that its
 response reader has disconnected.
 
@@ -128,10 +115,10 @@ response reader has disconnected.
 ```sh
 curl -N http://127.0.0.1:8080/v1/responses \
   -H 'Content-Type: application/json' \
-  -d '{"model":"lfm3-1.7b-q8_0","input":"Reply with a short greeting.","store":false,"stream":true,"max_output_tokens":24}'
+  -d '{"model":"local","input":"Reply with a short greeting.","store":false,"stream":true,"max_output_tokens":24}'
 ```
 
-The `model` must match the loaded ID. `input` can be a string or an array of
+The `model` must match a registered model ID (loaded on demand). `input` can be a string or an array of
 plain-text message items. `stream` defaults to false; `store` defaults to
 false in this local subset, and true is rejected. `max_output_tokens`,
 `temperature` and `top_p` override the server defaults for this request.
@@ -145,7 +132,8 @@ newlines in supplied order; text parts are concatenated in order. Assistant
 history accepts plain `output_text` or `input_text`. Historical text is
 encoded using the recognized chat framing; no arbitrary template execution,
 tool history or mid-conversation system messages are accepted. Each request
-evaluates its supplied history from a fresh session. `prompt_cache_key` and
+uses a fresh session and may restore a matching prefix from RAM or SSD.
+`prompt_cache_key` and
 string-valued `client_metadata` are accepted as metadata, not storage or
 reuse keys. There is no Responses object retrieval or `previous_response_id`.
 
@@ -171,49 +159,51 @@ named JSON events, sequence numbers and this lifecycle:
 The connection closes after the terminal event. The latter contains the
 full response, output text and usage. Input usage counts framed tokens
 actually evaluated; output usage counts emitted IDs, excluding stop and
-closing-frame IDs. The transient path reports zero cached/reasoning tokens.
+closing-frame IDs. The terminal usage object reports cached input tokens and
+zero reasoning tokens.
 Failures after the stream starts emit `response.failed` if the connection
 is writable, never a false completion. This is an intentionally limited
 implementation of the [Responses streaming event contract](https://developers.openai.com/api/docs/guides/streaming-responses).
 
-## Explicit native sessions
+## Chat Completions
 
-Create a retained session:
-
-```json
-{"model":"lfm3-1.7b-q8_0","context":4096,"system":"Answer briefly."}
-```
-
-Send it to `POST /v1/sessions`. The response includes `id`, `model`,
-`context`, `position`, `remaining` and `valid`. `context` defaults to the
-server capacity. For each `POST /v1/sessions/{id}/turns`, send:
+Clients send a model ID, an ordered message list and optional generation
+limits. For a model registered as `local`, a streaming request to
+`POST /v1/chat/completions` can use this body.
 
 ```json
-{"user":"Remember the codeword plum. Reply only OK.","stream":true,"max_output_tokens":24,"temperature":0}
+{
+  "model": "local",
+  "messages": [{"role": "user", "content": "Name one planet."}],
+  "temperature": 0,
+  "max_tokens": 16,
+  "stream": true,
+  "stream_options": {"include_usage": true}
+}
 ```
 
-The native turn also accepts `top_k` and `seed`, using the same sampler as
-the CLI. The response reports `session_id`, `text`, `token_ids`, newly
-evaluated `input_tokens`, `output_tokens`, reused prefix `cached_tokens`, committed
-`position`, `remaining`, and `stop_reason` (`end_of_sequence` or
-`token_limit`). For streaming, the events are `session.started`,
-`text.delta` and `session.completed` (with the full result). A failed turn
-emits `session.failed`. LFM3 retains the exact generated IDs and closing
-frame. Mellum's chat template strips the prior assistant's reasoning when a
-new user message arrives. The server reuses the common token prefix while
-its keys are available and evaluates the rest of the canonical conversation.
-Reset clears the conversation. Deletion releases the session. Retained state is
-in-memory only and ends with the process. The default and opt-in concurrent
-limits are described above.
+Read the SSE deltas in order until `[DONE]`. To continue, send the original
+messages, the assistant response and the new user message together.
+A prefix hit can reduce the work required for this request. A miss
+recomputes the supplied history.
 
-The full framed input, requested output budget and closing frame must fit
-before generation begins. Invalid input, unsupported fields and context
-rejections produce non-2xx JSON `error` objects and preserve valid retained
-history. Unknown models, routes or sessions return 404; session-limit and
-invalidated-session conflicts return 409. Device and transport failures are
-explicit. A retained session with a failed generation or uncertain response
-delivery requires reset or deletion before another turn. There is no silent
-history truncation, device fallback, or on-disk prompt logging.
+Supported Chat Completions subset: roles `system`, `developer`, `user`,
+`assistant`, and `tool` (up to 512 messages, text content parts only); up to 64
+`function` client tools executed by the client with `tool_choice` (`auto`,
+`none`, `required`, or named function); `response_format` (`text`,
+`json_object`, or `json_schema`); `max_completion_tokens` / `max_tokens`,
+`temperature`, `top_p`, `top_k`, `seed`, up to 8 `stop` strings, `stream`,
+`stream_options.include_usage`, and `chat_template_kwargs.enable_thinking`.
+Only `n = 1` is accepted; `logprobs: true`, multimodal parts, and unknown
+fields are rejected. 0.1.0 live service verification covers linked single-tool
+round trips (non-streaming and SSE delta reassembly on LFM3), not general
+multi-tool agentic certification.
+
+## Request lifetime
+
+A disconnect or failed generation ends that request. To retry, resend the
+input and history. Reusing an HTTP connection does not transfer model state
+between requests. A missing route returns HTTP 404.
 
 ## Verified client scope
 
@@ -231,26 +221,24 @@ tools fit or are supported. The tested profile is a text client, not a
 general coding agent or a full Codex provider.
 
 The same isolated real-client text and context-rejection checks were
-replayed successfully on the scalability milestone's final build.
+replayed successfully on an earlier pre-0.1.0 build.
 The ordinary Codex configuration was not used or changed.
 
-No compatibility is claimed for other versions, Jecode, Claude Code, Chat
-Completions or Anthropic Messages. The API contract above is independent of
-any particular client and does not require Codex to be installed.
+This historical client check covers only that version and Responses profile.
+It does not establish compatibility with other clients or the current build.
 
 ## Reproduce native API verification
 
 ```sh
-cargo build --release --locked --offline -p inference-cli --features cuda --bin inference --example api_verify
-target/release/examples/api_verify "/path/to/LFM3-1.7B-Q8_0.gguf" cuda-q16 target/release/inference
-target/release/examples/api_verify "/path/to/LFM3-1.7B-Q8_0.gguf" cuda-q16 target/release/inference long
-target/release/examples/api_verify "/path/to/LFM3-1.7B-Q8_0.gguf" cuda-q16 target/release/inference concurrent
+cargo build --release --locked --offline -p inference-control -p inference-tools --features cuda --bin inference --bin api_verify
+target/release/api_verify "/path/to/LFM3-1.7B-Q8_0.gguf" cuda-balanced target/release/inference
+target/release/api_verify "/path/to/LFM3-1.7B-Q8_0.gguf" cuda-balanced target/release/inference long
+target/release/api_verify "/path/to/LFM3-1.7B-Q8_0.gguf" cuda-balanced target/release/inference concurrent
 ```
 
-Use `.exe` suffixes on Windows. Select `cpu-packed` or `cuda-f32` for the
-corresponding profile. The verifier compares real HTTP replies with direct
-conversations and the CLI, checks error and session behavior, and the long
-mode checks the populated 4,096-token session boundary. The concurrent mode
-starts a real bounded service and compares independent outputs and retained
-state with isolated direct conversations. No external inference runtime is
-used.
+Use `.exe` suffixes on Windows (verified on Rust GNU/LLVM; MSVC is unverified).
+`--features cuda` requires the CUDA build prerequisites in [README](../README.md);
+omit `--features cuda` and select `cpu-packed` for CPU-only verification, or
+`cuda-f32` for strict CUDA. The verifier checks replies, rejected requests and
+service startup. Long mode checks the 4,096-token boundary. Concurrent mode
+compares simultaneous requests with independent direct executions.
