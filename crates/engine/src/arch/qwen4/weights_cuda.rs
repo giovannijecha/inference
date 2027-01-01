@@ -18,11 +18,9 @@ use crate::{
         moe::cache::{DisjointExpertCache, LayerDiskBacking, LayerExpertSpec},
     },
     format::gguf::Gguf,
+    kv::{KvPrecision, SparseKvTier},
     ops::Ops,
-    runtime::{
-        kv::{KvPrecision, SparseKvTier},
-        placement::planner::{PlacementPlan, host_available_memory_bytes},
-    },
+    placement::planner::{PlacementPlan, host_available_memory_bytes},
 };
 
 impl Network<Cuda> {
@@ -293,7 +291,7 @@ impl Network<Cuda> {
 /// schedule, even within a single process. Keep their namespace separate.
 /// Different expert plans remain isolated until all routes are qualified.
 pub(super) fn execution_key(gpu: &[usize], host: &[usize]) -> [u8; 32] {
-    let mut sha = crate::runtime::kv::sha256::Sha256::new();
+    let mut sha = crate::kv::sha256::Sha256::new();
     sha.update(b"sparse-prefill-v2");
     sha.update(&(super::PREFILL_TILE as u64).to_le_bytes());
     for layout in [gpu, host] {

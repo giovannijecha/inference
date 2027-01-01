@@ -6,25 +6,33 @@ mod arch;
 mod cpu;
 #[cfg(feature = "cuda")]
 mod cuda;
+mod execution;
 mod format;
 pub mod json;
+pub mod kv;
 mod ops;
+mod page_cache;
+mod placement;
 mod prompt;
 mod runtime;
 mod tokenizer;
+pub mod tools;
 
 #[cfg(test)]
 #[allow(dead_code)] // Shared support also has CLI-only helpers.
 #[path = "../tests/support/mod.rs"]
 mod test_support;
 
-pub use arch::ComputeProfile;
 #[cfg(feature = "cpu-timing")]
 pub use cpu::device::timing as cpu_timing;
 pub use cpu::{CpuConfig, CpuKernel};
 #[cfg(feature = "cuda-timing")]
 pub use cuda::device::timing as cuda_timing;
-pub use prompt::tools;
+pub use execution::{
+    DecodeMode, sampling::SamplingOptions, speculative::SpeculationMode, workspace::WorkspaceMemory,
+};
+pub use kv::{DiskCacheStats, KvPrecision, PagedKvPool, PrefixCacheStats, sha256::Sha256};
+pub use placement::LoadOptions;
 pub use prompt::{CompiledSchema, JsonConstraint};
 pub use runtime::file_hash::{
     LARGE_FILE_CACHE_WINDOW_BYTES, sha256_file, sha256_file_hex, sha256_hex, sha256_large_file,
@@ -33,14 +41,8 @@ pub use runtime::file_hash::{
 pub use runtime::generation::{
     Generation, GenerationEvent, GenerationOptions, StopReason, StreamEvent,
 };
-pub use runtime::kv;
-pub use runtime::kv::sha256::Sha256;
-pub use runtime::placement::machine::{device_capacity, machine_profile};
-pub use runtime::sampling::SamplingOptions;
-pub use runtime::{
-    BatchLane, ConstrainedTurn, DecodeMode, DecodeStep, DiskCacheStats, KvPrecision, LoadOptions,
-    Model, PagedKvPool, PrefixCacheStats, Session, SpeculationMode, WorkspaceMemory,
-};
+pub use runtime::hardware::{device_capacity, machine_profile};
+pub use runtime::{BatchLane, ConstrainedTurn, DecodeStep, Model, Session};
 pub use runtime::{Conversation, TurnPhase};
 pub use tokenizer::Tokenizer;
 
@@ -48,6 +50,37 @@ use std::{fmt, io};
 
 /// Version shared by all client interfaces.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Explicit numerical execution profile surfaced in API responses, `/health`,
+/// and evaluation receipts. `Balanced` is the certified default; `Strict`
+/// remains explicitly available for exact-F32 verification and baselines.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ComputeProfile {
+    Strict,
+    #[default]
+    Balanced,
+}
+
+impl ComputeProfile {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Balanced => "balanced",
+        }
+    }
+}
+
+impl std::str::FromStr for ComputeProfile {
+    type Err = &'static str;
+
+    fn from_str(name: &str) -> std::result::Result<Self, Self::Err> {
+        match name {
+            "strict" => Ok(Self::Strict),
+            "balanced" => Ok(Self::Balanced),
+            _ => Err("profile must be strict or balanced"),
+        }
+    }
+}
 
 /// Arithmetic used by projections and attention on CUDA. `Balanced` is the
 /// certified default; `F32` (`strict`) remains available for verification.

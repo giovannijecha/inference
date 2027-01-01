@@ -1,11 +1,8 @@
 //! Session-level adaptive n-gram speculative verification dispatch
 //! with architecture capabilities bound in `arch`.
 
-use super::{adaptive::DraftSource, verify::take_matching_pending};
-use crate::{
-    Result, Tokenizer,
-    runtime::{Session, sampling::Sampler},
-};
+use crate::execution::speculative::{adaptive::DraftSource, verify::take_matching_pending};
+use crate::{Result, Tokenizer, execution::sampling::Sampler, runtime::Session};
 
 impl Session<'_> {
     /// Observes prompt tokens (including SSD-cached prefixes) in the n-gram

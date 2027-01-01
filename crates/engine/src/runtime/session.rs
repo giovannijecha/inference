@@ -1,11 +1,11 @@
 //! Incremental single-sequence execution session with automatic workspace and logits pooling.
 
-use super::{
-    Forward, Output,
-    sampling::{Sampler, argmax},
-    speculative,
+use super::{Forward, Output};
+use crate::{
+    Error, Result, Tokenizer,
+    execution::{sampling::Sampler, speculative},
+    ops::argmax,
 };
-use crate::{Error, Result, Tokenizer};
 
 /// Incremental, single-sequence context. Invalid input does not advance it;
 /// a failed evaluation invalidates the potentially partial layer state.

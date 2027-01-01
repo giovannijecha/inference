@@ -12,7 +12,7 @@ use {
             Cuda,
             device::{buffer::Buffer, graph::Graph},
         },
-        runtime::kv::BLOCK_TOKENS,
+        kv::BLOCK_TOKENS,
     },
     std::sync::{Arc, Mutex},
 };

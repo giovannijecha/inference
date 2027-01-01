@@ -1,12 +1,7 @@
-//! Scalar CPU reference decoders for IQ4_NL, IQ4_XS, IQ3_XXS, and IQ3_S blocks.
+//! Scalar decoders for IQ4_NL, IQ4_XS, IQ3_XXS, and IQ3_S blocks.
 
-use crate::cpu::half;
+use super::{half, word};
 use crate::format::iq_tables::{IQ3S_GRID, IQ3XXS_GRID, KVALUES_IQ4NL, iq3xxs_sign_mask};
-
-#[inline]
-fn word(bytes: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
-}
 
 /// Dequantize one 32-element `IQ4_NL` block (18 bytes: `f16 d`, `u8 qs[16]`).
 pub(super) fn iq4_nl(block: &[u8], emit: &mut impl FnMut(f32)) {

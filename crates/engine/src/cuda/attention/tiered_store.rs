@@ -11,11 +11,9 @@ use std::{
 use crate::{
     Error, Result,
     cuda::moe::transfer::PinnedBuffer,
+    kv::{BLOCK_TOKENS, KvPrecision, SparseKvTier},
     ops::Heads,
-    runtime::{
-        kv::{BLOCK_TOKENS, KvPrecision, SparseKvTier},
-        placement::machine::default_cache_dir,
-    },
+    placement::machine::default_cache_dir,
 };
 
 /// Lazy host-RAM allocation granularity (`256` blocks = `2.25 MiB` for Q4_0).
@@ -265,7 +263,7 @@ impl TieredSparseKv {
     pub(crate) fn stream_blocks_to_writer(
         &self,
         num_blocks: usize,
-        writer: &mut crate::runtime::kv::disk_cache_io::BulkExtentWriter<'_>,
+        writer: &mut crate::kv::disk_cache_io::BulkExtentWriter<'_>,
         bounce: &mut [u8],
     ) -> Result<()> {
         if num_blocks > self.num_blocks {
@@ -308,9 +306,9 @@ impl TieredSparseKv {
     /// Streams `prefix_bytes` from a verified SSD cache slice into blocks `0..prefix_blocks`.
     pub(crate) fn stream_blocks_from_reader(
         &mut self,
-        slice: &crate::runtime::kv::disk_cache_format::KvSliceEntry,
+        slice: &crate::kv::disk_cache_format::KvSliceEntry,
         prefix_bytes: u64,
-        reader: &mut crate::runtime::kv::disk_cache_io::VerifiedExtentReader<'_>,
+        reader: &mut crate::kv::disk_cache_io::VerifiedExtentReader<'_>,
     ) -> Result<bool> {
         let bb = self.layout.block_bytes;
         let pb = prefix_bytes as usize;

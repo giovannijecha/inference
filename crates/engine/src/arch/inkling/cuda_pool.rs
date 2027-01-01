@@ -11,11 +11,9 @@ use super::{
 use crate::{
     Error, Result,
     cuda::{Cuda, attention::paged::PagedKvArena},
+    kv::{BLOCK_TOKENS, KvPrecision},
     ops::Ops,
-    runtime::{
-        kv::{BLOCK_TOKENS, KvPrecision},
-        placement::window,
-    },
+    placement::window,
 };
 
 /// Host-side snapshot of conv states and window ring KV blocks at a cached prefix boundary.
@@ -326,7 +324,7 @@ pub(super) fn expected_conv_bytes(work: &CudaWorkspace) -> usize {
 
 pub(super) fn expected_window_kv_bytes(
     arenas: &[PagedKvArena],
-    blocks: &[crate::runtime::kv::BlockId],
+    blocks: &[crate::kv::BlockId],
 ) -> usize {
     arenas
         .iter()
@@ -354,14 +352,14 @@ pub(super) fn restore_conv_bytes(work: &mut CudaWorkspace, data: &[u8]) -> Resul
 
 pub(super) fn snapshot_window_kv_bytes(
     arenas: &[PagedKvArena],
-    blocks: &[crate::runtime::kv::BlockId],
+    blocks: &[crate::kv::BlockId],
 ) -> Result<Vec<u8>> {
     kv::snapshot_blocks(arenas, blocks)
 }
 
 pub(super) fn restore_window_kv_bytes(
     arenas: &mut [PagedKvArena],
-    blocks: &[crate::runtime::kv::BlockId],
+    blocks: &[crate::kv::BlockId],
     data: &[u8],
 ) -> Result<()> {
     kv::restore_blocks(arenas, blocks, data)

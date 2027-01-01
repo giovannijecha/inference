@@ -137,8 +137,7 @@ impl Network<Cuda> {
                     cfg.epsilon,
                     &mut scratch.normed,
                 )?;
-                for (step, layer) in crate::runtime::execution::layers(&cfg.loop_spec, &self.layers)
-                {
+                for (step, layer) in crate::execution::layers(&cfg.loop_spec, &self.layers) {
                     let arena = &mut pool.arenas[step.logical_layer];
                     d.project_group(
                         [&layer.q, &layer.k, &layer.v],

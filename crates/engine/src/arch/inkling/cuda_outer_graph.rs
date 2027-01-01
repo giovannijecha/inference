@@ -10,8 +10,8 @@ use super::{
 };
 use crate::{
     Result,
-    arch::looped::LogicalStep,
     cuda::{Cuda, attention::paged::choose_paged_decode_splits},
+    execution::looped::LogicalStep,
     ops::Ops,
 };
 

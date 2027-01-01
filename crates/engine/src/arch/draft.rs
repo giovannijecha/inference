@@ -37,9 +37,9 @@ impl Forward<'_> {
         tokens: &[u32],
         position: usize,
         host: &mut [f32],
-        sampler: &mut crate::runtime::sampling::Sampler,
+        sampler: &mut crate::execution::sampling::Sampler,
         tokenizer: &crate::Tokenizer,
-        spec: &mut crate::runtime::speculative::adaptive::AdaptiveSpeculator,
+        spec: &mut crate::execution::speculative::adaptive::AdaptiveSpeculator,
     ) -> Option<Result<u32>> {
         match self {
             Self::Qwen4Cpu(net, work) => Some(net.select_with_mtp(
@@ -84,9 +84,9 @@ impl Forward<'_> {
         drafts: &[u32],
         position: usize,
         host: &mut [f32],
-        sampler: &mut crate::runtime::sampling::Sampler,
+        sampler: &mut crate::execution::sampling::Sampler,
         tokenizer: &crate::Tokenizer,
-        spec: &mut crate::runtime::speculative::adaptive::AdaptiveSpeculator,
+        spec: &mut crate::execution::speculative::adaptive::AdaptiveSpeculator,
     ) -> Result<(u32, Vec<(u32, u32)>)> {
         if let Self::NanbeigeCuda(net, work) = self {
             return net.verify_ngram_drafts(

@@ -6,14 +6,12 @@ use super::{weights::Network, workspace::CudaWorkspace};
 use crate::{
     Result, Tokenizer,
     cuda::Cuda,
-    ops::Ops,
-    runtime::{
-        sampling::Sampler,
-        speculative::{
-            adaptive::{AdaptiveSpeculator, DraftSource},
-            verify::{verification_tokens, verify},
-        },
+    execution::sampling::Sampler,
+    execution::speculative::{
+        adaptive::{AdaptiveSpeculator, DraftSource},
+        verify::{verification_tokens, verify},
     },
+    ops::Ops,
 };
 
 impl Network<Cuda> {

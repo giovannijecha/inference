@@ -6,8 +6,8 @@ use super::{
     weights::{ExpertStore, Layer, Network},
     workspace::{CudaConvState, CudaScratch, CudaWorkspace},
 };
-use crate::arch::looped::LogicalStep;
 use crate::cuda::moe::cache::DisjointExpertCache;
+use crate::execution::looped::LogicalStep;
 use crate::{
     Error, Result,
     cuda::{
@@ -21,12 +21,12 @@ use crate::{
     ops::{Batch, Ops},
 };
 
-use crate::runtime::execution::CudaOut;
+use crate::execution::CudaOut;
 
 impl Network<Cuda> {
     pub(crate) fn execute(
         &self,
-        request: crate::runtime::execution::Request<'_>,
+        request: crate::execution::Request<'_>,
         work: &mut CudaWorkspace,
     ) -> Result<Option<u32>> {
         self.evaluate_cuda(request.tokens, work, request.destination())
@@ -60,7 +60,7 @@ impl Network<Cuda> {
                 let max_tile = scratch.tile;
                 let mut last_count = 0;
                 for (batch, chunk) in
-                    crate::runtime::execution::tiles(tokens, start_position, max_tile, true)
+                    crate::execution::tiles(tokens, start_position, max_tile, true)
                 {
                     self.run_cuda_chunk(chunk, batch.start, allow_resident_fast, work, scratch)?;
                     last_count = batch.count;
@@ -160,7 +160,7 @@ impl Network<Cuda> {
         let mut core_handled = false;
         let mut core_graphed = false;
 
-        for (sched, layer) in crate::runtime::execution::layers(&cfg.loop_spec, &self.layers) {
+        for (sched, layer) in crate::execution::layers(&cfg.loop_spec, &self.layers) {
             if core_eligible && sched.loop_pass.is_some() {
                 if !core_handled {
                     core_graphed = self.run_core_graphed(
@@ -339,7 +339,7 @@ impl Network<Cuda> {
         self.run_attn_head_prep(layer, s, &pos_view, count)?;
 
         let (is_g, sub_idx) = kv_map[logical];
-        let win_ring = s.win_blocks * crate::runtime::kv::BLOCK_TOKENS;
+        let win_ring = s.win_blocks * crate::kv::BLOCK_TOKENS;
         let (arena, bt, max_b, window, ring_len) = if is_g {
             (
                 &mut pool.global.arenas[sub_idx],

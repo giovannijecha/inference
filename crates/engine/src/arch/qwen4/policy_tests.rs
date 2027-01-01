@@ -7,10 +7,8 @@ use super::{
 };
 use crate::{
     CpuKernel, Device, LoadOptions, Model, SamplingOptions, SpeculationMode,
-    runtime::{
-        sampling::Sampler,
-        speculative::adaptive::{AdaptiveController, DraftSource},
-    },
+    execution::sampling::Sampler,
+    execution::speculative::adaptive::{AdaptiveController, DraftSource},
 };
 
 #[test]

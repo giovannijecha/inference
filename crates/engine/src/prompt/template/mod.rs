@@ -15,6 +15,14 @@ const IM_END: &str = "<|im_end|>";
 const THINK_START: &str = "<think>";
 const THINK_END: &str = "</think>";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Framing {
+    Embedded,
+    ChatMl,
+    TextThinking,
+    Messages,
+}
+
 pub(crate) enum ChatTemplate {
     Embedded(EmbeddedChat),
     ChatMl(ChatMlChat),
@@ -47,11 +55,10 @@ pub(crate) struct ChatMlChat {
 
 impl ChatTemplate {
     pub(crate) fn recognize_for(
-        style: crate::arch::profiles::Framing,
+        style: Framing,
         tokenizer: &Tokenizer,
         embedded: Option<&str>,
     ) -> Option<Self> {
-        use crate::arch::profiles::Framing;
         match style {
             Framing::Embedded => Self::recognize(tokenizer, embedded),
             Framing::ChatMl | Framing::TextThinking => {

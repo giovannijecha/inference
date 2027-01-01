@@ -154,9 +154,7 @@ impl Network<Cuda> {
                     .lock()
                     .map_err(|_| Error::invalid("inkling pool lock"))?;
 
-                for (sched, layer) in
-                    crate::runtime::execution::layers(&cfg.loop_spec, &self.layers)
-                {
+                for (sched, layer) in crate::execution::layers(&cfg.loop_spec, &self.layers) {
                     let logical = sched.logical_layer;
                     let phys = sched.physical_layer;
                     if sched.loop_pass.is_some_and(|p| p > 0) && phys == cfg.loop_spec.start() {
@@ -228,7 +226,7 @@ impl Network<Cuda> {
                     self.run_attn_head_prep(layer, s, &aux.shared.positions, count)?;
 
                     let (is_g, sub_idx) = kv_map[logical];
-                    let win_ring = aux.extra.win_blocks * crate::runtime::kv::BLOCK_TOKENS;
+                    let win_ring = aux.extra.win_blocks * crate::kv::BLOCK_TOKENS;
                     let (arena, bt, max_b, window, ring_len) = if is_g {
                         (
                             &mut pool.global.arenas[sub_idx],

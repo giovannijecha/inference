@@ -147,10 +147,10 @@ impl<D: Ops> Network<D> {
     /// Each tile advances persistent state in increasing position order.
     pub(crate) fn execute(
         &self,
-        request: crate::runtime::execution::Request<'_>,
+        request: crate::execution::Request<'_>,
         work: &mut Workspace<D>,
     ) -> Result<Option<u32>> {
-        use crate::runtime::execution::Output;
+        use crate::execution::Output;
         let sampled = request.output.sample();
         let greedy = request.output == Output::Greedy;
         self.evaluate_mode(
@@ -252,9 +252,7 @@ impl<D: Ops> Network<D> {
                 .read_output(device_logits, host, greedy, sampled);
         }
         let mut last_count = 0;
-        for (batch, input) in
-            crate::runtime::execution::tiles(tokens, start, tile.capacity, tile.partial)
-        {
+        for (batch, input) in crate::execution::tiles(tokens, start, tile.capacity, tile.partial) {
             let count = batch.count;
             d.prepare_batch(batch, input, &mut buffers.ids)?;
             self.eval_batch(batch, input, memories, buffers)?;

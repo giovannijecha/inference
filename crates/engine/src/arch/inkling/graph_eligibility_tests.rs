@@ -7,8 +7,8 @@ use super::super::{
     weights::{ExpertStore, Network},
 };
 use crate::{
-    CudaCompute, KvPrecision, LoadOptions, arch::looped::LoopSpec, cuda::Cuda, format::gguf::Gguf,
-    ops::Heads, runtime::execution::CudaOut, test_support::FileFixture,
+    CudaCompute, KvPrecision, LoadOptions, cuda::Cuda, execution::CudaOut,
+    execution::looped::LoopSpec, format::gguf::Gguf, ops::Heads, test_support::FileFixture,
 };
 
 fn synthetic_config() -> Config {

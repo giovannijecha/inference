@@ -204,15 +204,15 @@ impl Cuda {
     }
 
     /// Loads or probes the cached `MachineProfile` for this CUDA device and cache dir.
-    pub(crate) fn machine_profile(&self) -> crate::runtime::placement::machine::MachineProfile {
-        self.profile_at(&crate::runtime::placement::machine::default_cache_dir())
+    pub(crate) fn machine_profile(&self) -> crate::placement::machine::MachineProfile {
+        self.profile_at(&crate::placement::machine::default_cache_dir())
     }
 
     pub(crate) fn profile_at(
         &self,
         dir: &std::path::Path,
-    ) -> crate::runtime::placement::machine::MachineProfile {
-        use crate::runtime::placement::machine::{GpuProbeSpec, MachineProfile};
+    ) -> crate::placement::machine::MachineProfile {
+        use crate::placement::machine::{GpuProbeSpec, MachineProfile};
         let vram_total_mib = self.memory().map_or(0, |m| (m.total >> 20) as u64);
         MachineProfile::load_or_probe(
             dir,

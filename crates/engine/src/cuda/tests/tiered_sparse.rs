@@ -9,8 +9,8 @@ use crate::{
         sparse_indexer::PagedSparseAttnArgs,
         tiered_sparse::{TieredSparseKv, TieredStaging},
     },
+    kv::{BLOCK_TOKENS, KvPrecision, SparseKvTier},
     ops::{Heads, Ops},
-    runtime::kv::{BLOCK_TOKENS, KvPrecision, SparseKvTier},
 };
 
 #[test]

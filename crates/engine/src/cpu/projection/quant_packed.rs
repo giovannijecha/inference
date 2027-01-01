@@ -1,7 +1,7 @@
 //! Eight output rows share each activation broadcast. The original block
 //! bytes are transposed across rows, so K encodings retain their bit width.
 
-use super::{encoded, packed::LANES};
+use super::packed::LANES;
 use crate::{Error, Result, ops::WeightType};
 use std::arch::x86_64::*;
 
@@ -66,7 +66,7 @@ impl PackedQuant {
             for (byte, field) in raw.iter_mut().zip(block.chunks_exact(LANES)) {
                 *byte = field[row % LANES];
             }
-            encoded::read(self.kind, raw, out);
+            crate::format::decode::read_row(self.kind, raw, out);
         }
     }
 

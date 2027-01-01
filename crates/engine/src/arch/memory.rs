@@ -74,10 +74,10 @@ fn qwen4_session_memory(
     vocab: usize,
     context: usize,
     cuda: bool,
-    kv_precision: crate::runtime::kv::KvPrecision,
-    kv_tier: crate::runtime::kv::SparseKvTier,
+    kv_precision: crate::kv::KvPrecision,
+    kv_tier: crate::kv::SparseKvTier,
 ) -> WorkspaceMemory {
-    use crate::runtime::kv::SparseKvTier;
+    use crate::kv::SparseKvTier;
     let full_layers = cfg
         .layers
         .iter()
@@ -87,7 +87,7 @@ fn qwen4_session_memory(
     let main_kv = full_layers
         .saturating_mul(context)
         .saturating_mul(kv_precision.bytes_per_token(cfg.heads.kv_width()));
-    let idx_elem = if cuda && kv_precision != crate::runtime::kv::KvPrecision::F32 {
+    let idx_elem = if cuda && kv_precision != crate::kv::KvPrecision::F32 {
         2_usize
     } else {
         4_usize

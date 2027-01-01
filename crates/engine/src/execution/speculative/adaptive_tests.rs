@@ -5,7 +5,7 @@ use super::{
     rejection::verify_draft_token,
 };
 use crate::SamplingOptions;
-use crate::runtime::sampling::Sampler;
+use crate::execution::sampling::Sampler;
 
 #[test]
 fn ngram_drafter_matches_longest_recent_suffix_and_skips_novel_prose() {

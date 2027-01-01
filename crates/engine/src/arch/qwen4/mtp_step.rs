@@ -384,7 +384,7 @@ where
         }
         if count == 1 || !self.device.tile_size(work.context).partial {
             for (i, (tok, vrow)) in
-                crate::runtime::speculative::progress::sync_rows(tokens, prepend_last_trunk)
+                crate::execution::speculative::progress::sync_rows(tokens, prepend_last_trunk)
                     .enumerate()
             {
                 let use_last = vrow.is_none();

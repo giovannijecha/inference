@@ -5,10 +5,8 @@ use super::{
     workspace::{CudaScratch, INITIAL_SCRATCH_CAP},
 };
 use crate::{
-    CudaCompute, KvPrecision, LoadOptions,
-    cuda::Cuda,
+    CudaCompute, KvPrecision, LoadOptions, cuda::Cuda, execution::CudaOut, kv::BLOCK_TOKENS,
     ops::Ops,
-    runtime::{execution::CudaOut, kv::BLOCK_TOKENS},
 };
 use std::sync::{Arc, Barrier};
 

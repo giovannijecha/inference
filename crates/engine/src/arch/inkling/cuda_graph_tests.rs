@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     CudaCompute, DecodeMode, DecodeStep, Device, KvPrecision, LoadOptions, Model, cuda::Cuda,
-    format::gguf::Gguf, ops::Ops, runtime::execution::CudaOut, test_support::FileFixture,
+    execution::CudaOut, format::gguf::Gguf, ops::Ops, test_support::FileFixture,
 };
 
 struct EagerGuard;

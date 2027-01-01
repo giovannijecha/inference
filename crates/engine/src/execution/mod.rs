@@ -1,7 +1,20 @@
 //! Tile traversal and output policy shared by all execution recipes.
 #[cfg(feature = "cuda")]
 use crate::SamplingOptions;
+pub(crate) mod looped;
+pub(crate) mod sampling;
+pub(crate) mod speculative;
+pub(crate) mod workspace;
 use crate::ops::Batch;
+
+/// A decode lane may request on-device greedy selection, on-device sampling,
+/// or full F32 logits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DecodeMode {
+    Greedy,
+    Sampled(crate::SamplingOptions, f64),
+    Logits,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Output {
@@ -94,9 +107,9 @@ pub(crate) fn tiles(
 
 /// Bind physical weights once per logical step, including repeated passes.
 pub(crate) fn layers<'a, T>(
-    schedule: &'a crate::arch::looped::LoopSpec,
+    schedule: &'a crate::execution::looped::LoopSpec,
     weights: &'a [T],
-) -> impl Iterator<Item = (crate::arch::looped::LogicalStep, &'a T)> {
+) -> impl Iterator<Item = (crate::execution::looped::LogicalStep, &'a T)> {
     schedule
         .steps()
         .map(move |step| (step, &weights[step.physical_layer]))

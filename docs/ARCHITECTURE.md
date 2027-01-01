@@ -26,13 +26,15 @@ All workspace dependencies are local; there are no external crates.
 
 | Path | Responsibility |
 |---|---|
-| `crates/engine/src/format/` | Validate container metadata, tensor storage and mapped files. |
+| `crates/engine/src/format/` | Validate container metadata, tensor storage and mapped files. Decode stored weight rows for loaders and CPU kernels. |
 | `crates/engine/src/ops/` | Shapes, layouts, quantization and backend contracts. |
 | `crates/engine/src/cpu/` | Compute teams, affinity, projections, attention and recurrent operations. |
 | `crates/engine/src/cuda/` | Driver, buffers, kernels, transfers, graphs, cohort execution and sampling. |
 | `crates/engine/src/arch/` | Identify architectures, bind weights and express layer order, state layout and device recipes. |
-| `crates/engine/src/runtime/` | Load, place and execute models. Own session lifetime, batches, turns, sampling and speculative verification. |
-| `crates/engine/src/runtime/kv/` | Manage pages, Radix prefixes, integrity and the persistent cache. |
+| `crates/engine/src/runtime/` | Probe devices, load models and coordinate sessions, batches, turns and generation. |
+| `crates/engine/src/execution/` | Share layer traversal, workspace sizing, output modes, sampling and speculative verification across adapters. |
+| `crates/engine/src/placement/` | Describe hardware budgets and compute placement plans without opening devices. |
+| `crates/engine/src/kv/` | Manage pages, Radix prefixes, integrity and the persistent cache. |
 | `crates/engine/src/tokenizer/`, `prompt/`, `json/` | Tokenization, verified templates, tool syntax, grammar constraints and bounded JSON parsing. |
 | `crates/server/src/api/` | Parse requests, route calls and encode responses for each supported API. |
 | `crates/server/src/scheduler/` | Admission, memory reservations, mixed turns, batching, cancellation and backpressure. |
@@ -65,6 +67,10 @@ All workspace dependencies are local; there are no external crates.
    them in its own wire format and terminal event.
 
 ## Engine
+
+The runtime depends on architecture adapters, not the reverse. Adapters and
+backends use shared contracts without owning `Model` or `Session`. The public
+`tools` entry points pass tokenizer and template data to the prompt formatter.
 
 ### Loading and sessions
 
@@ -190,14 +196,14 @@ Single-lane decode always uses the single-sequence path.
 ### KV storage and prefix caching
 
 Attention layers store KV state in 16-token blocks from a shared block pool
-(`runtime/kv/`). A content-addressed Radix prefix cache chains 128-bit
+(`kv/`). A content-addressed Radix prefix cache chains 128-bit
 SplitMix64 hashes across aligned 16-token blocks and pairs them with
 synchronized recurrent and sliding-window checkpoints (DeltaNet, ShortConv,
 sliding attention, PLE and Qwen4 `blk.40` MTP state) at shared chat prefix
 boundaries.
 
 For prefixes of at least 1,024 tokens, an opt-out persistent SSD prefix cache
-(`runtime/kv/disk_cache*`) coalesces contiguous paged-KV device-to-host and
+(`kv/disk_cache*`) coalesces contiguous paged-KV device-to-host and
 host-to-device transfers (`cuda/kv_disk.rs`). Completed turns are flushed by a
 bounded background writer (`disk_cache_bg.rs`, `MAX_INFLIGHT = 1`, 32 MiB
 channel cap, with `pending`, `dropped` and `errors` counters in detailed

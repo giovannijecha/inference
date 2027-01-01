@@ -13,15 +13,13 @@ use super::{
 use crate::{
     Error, LoadOptions, Result,
     cuda::{Cuda, kv, moe::cache::LayerExpertSpec},
-    runtime::{
-        kv::{KvPrecision, SparseKvTier},
-        placement::{
-            planner::{
-                DEFAULT_HOST_RESERVE_BYTES, HardwareBudget, ModelMemoryProfile, MoeLayerFootprint,
-                PlacementPlan, SAFE_HOST_CACHE_RESERVE_BYTES, plan_placement_split,
-            },
-            window,
+    kv::{KvPrecision, SparseKvTier},
+    placement::{
+        planner::{
+            DEFAULT_HOST_RESERVE_BYTES, HardwareBudget, ModelMemoryProfile, MoeLayerFootprint,
+            PlacementPlan, SAFE_HOST_CACHE_RESERVE_BYTES, plan_placement_split,
         },
+        window,
     },
 };
 

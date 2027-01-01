@@ -310,7 +310,7 @@ impl Network<Cuda> {
         let mut cap_n_prev = *n_prev;
 
         let res = capture_and_launch(dev, &mut schedule, stats, is_recapture, || {
-            for (sched, layer) in crate::runtime::execution::layers(&cfg.loop_spec, &self.layers) {
+            for (sched, layer) in crate::execution::layers(&cfg.loop_spec, &self.layers) {
                 if sched.loop_pass.is_none() {
                     continue;
                 }

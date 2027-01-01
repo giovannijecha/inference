@@ -41,7 +41,7 @@ impl TilePlan {
                 }
                 Err(Error::unsupported(format!(
                     "nanbeige prefill requires at least {min_live_bytes} B free VRAM above {} MiB driver reserve (available: {avail_live} B)",
-                    crate::runtime::placement::window::DRIVER_HEADROOM >> 20
+                    crate::placement::window::DRIVER_HEADROOM >> 20
                 )))
             }
         }
@@ -103,7 +103,7 @@ impl Network<Cuda> {
             .device
             .memory()?
             .free
-            .saturating_sub(crate::runtime::placement::window::DRIVER_HEADROOM);
+            .saturating_sub(crate::placement::window::DRIVER_HEADROOM);
         let matrices = self.layer_projection_matrices();
         let fits = |tile: usize| -> Result<bool> {
             let (s_bud, s_live) = self.scratch_tile_cost(tile)?;

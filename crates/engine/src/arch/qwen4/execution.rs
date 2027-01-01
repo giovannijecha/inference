@@ -47,10 +47,10 @@ where
 
     pub(crate) fn execute(
         &self,
-        request: crate::runtime::execution::Request<'_>,
+        request: crate::execution::Request<'_>,
         work: &mut Workspace<D>,
     ) -> Result<Option<u32>> {
-        use crate::runtime::execution::Output;
+        use crate::execution::Output;
         let sampled = request.output.sample();
         let greedy = request.output == Output::Greedy;
         self.evaluate_inner(
@@ -88,9 +88,7 @@ where
             tile_cfg.capacity.clamp(1, work.scratch.cap.max(1))
         };
         let mut last_count = 0;
-        for (batch, slice) in
-            crate::runtime::execution::tiles(tokens, position, tile, partial_tiles)
-        {
+        for (batch, slice) in crate::execution::tiles(tokens, position, tile, partial_tiles) {
             let count = batch.count;
             let cursor = batch.start;
             self.run_step(batch, slice, work)?;

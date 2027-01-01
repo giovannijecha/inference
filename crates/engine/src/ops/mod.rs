@@ -14,6 +14,17 @@ pub(crate) use cohort::{Cohort, CohortOps, LaneOutput, StateRef};
 
 pub(crate) use crate::format::weights::WeightType;
 
+/// Returns the first maximum. Callers provide nonempty, finite scores.
+pub(crate) fn argmax(scores: &[f32]) -> u32 {
+    let mut winner = 0;
+    for index in 1..scores.len() {
+        if scores[index] > scores[winner] {
+            winner = index;
+        }
+    }
+    winner as u32
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Heads {
     pub(crate) query: usize,

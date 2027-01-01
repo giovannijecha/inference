@@ -64,8 +64,21 @@ pub(crate) fn extract_gguf_tokenizer(
     }
 }
 
+fn bpe(architecture: &str, pre: &str) -> Result<Pretokenizer> {
+    match (architecture, pre) {
+        ("lfm3", "lfm2") => Ok(Pretokenizer::WholePiece),
+        ("qwen2", "qwen2") | ("qwen4exp", "qwen4" | "qwen2") => Ok(Pretokenizer::SingleDigit),
+        ("inkling2_loop", "inkling2") => Ok(Pretokenizer::O200k),
+        _ => Err(Error::unsupported("unverified GGUF pre-tokenizer")),
+    }
+}
+
+fn sentence_piece(architecture: &str, pre: &str) -> bool {
+    matches!((architecture, pre), ("nanbeige", "default"))
+}
+
 fn extract_gpt2(gguf: &mut Gguf, architecture: &str) -> Result<RawGgufTokenizer> {
-    let pretokenizer = crate::arch::profiles::bpe(architecture, gguf.text("tokenizer.ggml.pre")?)?;
+    let pretokenizer = bpe(architecture, gguf.text("tokenizer.ggml.pre")?)?;
     if gguf.flag("tokenizer.ggml.add_bos_token")? || gguf.flag("tokenizer.ggml.add_eos_token")? {
         return Err(Error::unsupported("automatic BOS or EOS insertion"));
     }
@@ -84,7 +97,7 @@ fn extract_spm(gguf: &mut Gguf, architecture: &str) -> Result<RawGgufTokenizer> 
     } else {
         "default"
     };
-    if !crate::arch::profiles::sentence_piece(architecture, pre) {
+    if !sentence_piece(architecture, pre) {
         return Err(Error::unsupported(format!(
             "unverified SentencePiece tokenizer for {architecture} ({pre})"
         )));

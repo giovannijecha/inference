@@ -1,21 +1,12 @@
-//! Adaptive lossless speculative decoding (native MTP and n-gram lookup).
-
-pub(crate) mod adaptive;
-mod adaptive_session;
-#[cfg(test)]
-mod adaptive_tests;
-pub(crate) mod native;
-pub(crate) mod ngram;
-pub(crate) mod progress;
-pub(crate) mod rejection;
-pub(crate) mod verify;
-pub use adaptive::SpeculationMode;
-
+//! Session-level native speculative dispatch.
 use super::{Model, Session};
 use crate::Result;
 
 impl Model {
-    pub(crate) fn check_sampler(&self, _sampler: &crate::runtime::sampling::Sampler) -> Result<()> {
+    pub(crate) fn check_sampler(
+        &self,
+        _sampler: &crate::execution::sampling::Sampler,
+    ) -> Result<()> {
         Ok(())
     }
 
@@ -31,7 +22,7 @@ impl Session<'_> {
     pub(super) fn try_select_native_mtp(
         &mut self,
         tokens: &[u32],
-        sampler: &mut crate::runtime::sampling::Sampler,
+        sampler: &mut crate::execution::sampling::Sampler,
         tokenizer: &crate::Tokenizer,
     ) -> Option<Result<u32>> {
         let has_native = self.forward.has_native_mtp();

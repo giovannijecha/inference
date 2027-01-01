@@ -4,7 +4,7 @@
 use super::{LoadOptions, Session};
 use crate::{
     Result,
-    runtime::kv::{
+    kv::{
         BLOCK_TOKENS,
         disk_cache::{
             DEFAULT_DISK_CACHE_MIB, DiskCacheConfig, DiskPrefixCache, default_disk_cache_dir,

@@ -3,7 +3,7 @@
 
 #![allow(dead_code)] // Shared placement planner for offloaded MoE architectures.
 
-use crate::{Error, Result, runtime::kv::KvPrecision};
+use crate::{Error, Result, kv::KvPrecision};
 
 /// Conservative VRAM headroom reserved for CUDA context, fragmentation, and display.
 pub(crate) const DEFAULT_VRAM_RESERVE_BYTES: usize = 768 << 20;

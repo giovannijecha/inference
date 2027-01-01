@@ -96,13 +96,13 @@ impl<R: Read> Reader<R> {
                 return Err(Error::invalid("truncated GGUF scalar array"));
             }
             match (kind, key) {
-                (4, _) if crate::arch::profiles::array_key(kind, key) => {
+                (4, _) if array_key(kind, key) => {
                     let values = (0..count)
                         .map(|_| Ok(u32::from_le_bytes(self.bytes()?)))
                         .collect::<Result<_>>()?;
                     return Ok(Value::U32s(values));
                 }
-                (5, _) if crate::arch::profiles::array_key(kind, key) => {
+                (5, _) if array_key(kind, key) => {
                     let values = (0..count)
                         .map(|_| Ok(i32::from_le_bytes(self.bytes()?)))
                         .collect::<Result<_>>()?;
@@ -114,11 +114,11 @@ impl<R: Read> Reader<R> {
                         .collect::<Result<_>>()?;
                     return Ok(Value::F32s(values));
                 }
-                (7, _) if crate::arch::profiles::array_key(kind, key) => {
+                (7, _) if array_key(kind, key) => {
                     let values = (0..count).map(|_| self.boolean()).collect::<Result<_>>()?;
                     return Ok(Value::Bools(values));
                 }
-                (10, _) if crate::arch::profiles::array_key(kind, key) => {
+                (10, _) if array_key(kind, key) => {
                     let values = (0..count)
                         .map(|_| Ok(u64::from_le_bytes(self.bytes()?)))
                         .collect::<Result<_>>()?;
@@ -200,4 +200,33 @@ impl super::Gguf {
         }
         Ok(value)
     }
+}
+
+fn array_key(kind: u32, key: &str) -> bool {
+    matches!(
+        (kind, key),
+        (
+            4,
+            "inkling2_loop.attention.head_count" | "inkling2_loop.attention.head_count_kv",
+        ) | (
+            5,
+            "tokenizer.ggml.token_type"
+                | "lfm3.attention.head_count_kv"
+                | "inkling2_loop.attention.head_count"
+                | "inkling2_loop.attention.head_count_kv"
+                | "qwen4exp.attention.compress_ratios"
+                | "qwen4exp.ple.layers"
+                | "qwen4exp.rope.dimension_sections",
+        ) | (
+            7,
+            "lfm3.attention.sliding_window_pattern"
+                | "inkling2_loop.attention.sliding_window_pattern"
+                | "qwen4exp.attention.recurrent_layers",
+        ) | (
+            10,
+            "qwen4exp.ple.layer_multipliers"
+                | "qwen4exp.ple.head_offsets"
+                | "qwen4exp.ple.head_vocab_sizes",
+        )
+    )
 }

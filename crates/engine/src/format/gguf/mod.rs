@@ -20,7 +20,10 @@ use std::{
     sync::Arc,
 };
 
-use crate::{Error, Result, cpu, format::mmap::MappedFile};
+use crate::{
+    Error, Result,
+    format::{decode, mmap::MappedFile},
+};
 pub(crate) use lazy::LazyTensor;
 use series::{read_allocated, read_expert_series, read_expert_series_prefetched};
 use split::resolve_gguf_shards;
@@ -245,7 +248,7 @@ impl Gguf {
             return Err(Error::unsupported(format!("tensor {name} must be F32")));
         }
         let bytes = self.read_bytes_shard(tensor.shard, tensor.offset, tensor.bytes)?;
-        let values: Vec<_> = bytes.chunks_exact(4).map(cpu::f32_at).collect();
+        let values: Vec<_> = bytes.chunks_exact(4).map(decode::f32_at).collect();
         if values.iter().any(|value| !value.is_finite()) {
             return Err(Error::invalid(format!(
                 "non-finite weight in tensor {name}"
@@ -260,10 +263,10 @@ impl Gguf {
         let tensor = self.take_tensor(name, shape)?;
         let bytes = self.read_bytes_shard(tensor.shard, tensor.offset, tensor.bytes)?;
         let values: Vec<f32> = match tensor.kind {
-            GgmlType::F32 => bytes.chunks_exact(4).map(cpu::f32_at).collect(),
+            GgmlType::F32 => bytes.chunks_exact(4).map(decode::f32_at).collect(),
             GgmlType::F16 => bytes
                 .chunks_exact(2)
-                .map(|b| cpu::math::half(u16::from_le_bytes([b[0], b[1]])))
+                .map(|b| decode::half(u16::from_le_bytes([b[0], b[1]])))
                 .collect(),
             _ => {
                 return Err(Error::unsupported(format!(

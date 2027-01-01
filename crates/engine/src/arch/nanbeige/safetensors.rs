@@ -10,7 +10,7 @@ use super::{
 use crate::json::Value as JsonValue;
 use crate::{
     Error, LoadOptions, Result,
-    arch::looped::LoopSpec,
+    execution::looped::LoopSpec,
     format::{limits::MAX_CONTEXT_TOKENS, safetensors::SafeTensors},
     ops::DeviceBackend,
     ops::Heads,

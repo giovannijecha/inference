@@ -4,9 +4,9 @@
 use crate::{
     Result,
     cpu::attention::sparse_indexer::SparseIndexConfig,
+    kv::{KvPrecision, SparseKvTier},
     ops::DeviceBackend,
     ops::Heads,
-    runtime::kv::{KvPrecision, SparseKvTier},
 };
 
 pub(crate) trait Qwen4Ops: DeviceBackend {

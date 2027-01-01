@@ -10,11 +10,9 @@ use super::{
 use crate::{
     Error, PrefixCacheStats, Result,
     cuda::Cuda,
+    kv::{BLOCK_TOKENS, KvPrecision},
     ops::Ops,
-    runtime::{
-        kv::{BLOCK_TOKENS, KvPrecision},
-        placement::window,
-    },
+    placement::window,
 };
 
 pub(crate) use kv::Stack as SharedPagedPool;

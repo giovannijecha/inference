@@ -16,12 +16,12 @@ use crate::{
     ops::{Batch, Ops},
 };
 
-use crate::runtime::execution::CudaOut;
+use crate::execution::CudaOut;
 
 impl Network<Cuda> {
     pub(crate) fn execute(
         &self,
-        request: crate::runtime::execution::Request<'_>,
+        request: crate::execution::Request<'_>,
         work: &mut CudaWorkspace,
     ) -> Result<Option<u32>> {
         self.evaluate_cuda(request.tokens, request.start, work, request.destination())
@@ -47,7 +47,7 @@ impl Network<Cuda> {
                 return self.evaluate_decode_one(tokens[0], start, work, scratch, out);
             }
             let mut last_count = 0;
-            for (batch, chunk) in crate::runtime::execution::tiles(tokens, start, tile, true) {
+            for (batch, chunk) in crate::execution::tiles(tokens, start, tile, true) {
                 let count = batch.count;
                 let pos = batch.start;
                 self.run_cuda_chunk(chunk, pos, work, scratch)?;
@@ -180,7 +180,7 @@ impl Network<Cuda> {
             &mut scratch.normed,
         )?;
 
-        for (step, layer) in crate::runtime::execution::layers(&cfg.loop_spec, &self.layers) {
+        for (step, layer) in crate::execution::layers(&cfg.loop_spec, &self.layers) {
             let arena = &mut pool.arenas[step.logical_layer];
             d.project_group(
                 [&layer.q, &layer.k, &layer.v],
@@ -327,7 +327,7 @@ impl Network<Cuda> {
             cfg.epsilon,
             &mut scratch.normed,
         )?;
-        for (step, layer) in crate::runtime::execution::layers(&cfg.loop_spec, &self.layers) {
+        for (step, layer) in crate::execution::layers(&cfg.loop_spec, &self.layers) {
             let arena = &mut pool.arenas[step.logical_layer];
             d.project_group(
                 [&layer.q, &layer.k, &layer.v],
@@ -456,7 +456,7 @@ impl Network<Cuda> {
         d.read_output(
             &scratch.logits,
             host,
-            output == crate::runtime::execution::Output::Greedy,
+            output == crate::execution::Output::Greedy,
             output.sample(),
         )
     }

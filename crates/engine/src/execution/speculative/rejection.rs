@@ -101,7 +101,7 @@ pub(crate) fn verify_draft_token(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{SamplingOptions, runtime::sampling::Sampler};
+    use crate::{SamplingOptions, execution::sampling::Sampler};
 
     /// Fixed-seed statistical verification that lossless speculative rejection
     /// sampling preserves the exact target distribution across multiple

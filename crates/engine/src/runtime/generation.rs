@@ -2,7 +2,7 @@
 
 use crate::{
     DecodeMode, DecodeStep, Error, Model, Result, SamplingOptions, Session, Tokenizer,
-    runtime::{sampling::Sampler, stream::Utf8Stream},
+    execution::sampling::Sampler, runtime::stream::Utf8Stream,
 };
 
 /// Per-generation output budget and sampling policy. The seed initializes a

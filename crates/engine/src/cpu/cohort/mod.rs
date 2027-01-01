@@ -2,11 +2,11 @@
 use crate::{
     Result,
     cpu::{self, Cpu, Prepared},
+    ops::argmax,
     ops::{
         Attention, Batch, Ops, Sequence,
         rows::{ConvShape, Rows, State},
     },
-    runtime::sampling::argmax,
 };
 pub(crate) struct PairRows<'a> {
     pub positions: [usize; 2],

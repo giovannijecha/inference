@@ -351,7 +351,7 @@ impl Buffer {
     pub(crate) fn stream_to_writer(
         &self,
         total_bytes: usize,
-        writer: &mut crate::runtime::kv::disk_cache_io::BulkExtentWriter<'_>,
+        writer: &mut crate::kv::disk_cache_io::BulkExtentWriter<'_>,
         bounce: &mut [u8],
     ) -> Result<()> {
         if total_bytes > self.bytes || bounce.is_empty() {
@@ -370,9 +370,9 @@ impl Buffer {
     /// Streams `prefix_bytes` from a verified SSD cache slice into byte offset 0 of `self`.
     pub(crate) fn stream_from_reader(
         &self,
-        slice: &crate::runtime::kv::disk_cache_format::KvSliceEntry,
+        slice: &crate::kv::disk_cache_format::KvSliceEntry,
         prefix_bytes: u64,
-        reader: &mut crate::runtime::kv::disk_cache_io::VerifiedExtentReader<'_>,
+        reader: &mut crate::kv::disk_cache_io::VerifiedExtentReader<'_>,
     ) -> Result<bool> {
         if prefix_bytes as usize > self.bytes {
             return Ok(false);

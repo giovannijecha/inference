@@ -70,8 +70,8 @@ fn cpu_mtp2_matches_k0_exact_greedy_with_rollback() {
     };
     use crate::{
         SamplingOptions, Tokenizer,
+        execution::sampling::Sampler,
         ops::{Ops, WeightType},
-        runtime::sampling::Sampler,
     };
 
     let mut cfg = fixtures::tiny_config();
@@ -171,7 +171,7 @@ fn cpu_mtp2_matches_k0_exact_greedy_with_rollback() {
         let mut ws = net.workspace(32).unwrap();
         let mut host = vec![0.0_f32; cfg.vocab];
         let mut sampler = Sampler::new(SamplingOptions::default(), cfg.vocab).unwrap();
-        let mut spec = crate::runtime::speculative::adaptive::AdaptiveSpeculator::new(
+        let mut spec = crate::execution::speculative::adaptive::AdaptiveSpeculator::new(
             crate::SpeculationMode::Mtp,
         );
         let mut out = Vec::new();
@@ -396,7 +396,7 @@ fn pinned_qwen4_mtp_exact_greedy_and_sampling() {
     model.set_mtp_draft_depth(2);
     let ids = model.tokenizer().encode(prompt).unwrap();
     let mut sess = model.session(ctx).expect("mtp2 session");
-    let mut g_sampler = crate::runtime::sampling::Sampler::new(
+    let mut g_sampler = crate::execution::sampling::Sampler::new(
         SamplingOptions::default(),
         model.tokenizer().vocab_size(),
     )

@@ -12,8 +12,8 @@ use crate::{
         },
         device::buffer::Buffer,
     },
+    kv::{BLOCK_TOKENS, KvPrecision, SparseKvTier},
     ops::{Heads, Ops},
-    runtime::kv::{BLOCK_TOKENS, KvPrecision, SparseKvTier},
 };
 
 pub(crate) enum CudaSparseKvStore {

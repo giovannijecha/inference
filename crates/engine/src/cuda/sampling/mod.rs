@@ -142,7 +142,7 @@ impl Cuda {
 
 #[cfg(test)]
 mod tests {
-    use crate::{CudaCompute, SamplingOptions, cuda::Cuda, ops::Ops, runtime::sampling::Sampler};
+    use crate::{CudaCompute, SamplingOptions, cuda::Cuda, execution::sampling::Sampler, ops::Ops};
 
     #[test]
     #[ignore = "requires a CUDA device"]

@@ -9,13 +9,13 @@ use crate::{
             append_device_buf, disk_key, load_device_buf, push_kv_specs, read_kv_slice, write_kv,
         },
     },
-    ops::Ops,
-    runtime::kv::{
+    kv::{
         BLOCK_TOKENS, KvPrecision,
         disk_cache_format::{CheckpointRecord, DiskPrefixKey, KvSliceEntry, KvSliceSpec},
         disk_cache_io::{BulkExtentWriter, VerifiedExtentReader},
         disk_prefix::DiskPrefixState,
     },
+    ops::Ops,
 };
 
 const ARCH_TAG: u32 = 1;

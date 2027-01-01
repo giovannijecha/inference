@@ -5,8 +5,6 @@ use std::{
 
 use inference_engine::{GenerationEvent, GenerationOptions, Model, StopReason, StreamEvent};
 
-use super::{args::Mode, client::ApiResult};
-
 pub struct Sample {
     pub text: String,
     pub ids: Option<Vec<u32>>,
@@ -90,8 +88,7 @@ pub fn direct(
     })
 }
 
-pub fn compare(mode: Mode, direct: &Sample, api: &ApiResult) -> Result<(), Box<dyn Error>> {
-    let remote = &api.sample;
+pub fn compare(direct: &Sample, remote: &Sample) -> Result<(), Box<dyn Error>> {
     if remote.text != direct.text
         || remote.input_tokens + remote.cached_tokens != direct.input_tokens + direct.cached_tokens
         || remote.output_tokens != direct.output_tokens
@@ -111,7 +108,6 @@ pub fn compare(mode: Mode, direct: &Sample, api: &ApiResult) -> Result<(), Box<d
         )
         .into());
     }
-    let _ = mode;
     Ok(())
 }
 

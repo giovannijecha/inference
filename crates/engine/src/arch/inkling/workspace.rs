@@ -218,9 +218,9 @@ pub(super) const fn cuda_prefill_tile(balanced: bool) -> usize {
 #[cfg(feature = "cuda")]
 pub(super) const fn window_kv_precision(
     balanced: bool,
-    global: crate::runtime::kv::KvPrecision,
-) -> crate::runtime::kv::KvPrecision {
-    use crate::runtime::kv::KvPrecision;
+    global: crate::kv::KvPrecision,
+) -> crate::kv::KvPrecision {
+    use crate::kv::KvPrecision;
     if !balanced {
         KvPrecision::F32
     } else if matches!(global, KvPrecision::Q4_0) {
@@ -240,7 +240,7 @@ impl Config {
         balanced: bool,
         tier: crate::KvPrecision,
     ) -> usize {
-        use crate::runtime::kv::BLOCK_TOKENS;
+        use crate::kv::BLOCK_TOKENS;
         let (_, global, window) = self.logical_kv_map();
         let width = self.heads.kv_width();
         let rounded = context.next_multiple_of(BLOCK_TOKENS);
@@ -325,7 +325,7 @@ impl CudaWorkspace {
         }
         let tile = cuda_prefill_tile(cuda.is_balanced());
         let ring_len = config.window + tile;
-        let win_blocks_need = ring_len / crate::runtime::kv::BLOCK_TOKENS;
+        let win_blocks_need = ring_len / crate::kv::BLOCK_TOKENS;
         let window_blocks = {
             let mut p = pool
                 .lock()

@@ -12,8 +12,8 @@ use crate::{
         math::{self, hyper},
         recurrent::dilated_conv::DilatedConvState,
     },
+    kv::{KvPrecision, SparseKvTier},
     ops::Heads,
-    runtime::kv::{KvPrecision, SparseKvTier},
 };
 
 /// CPU-side sparse attention KV + indexer state for one full-attention layer.

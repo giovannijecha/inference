@@ -15,8 +15,8 @@ use crate::{
     CpuKernel,
     cpu::{Cpu, attention::sparse_indexer::SparseIndexConfig},
     format::gguf::lazy::LazyTensor,
+    kv::KvPrecision,
     ops::{Heads, Ops, WeightType},
-    runtime::kv::KvPrecision,
 };
 
 pub(super) fn det_f32(seed: u64, len: usize, scale: f32) -> Vec<f32> {
@@ -382,7 +382,7 @@ pub(super) fn build_cpu_network(cfg: Config) -> Network<Cpu> {
         device,
         config: cfg,
         kv_precision: KvPrecision::F32,
-        kv_tier: crate::runtime::kv::SparseKvTier::Vram,
+        kv_tier: crate::kv::SparseKvTier::Vram,
         placement_summary: None,
         #[cfg(feature = "cuda")]
         cuda_meta: super::super::admission::CudaMeta::empty(),
@@ -462,7 +462,7 @@ pub(in super::super) fn build_cuda_network(
         device,
         config: cfg,
         kv_precision,
-        kv_tier: crate::runtime::kv::SparseKvTier::Vram,
+        kv_tier: crate::kv::SparseKvTier::Vram,
         placement_summary: Some("synthetic".to_string()),
         #[cfg(feature = "cuda")]
         cuda_meta: super::super::admission::CudaMeta::empty(),

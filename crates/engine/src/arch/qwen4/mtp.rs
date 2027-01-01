@@ -9,11 +9,9 @@ use super::{
 };
 use crate::{
     Result, Tokenizer,
-    runtime::{
-        kv::{KvPrecision, SparseKvTier},
-        sampling::Sampler,
-        speculative::{adaptive::AdaptiveSpeculator, native::Window, progress::Progress},
-    },
+    execution::sampling::Sampler,
+    execution::speculative::{adaptive::AdaptiveSpeculator, native::Window, progress::Progress},
+    kv::{KvPrecision, SparseKvTier},
 };
 
 /// Weights for the native `blk.{main_layers}` (`blk.40`) Qwen4 MTP layer.
@@ -228,9 +226,7 @@ where
         let tile_cfg = self.device.tile_size(work.context);
         let partial_tiles = tile_cfg.partial;
         let tile = tile_cfg.capacity.clamp(1, work.scratch.cap.max(1));
-        for (batch, slice) in
-            crate::runtime::execution::tiles(tokens, position, tile, partial_tiles)
-        {
+        for (batch, slice) in crate::execution::tiles(tokens, position, tile, partial_tiles) {
             let start = batch.start;
             self.run_step(batch, slice, work)?;
             self.run_mtp_prefill_tile(mtp, slice, start, work)?;

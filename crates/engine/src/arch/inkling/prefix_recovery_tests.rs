@@ -5,9 +5,7 @@ use super::{
     cuda_pool::{RadixRestoreFault, set_inject_radix_fault},
     test_fixtures::build_synthetic_inkling_gguf_ctx,
 };
-use crate::{
-    CudaCompute, Device, LoadOptions, Model, ops::Ops, runtime::kv::disk_prefix::DiskPrefixState,
-};
+use crate::{CudaCompute, Device, LoadOptions, Model, kv::disk_prefix::DiskPrefixState, ops::Ops};
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
@@ -243,12 +241,8 @@ fn b4_inkling_truncated_checkpoint_and_radix_post_bind_faults_release_leases_cle
     // 2. Populate RAM Radix, then inject post-claim window failure AND post-bind conv failure.
     let prompt: Vec<u32> = (0..48).map(|i| ((i * 5 + 3) % 60 + 1) as u32).collect();
     let mut w_pub = net.workspace(128).unwrap();
-    net.evaluate_cuda(
-        &prompt[..32],
-        &mut w_pub,
-        crate::runtime::execution::CudaOut::State,
-    )
-    .unwrap();
+    net.evaluate_cuda(&prompt[..32], &mut w_pub, crate::execution::CudaOut::State)
+        .unwrap();
     net.publish_radix_prefix(&mut w_pub).unwrap();
     drop(w_pub);
 

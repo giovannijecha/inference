@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 
+use crate::ops::argmax;
 use crate::{Error, Result};
 
 /// Sampling controls. Zero temperature selects the first maximum logit.
@@ -397,17 +398,6 @@ impl Sampler {
         bits ^= bits >> 31;
         ((bits >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64))
     }
-}
-
-/// Returns the first maximum. Callers provide nonempty, finite scores.
-pub(crate) fn argmax(scores: &[f32]) -> u32 {
-    let mut winner = 0;
-    for index in 1..scores.len() {
-        if scores[index] > scores[winner] {
-            winner = index;
-        }
-    }
-    winner as u32
 }
 
 #[cfg(test)]

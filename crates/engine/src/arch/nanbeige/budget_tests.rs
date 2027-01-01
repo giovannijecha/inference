@@ -3,10 +3,8 @@
 use crate::{
     LoadOptions,
     cuda::kv,
-    runtime::{
-        kv::{BLOCK_TOKENS, KvPrecision},
-        placement::window,
-    },
+    kv::{BLOCK_TOKENS, KvPrecision},
+    placement::window,
 };
 
 fn usable_vram_for_budget(free: usize, options: &crate::LoadOptions, allocated: usize) -> usize {

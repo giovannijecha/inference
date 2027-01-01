@@ -15,14 +15,12 @@ use crate::{
         moe::cache::{DisjointExpertCache, LayerDiskBacking, LayerExpertSpec},
     },
     format::gguf::Gguf,
+    kv::KvPrecision,
     ops::Ops,
-    runtime::{
-        kv::KvPrecision,
-        placement::planner::{
-            DEFAULT_VRAM_RESERVE_BYTES, HardwareBudget, ModelMemoryProfile, MoeLayerFootprint,
-            PlacementPlan, SAFE_HOST_CACHE_RESERVE_BYTES, host_available_memory_bytes,
-            plan_placement_split,
-        },
+    placement::planner::{
+        DEFAULT_VRAM_RESERVE_BYTES, HardwareBudget, ModelMemoryProfile, MoeLayerFootprint,
+        PlacementPlan, SAFE_HOST_CACHE_RESERVE_BYTES, host_available_memory_bytes,
+        plan_placement_split,
     },
 };
 
@@ -111,7 +109,7 @@ impl Network<Cuda> {
         let mem = device.memory()?;
         // The user limit already included the planner's normal reserve. Do
         // not deduct it twice when live memory is the tighter constraint.
-        let free_vram = crate::runtime::placement::window::available(
+        let free_vram = crate::placement::window::available(
             mem.free,
             options
                 .remaining_device_budget(mem.allocated)

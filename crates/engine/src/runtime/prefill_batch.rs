@@ -10,7 +10,7 @@ use crate::GenerationEvent;
 use crate::{Error, Result, StreamEvent, TurnPhase};
 
 #[cfg(feature = "cuda")]
-pub(crate) struct PrefillLane<'a, 'model> {
+pub(super) struct PrefillLane<'a, 'model> {
     pub tokens: &'a [u32],
     pub start: usize,
     pub finish: bool,
