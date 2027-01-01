@@ -5,7 +5,7 @@ pub(crate) mod pack;
 mod pack_tests;
 mod stack;
 use super::{Cuda, attention::paged::PagedKvArena, device::buffer::Buffer};
-use crate::runtime::kv::{BLOCK_TOKENS, BlockId, ROOT_HASH, chain_block_hash};
+use crate::kv::{BLOCK_TOKENS, BlockId, ROOT_HASH, chain_block_hash};
 use crate::{Error, KvPrecision, PagedKvPool, Result, ops::Heads};
 pub(crate) use lease::PageLease;
 pub(crate) use stack::Stack;

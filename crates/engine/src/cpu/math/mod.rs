@@ -6,28 +6,11 @@ pub(crate) mod portable;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod simd_ops;
 
+pub(crate) use crate::format::decode::{f32_at, half};
+
 #[inline]
 pub(crate) fn rotary_pair(angle: f32) -> (f32, f32) {
     angle.sin_cos()
-}
-
-pub(crate) fn f32_at(bytes: &[u8]) -> f32 {
-    f32::from_le_bytes(bytes.try_into().expect("four bytes per F32 value"))
-}
-
-pub(crate) fn half(bits: u16) -> f32 {
-    let sign = (u32::from(bits) & 0x8000) << 16;
-    let exponent = (u32::from(bits) >> 10) & 31;
-    let mantissa = u32::from(bits) & 1023;
-    match exponent {
-        0 if mantissa != 0 => {
-            let value = mantissa as f32 * (1.0 / 16_777_216.0);
-            f32::from_bits(sign | value.to_bits())
-        }
-        0 => f32::from_bits(sign),
-        31 => f32::from_bits(sign | 0x7f80_0000 | (mantissa << 13)),
-        _ => f32::from_bits(sign | ((exponent + 112) << 23) | (mantissa << 13)),
-    }
 }
 
 pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {

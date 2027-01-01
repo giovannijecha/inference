@@ -7,7 +7,7 @@ use crate::{
     ComputeProfile, CpuKernel, CudaCompute, Device, Error, LoadOptions, Result, Tokenizer,
     cpu::Cpu,
     format::{gguf::Gguf, loader::Checkpoint, safetensors::SafeTensors},
-    prompt::template::ChatTemplate,
+    prompt::template::{ChatTemplate, Framing},
 };
 use std::{fs, path::Path};
 
@@ -87,8 +87,7 @@ impl Loaded {
         let vocab = tokenizer.vocab_size();
         let placement = format_placement(device);
         let profile = compute_profile(device);
-        let chat_template =
-            ChatTemplate::recognize_for(super::profiles::Framing::TextThinking, &tokenizer, None);
+        let chat_template = ChatTemplate::recognize_for(Framing::TextThinking, &tokenizer, None);
         let speculation = options.speculation.unwrap_or_default();
         let (network, default_id) = match device {
             Device::Cpu(kernel) => {

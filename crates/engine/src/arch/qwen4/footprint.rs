@@ -3,11 +3,9 @@
 
 use super::config::{Config, LayerKind};
 use crate::{
+    execution::workspace::stable_tile_capacity,
+    kv::{BLOCK_TOKENS, KvPrecision, SparseKvTier},
     ops::Heads,
-    runtime::{
-        kv::{BLOCK_TOKENS, KvPrecision, SparseKvTier},
-        workspace::stable_tile_capacity,
-    },
 };
 
 /// Fixed VRAM staging blocks matching `cuda::attention::tiered_sparse::TIERED_STAGING_BLOCKS`.

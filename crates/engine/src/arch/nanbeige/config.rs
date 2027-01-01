@@ -2,7 +2,7 @@
 
 use crate::{
     Error, Result,
-    arch::looped::LoopSpec,
+    execution::looped::LoopSpec,
     format::{gguf::Gguf, limits::MAX_CONTEXT_TOKENS},
     ops::Heads,
 };

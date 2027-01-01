@@ -12,13 +12,11 @@ use crate::{
     ComputeProfile, CudaCompute, LoadOptions,
     cpu::attention::sparse_indexer::SparseIndexConfig,
     cuda::{kv, moe::cache::LayerExpertSpec},
+    kv::{KvPrecision, SparseKvTier},
     ops::{Heads, WeightType},
-    runtime::{
-        kv::{KvPrecision, SparseKvTier},
-        placement::{
-            planner::{PlacementPlan, SAFE_HOST_CACHE_RESERVE_BYTES},
-            window::{self, DRIVER_HEADROOM},
-        },
+    placement::{
+        planner::{PlacementPlan, SAFE_HOST_CACHE_RESERVE_BYTES},
+        window::{self, DRIVER_HEADROOM},
     },
 };
 

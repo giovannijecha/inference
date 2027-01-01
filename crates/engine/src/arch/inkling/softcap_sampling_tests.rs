@@ -6,9 +6,10 @@ use super::test_fixtures::build_synthetic_inkling_gguf;
 use crate::{
     CudaCompute, DecodeMode, LoadOptions, SamplingOptions,
     cuda::Cuda,
+    execution::CudaOut,
+    execution::sampling::Sampler,
     format::gguf::Gguf,
     ops::{Ops, WeightType},
-    runtime::{execution::CudaOut, sampling::Sampler},
 };
 use std::{
     fs,

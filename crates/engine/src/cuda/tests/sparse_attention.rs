@@ -12,8 +12,8 @@ use crate::{
         paged::{PagedDecodeArgs, PagedGateMode, PagedKvArena},
         sparse_indexer::{CudaSparseIndexerCache, PagedSparseAttnArgs, SparseSelectScratch},
     },
+    kv::{BLOCK_TOKENS, KvPrecision},
     ops::{Heads, Ops},
-    runtime::kv::{BLOCK_TOKENS, KvPrecision},
 };
 
 fn download_u32(buf: &crate::cuda::device::buffer::Buffer, len: usize) -> Vec<u32> {

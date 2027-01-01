@@ -12,9 +12,9 @@ use super::{
 use crate::{
     CudaCompute, DecodeMode, DecodeStep, Device, KvPrecision, LoadOptions, Model, SamplingOptions,
     cuda::{Cuda, moe::situ_kernels::set_inject_invalid_route_layer},
+    execution::CudaOut,
     format::gguf::Gguf,
     ops::Ops,
-    runtime::execution::CudaOut,
     test_support::FileFixture,
 };
 
@@ -406,7 +406,7 @@ fn f3_invalid_route_fails_explicitly_and_poisons_only_affected_session() {
         set_inject_invalid_route_layer(Some(target_layer));
         let res = match mode {
             "greedy" => {
-                let mut smp = crate::runtime::sampling::Sampler::new(
+                let mut smp = crate::execution::sampling::Sampler::new(
                     SamplingOptions::default(),
                     net.config.vocab,
                 )
@@ -414,7 +414,7 @@ fn f3_invalid_route_fails_explicitly_and_poisons_only_affected_session() {
                 s.select(&[7], &mut smp).map(|_| ())
             }
             "sampled" => {
-                let mut smp = crate::runtime::sampling::Sampler::new(
+                let mut smp = crate::execution::sampling::Sampler::new(
                     SamplingOptions {
                         temperature: 0.8,
                         top_k: 4,

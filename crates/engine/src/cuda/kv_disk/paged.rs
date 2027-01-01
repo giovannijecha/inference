@@ -6,7 +6,7 @@ use super::{
 use crate::{
     ComputeProfile, Error, Result,
     cuda::attention::paged::PagedKvArena,
-    runtime::kv::{
+    kv::{
         BLOCK_TOKENS, KvPrecision,
         disk_cache_format::{CheckpointRecord, DiskPrefixKey, KvSliceEntry, KvSliceSpec},
         disk_cache_io::{BulkExtentWriter, VerifiedExtentReader},

@@ -15,8 +15,8 @@ use crate::{
         device::{buffer::Buffer, context::Context},
         moe::transfer::PinnedBuffer,
     },
+    kv::{BLOCK_TOKENS, KvPrecision},
     ops::Heads,
-    runtime::kv::{BLOCK_TOKENS, KvPrecision},
 };
 
 const CU_EVENT_DISABLE_TIMING: u32 = 2;

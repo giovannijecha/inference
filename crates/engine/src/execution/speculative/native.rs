@@ -5,7 +5,7 @@ use super::{
     rejection::sample_from_dist,
     verify::{self, DraftChoice},
 };
-use crate::{Result, Tokenizer, runtime::sampling::Sampler};
+use crate::{Result, Tokenizer, execution::sampling::Sampler};
 use std::time::Instant;
 
 pub(crate) enum Prediction<'a> {

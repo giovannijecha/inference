@@ -11,7 +11,7 @@ use std::{
 use super::config::PleConfig;
 use crate::{
     Error, Result,
-    cpu::{math::f32_at, projection::iq::dequantize_iq4_nl_row},
+    format::decode::{f32_at, iq::dequantize_iq4_nl_row},
     format::gguf::lazy::LazyTensor,
     ops::WeightType,
 };

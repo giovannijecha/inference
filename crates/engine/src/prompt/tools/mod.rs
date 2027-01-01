@@ -7,7 +7,7 @@ mod messages;
 mod parse;
 pub use parse::parse_assistant_output;
 
-use crate::{Error, Model, Result};
+use crate::{Error, Result};
 
 const IM_START: &str = "<|im_start|>";
 const IM_END: &str = "<|im_end|>";
@@ -73,24 +73,9 @@ pub struct ParsedAssistantOutput {
     pub tool_calls: Vec<ToolCall>,
 }
 
-/// Formats an OpenAI-style message list (including optional tools and
-/// `tool_choice`) into exact model token IDs using the loaded model's verified
-/// ChatML or Messages framing.
-pub fn format_chat_prompt(
-    model: &Model,
-    messages: &[ChatMessage],
-    tools: &[ToolDefinition],
-    tool_choice: &ToolChoice,
-    enable_thinking: bool,
-) -> Result<Vec<u32>> {
-    Ok(format_chat_prompt_with_prefix(model, messages, tools, tool_choice, enable_thinking)?.0)
-}
-
-/// Same as `format_chat_prompt`, also returning the token index right before
-/// the final user/tool turn (exact shared system+tools+history prefix boundary
-/// for Radix prefix-cache checkpointing).
-pub fn format_chat_prompt_with_prefix(
-    model: &Model,
+pub(crate) fn format_chat_prompt_with_prefix(
+    tokenizer: &crate::Tokenizer,
+    template: Option<&super::template::ChatTemplate>,
     messages: &[ChatMessage],
     tools: &[ToolDefinition],
     tool_choice: &ToolChoice,
@@ -99,7 +84,6 @@ pub fn format_chat_prompt_with_prefix(
     if messages.is_empty() {
         return Err(Error::invalid("chat messages must not be empty"));
     }
-    let tokenizer = model.tokenizer();
     if let Some(ctrl) = messages::MessageControls::from_tokenizer(tokenizer) {
         return messages::format_message_prompt(
             tokenizer,
@@ -219,7 +203,7 @@ pub fn format_chat_prompt_with_prefix(
 
     // Generation prefix
     ids.push(im_start);
-    if model.chat_template().is_ok_and(|t| t.literal_thinking()) {
+    if template.is_some_and(|t| t.literal_thinking()) {
         let prefix = if enable_thinking {
             "assistant\n<think>\n"
         } else {

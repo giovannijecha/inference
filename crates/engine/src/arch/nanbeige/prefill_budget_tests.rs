@@ -8,7 +8,8 @@ use super::{
 use crate::{
     CudaCompute, DecodeMode, KvPrecision, LoadOptions,
     cuda::{Cuda, cohort::Packed, device::buffer::fail_alloc_after_for_test},
-    runtime::{execution::CudaOut, kv::BLOCK_TOKENS},
+    execution::CudaOut,
+    kv::BLOCK_TOKENS,
 };
 
 fn kv_block_bytes(cfg: &super::Config, precision: KvPrecision) -> usize {

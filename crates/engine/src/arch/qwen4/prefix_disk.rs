@@ -14,13 +14,13 @@ use crate::{
             read_paged_arena_slice, write_paged_arena,
         },
     },
-    ops::Ops,
-    runtime::kv::{
+    kv::{
         BLOCK_TOKENS, SparseKvTier,
         disk_cache_format::{CheckpointRecord, DiskPrefixKey, KvSliceEntry, KvSliceSpec},
         disk_cache_io::{BulkExtentWriter, VerifiedExtentReader},
         disk_prefix::DiskPrefixState,
     },
+    ops::Ops,
 };
 
 const TAG_TIERED_KV: u32 = 30;
@@ -41,7 +41,7 @@ impl Network<Cuda> {
             SparseKvTier::PinnedHost | SparseKvTier::SsdBacked => 100,
         };
         let mtp_off = if has_mtp { 200 } else { 0 };
-        let mut namespace = crate::runtime::kv::sha256::Sha256::new();
+        let mut namespace = crate::kv::sha256::Sha256::new();
         namespace.update(&fingerprint);
         namespace.update(&self.cuda_meta.execution_key);
         disk_key(

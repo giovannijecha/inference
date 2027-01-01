@@ -8,7 +8,7 @@ use super::{
 use crate::{
     CudaCompute, DecodeMode, KvPrecision, LoadOptions,
     cuda::{Cuda, cohort::BatchGraphKey},
-    runtime::execution::CudaOut,
+    execution::CudaOut,
 };
 
 #[test]

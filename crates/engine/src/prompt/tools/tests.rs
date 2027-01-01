@@ -71,7 +71,7 @@ fn parses_message_thinking_text_and_tool_calls() {
 #[test]
 fn formats_message_chat_prompt_with_tools_and_effort() {
     use crate::Tokenizer;
-    use crate::prompt::template::ChatTemplate;
+    use crate::prompt::template::{ChatTemplate, Framing};
     let mut tokens: Vec<String> = (0..256)
         .map(|b| {
             let cp = match b {
@@ -102,9 +102,7 @@ fn formats_message_chat_prompt_with_tools_and_effort() {
     }
     let eos = (tokens.len() - 1) as u32;
     let tok = Tokenizer::new(tokens, types, vec![], eos).unwrap();
-    assert!(
-        ChatTemplate::recognize_for(crate::arch::profiles::Framing::Messages, &tok, None).is_some()
-    );
+    assert!(ChatTemplate::recognize_for(Framing::Messages, &tok, None).is_some());
 
     let ctrl = messages::MessageControls::from_tokenizer(&tok).unwrap();
     let tools = vec![ToolDefinition {
@@ -135,7 +133,7 @@ fn formats_message_chat_prompt_with_tools_and_effort() {
         },
     ];
     let (ids, boundary) =
-        messages::format_message_prompt(&tok, &ctrl, &messages, &tools, &ToolChoice::Auto, false)
+        format_chat_prompt_with_prefix(&tok, None, &messages, &tools, &ToolChoice::Auto, false)
             .unwrap();
     assert!(boundary > 0 && boundary < ids.len());
     assert_eq!(ids[0], ctrl.msg_system);

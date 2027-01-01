@@ -5,8 +5,8 @@ use super::*;
 use crate::{
     CudaCompute,
     cuda::Cuda,
+    kv::KvPrecision,
     ops::{Heads, Ops},
-    runtime::kv::KvPrecision,
 };
 
 fn det(seed: u64, n: usize, scale: f32) -> Vec<f32> {

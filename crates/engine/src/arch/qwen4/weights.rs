@@ -13,8 +13,8 @@ use crate::{
     Result,
     cpu::{Cpu, Matrix as CpuMatrix},
     format::gguf::Gguf,
+    kv::{KvPrecision, SparseKvTier},
     ops::{Ops, WeightType},
-    runtime::kv::{KvPrecision, SparseKvTier},
 };
 
 #[cfg(feature = "cuda")]

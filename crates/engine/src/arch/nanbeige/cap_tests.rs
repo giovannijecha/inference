@@ -6,10 +6,8 @@ use super::{
     workspace::{CudaScratch, INITIAL_SCRATCH_CAP},
 };
 use crate::{
-    CudaCompute, DecodeMode, KvPrecision, LoadOptions,
-    cuda::Cuda,
-    ops::Ops,
-    runtime::{execution::CudaOut, kv::BLOCK_TOKENS},
+    CudaCompute, DecodeMode, KvPrecision, LoadOptions, cuda::Cuda, execution::CudaOut,
+    kv::BLOCK_TOKENS, ops::Ops,
 };
 
 fn kv_block_bytes(cfg: &super::Config, precision: KvPrecision) -> usize {
@@ -123,7 +121,7 @@ fn nanbeige_resident_cap_bounds_pool_workspace_prefill_decode_and_reuse() {
     let m_pre = net.device.memory().unwrap();
     assert_eq!(m_pre.allocated, cap);
     assert_eq!(m_pre.peak_allocated, cap);
-    assert!(m_pre.free >= crate::runtime::placement::window::DRIVER_HEADROOM);
+    assert!(m_pre.free >= crate::placement::window::DRIVER_HEADROOM);
 
     // Second workspace needs another block_table_dev (+16 B > cap): refused with 0 B leak.
     assert!(net.workspace(64).is_err());

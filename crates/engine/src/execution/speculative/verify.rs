@@ -1,7 +1,7 @@
 //! Shared draft decisions, acceptance, and pending-token accounting.
 
 use super::{adaptive::AdaptiveSpeculator, rejection::verify_draft_token};
-use crate::{Result, runtime::sampling::Sampler};
+use crate::{Result, execution::sampling::Sampler};
 use std::collections::VecDeque;
 
 pub(crate) enum DraftChoice {
@@ -98,7 +98,7 @@ impl Acceptance {
             let greedy = sampler.is_greedy();
             let id = score(drafts.len(), host, greedy)?;
             if greedy {
-                Ok(id.unwrap_or_else(|| crate::runtime::sampling::argmax(host)))
+                Ok(id.unwrap_or_else(|| crate::ops::argmax(host)))
             } else {
                 sampler.sample(host)
             }
@@ -151,7 +151,7 @@ pub(crate) fn verify(
     let greedy = sampler.is_greedy();
     for (i, &candidate) in drafts.iter().enumerate() {
         let id = score(i, host, greedy)?;
-        let target = greedy.then(|| id.unwrap_or_else(|| crate::runtime::sampling::argmax(host)));
+        let target = greedy.then(|| id.unwrap_or_else(|| crate::ops::argmax(host)));
         let point_mass = [(candidate, 1.)];
         let proposal = match distributions {
             Some(rows) => rows.get(i).map(Vec::as_slice).unwrap_or_default(),

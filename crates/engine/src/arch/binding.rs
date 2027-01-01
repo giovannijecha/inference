@@ -26,7 +26,7 @@ macro_rules! bind {
             }
         }
         impl Forward<'_> {
-            pub(crate) fn execute(&mut self, request: crate::runtime::execution::Request<'_>) -> Result<Option<u32>> {
+            pub(crate) fn execute(&mut self, request: crate::execution::Request<'_>) -> Result<Option<u32>> {
                 match self {
                     $($(#[$attr])* Self::$variant(net, work) =>
                         net.execute(request, work.as_deref_mut().expect("live workspace")),)+
@@ -140,8 +140,8 @@ impl Forward<'_> {
     pub(crate) fn disk_checkpoint(
         &self,
         pos: usize,
-    ) -> Result<Option<crate::runtime::kv::disk_cache_format::CheckpointRecord>> {
-        use crate::runtime::kv::disk_cache_format::CheckpointRecord;
+    ) -> Result<Option<crate::kv::disk_cache_format::CheckpointRecord>> {
+        use crate::kv::disk_cache_format::CheckpointRecord;
         match self {
             Self::Qwen4Cuda(net, work) => {
                 net.capture_disk_checkpoint(work.as_deref().expect("live"), pos)
@@ -166,7 +166,7 @@ impl Forward<'_> {
 impl Forward<'_> {
     pub(crate) fn with_disk_state<T: Default>(
         &mut self,
-        run: impl FnOnce(&mut dyn crate::runtime::kv::disk_prefix::DiskPrefixState) -> Result<T>,
+        run: impl FnOnce(&mut dyn crate::kv::disk_prefix::DiskPrefixState) -> Result<T>,
     ) -> Result<T> {
         use crate::ops::Ops;
         macro_rules! visit {

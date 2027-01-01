@@ -1243,7 +1243,7 @@ Key improvements landed in this cycle:
   post-response flush): eliminates synchronous SSD writes from cold TTFT and
   concurrent decode across all four models (`0` disk errors, exact greedy parity
   after process restart).
-- **Cost-aware hysteretic `AdaptiveSpeculator`** (`runtime/speculative/`):
+- **Cost-aware hysteretic `AdaptiveSpeculator`** (now in `execution/speculative/`):
   calibrates steady-state plain decode speed, gates n-gram and MTP drafts
   against realized speedup and verify cost with exponential backoff, eliminating
   default-mode latency spikes on looped dense models (`Nanbeige` `4K`/`32K`).

@@ -3,9 +3,10 @@
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod avx2_packed;
 pub(crate) mod encoded;
-pub(crate) mod iq;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod iq_simd;
+#[cfg(test)]
+mod iq_tests;
 pub(crate) mod nvfp4;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod packed;

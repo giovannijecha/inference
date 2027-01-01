@@ -11,7 +11,7 @@ use crate::{
 impl Network<Cpu> {
     pub(crate) fn execute(
         &self,
-        request: crate::runtime::execution::Request<'_>,
+        request: crate::execution::Request<'_>,
         work: &mut CpuWorkspace,
     ) -> Result<Option<u32>> {
         self.evaluate(request.tokens, request.start, work, request.host())?;
@@ -28,9 +28,7 @@ impl Network<Cpu> {
         let d = &self.device;
         let _guard = d.enter()?;
         let tile = d.tile_size(work.context);
-        for (batch, chunk) in
-            crate::runtime::execution::tiles(tokens, start, tile.capacity, tile.partial)
-        {
+        for (batch, chunk) in crate::execution::tiles(tokens, start, tile.capacity, tile.partial) {
             let count = batch.count;
             let pos = batch.start;
             d.prepare_batch(batch, chunk, &mut work.ids)?;
@@ -47,7 +45,7 @@ impl Network<Cpu> {
             )?;
             d.rotations(&self.rotations, seq, &mut work.rotations)?;
 
-            for (step, layer) in crate::runtime::execution::layers(&cfg.loop_spec, &self.layers) {
+            for (step, layer) in crate::execution::layers(&cfg.loop_spec, &self.layers) {
                 d.norm(
                     &work.hidden,
                     0..count,

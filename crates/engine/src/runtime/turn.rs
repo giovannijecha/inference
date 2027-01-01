@@ -5,7 +5,9 @@
 use crate::{
     Conversation, DecodeMode, DecodeStep, Error, Generation, GenerationEvent, GenerationOptions,
     JsonConstraint, Model, Result, Session, StopReason, StreamEvent, TurnPhase,
-    runtime::{generation::prepare, kv::BLOCK_TOKENS, sampling::Sampler, stream::Utf8Stream},
+    execution::sampling::Sampler,
+    kv::BLOCK_TOKENS,
+    runtime::{generation::prepare, stream::Utf8Stream},
 };
 
 /// Resumable constrained generation turn supporting chunked prefill, automatic

@@ -1,16 +1,7 @@
 //! Checked, independent-sequence decode. Invalid inputs never advance a lane.
 
-use super::{Model, Output, Session};
-use crate::{Error, Result, runtime::sampling::argmax};
-
-/// A decode lane may request on-device greedy selection, on-device sampling,
-/// or full F32 logits.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum DecodeMode {
-    Greedy,
-    Sampled(crate::SamplingOptions, f64),
-    Logits,
-}
+use super::{DecodeMode, Model, Output, Session};
+use crate::{Error, Result, ops::argmax};
 
 /// One next-token evaluation in an independent session. Results are exposed
 /// only after the entire checked operation completes.

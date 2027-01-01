@@ -1,14 +1,14 @@
 use super::{Config, Network, weights::LayerWeights};
 use crate::{
     CpuKernel, LoadOptions,
-    arch::looped::LoopSpec,
     cpu::Cpu,
+    execution::looped::LoopSpec,
     ops::{Heads, WeightType},
 };
 
 #[cfg(feature = "cuda")]
 use {
-    crate::runtime::execution::CudaOut,
+    crate::execution::CudaOut,
     crate::{CudaCompute, DecodeMode, KvPrecision, cuda::Cuda},
 };
 

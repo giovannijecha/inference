@@ -321,7 +321,7 @@ pub(crate) fn decode_to_f32(dtype: SafeDtype, bytes: &[u8]) -> Result<Vec<f32>> 
             .collect()),
         SafeDtype::F16 => Ok(bytes
             .chunks_exact(2)
-            .map(|c| crate::cpu::f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .map(|c| crate::format::decode::half(u16::from_le_bytes([c[0], c[1]])))
             .collect()),
     }
 }

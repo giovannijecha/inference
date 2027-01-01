@@ -4,10 +4,11 @@
 use super::workspace::{CudaScratch, INITIAL_SCRATCH_CAP};
 use crate::{
     CudaCompute, KvPrecision, LoadOptions,
-    arch::looped::LoopSpec,
     cuda::{Cuda, device::buffer::fail_alloc_after_for_test},
+    execution::CudaOut,
+    execution::looped::LoopSpec,
+    kv::BLOCK_TOKENS,
     ops::{Heads, Ops, WeightType},
-    runtime::{execution::CudaOut, kv::BLOCK_TOKENS},
 };
 
 fn kv_block_bytes(cfg: &super::Config, precision: KvPrecision) -> usize {

@@ -8,8 +8,8 @@ use std::{
 };
 
 use crate::{
-    Error, Result, cpu,
-    format::{gguf::GgufTensor, weights::WeightType},
+    Error, Result,
+    format::{decode, gguf::GgufTensor, weights::WeightType},
 };
 
 /// A validated, read-only handle to a rank-2 or rank-3 GGUF tensor on disk.
@@ -287,7 +287,7 @@ impl LazyTensor {
             return Err(Error::invalid("lazy tensor f32 output width mismatch"));
         }
         self.read_row_bytes(row, scratch)?;
-        decode_row(self.kind, scratch, dst);
+        decode::read_row(self.kind, scratch, dst);
         Ok(())
     }
 
@@ -319,25 +319,6 @@ impl LazyTensor {
             .checked_add(rel)
             .ok_or_else(|| Error::invalid("lazy expert file offset overflow"))?;
         read_exact_at(&self.file, at, dst)
-    }
-}
-
-fn decode_row(kind: WeightType, raw: &[u8], dst: &mut [f32]) {
-    match kind {
-        WeightType::F32 => {
-            for (d, b) in dst.iter_mut().zip(raw.chunks_exact(4)) {
-                *d = cpu::f32_at(b);
-            }
-        }
-        WeightType::Q8_0 => {
-            for (vals, blk) in dst.chunks_exact_mut(32).zip(raw.chunks_exact(34)) {
-                let scale = crate::cpu::math::half(u16::from_le_bytes([blk[0], blk[1]]));
-                for (d, &w) in vals.iter_mut().zip(&blk[2..]) {
-                    *d = scale * f32::from(w as i8);
-                }
-            }
-        }
-        other => cpu::read_encoded_row(other, raw, dst),
     }
 }
 

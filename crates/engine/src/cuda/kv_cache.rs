@@ -8,8 +8,8 @@
 use crate::{
     Result,
     cuda::{Cuda, device::buffer::Buffer},
+    kv::{BLOCK_TOKENS, PagedKvPool, PrefixCacheStats},
     ops::Ops,
-    runtime::kv::{BLOCK_TOKENS, PagedKvPool, PrefixCacheStats},
 };
 
 struct FullKvLayer {

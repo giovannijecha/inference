@@ -10,8 +10,9 @@ use super::{
 use crate::{
     CudaCompute, KvPrecision, LoadOptions,
     cuda::{Cuda, device::buffer::fail_alloc_after_for_test},
+    execution::CudaOut,
+    kv::BLOCK_TOKENS,
     ops::Ops,
-    runtime::{execution::CudaOut, kv::BLOCK_TOKENS},
 };
 use std::{
     sync::{

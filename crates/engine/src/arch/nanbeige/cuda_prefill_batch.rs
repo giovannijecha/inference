@@ -12,8 +12,9 @@ use crate::{
         attention::paged::{PagedGateMode, PagedPrefillArgs},
         device::buffer::Buffer,
     },
+    execution::CudaOut,
+    kv::BLOCK_TOKENS,
     ops::{Batch, DeviceBackend, Ops},
-    runtime::{execution::CudaOut, kv::BLOCK_TOKENS},
 };
 
 impl Network<Cuda> {
@@ -48,7 +49,7 @@ impl Network<Cuda> {
             .lock()
             .map_err(|_| Error::invalid("nanbeige pool lock"))?;
         let qw = cfg.heads.query_width();
-        for (step, layer) in crate::runtime::execution::layers(&cfg.loop_spec, &self.layers) {
+        for (step, layer) in crate::execution::layers(&cfg.loop_spec, &self.layers) {
             let arena = &mut pool.arenas[step.logical_layer];
             d.norm(
                 &scratch.hidden,
@@ -257,7 +258,7 @@ impl Network<Cuda> {
                         &batch.tokens[lane_offsets[lane]..lane_offsets[lane] + batch.lengths[lane]];
                     let mut last_count = 0usize;
                     for (b, chunk) in
-                        crate::runtime::execution::tiles(lane_toks, batch.starts[lane], tile, true)
+                        crate::execution::tiles(lane_toks, batch.starts[lane], tile, true)
                     {
                         self.run_cuda_chunk(chunk, b.start, batch.works[lane], scratch)?;
                         last_count = b.count;

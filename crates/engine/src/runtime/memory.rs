@@ -1,35 +1,7 @@
 //! Conservative reservation sizes for a bounded local scheduler.
 
 use super::Model;
-use crate::{Error, Result};
-
-/// Bytes reserved for workspaces, excluding immutable loaded model weights.
-/// Device allocations and host-side state have separate accounting.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct WorkspaceMemory {
-    pub host: usize,
-    pub device: usize,
-}
-
-impl WorkspaceMemory {
-    pub fn total(self) -> usize {
-        self.host.saturating_add(self.device)
-    }
-
-    pub fn plus(self, other: Self) -> Self {
-        Self {
-            host: self.host.saturating_add(other.host),
-            device: self.device.saturating_add(other.device),
-        }
-    }
-
-    pub fn checked_sub(self, other: Self) -> Option<Self> {
-        Some(Self {
-            host: self.host.checked_sub(other.host)?,
-            device: self.device.checked_sub(other.device)?,
-        })
-    }
-}
+use crate::{Error, Result, WorkspaceMemory};
 
 impl Model {
     /// Conservative upper bound on one session's state and maximum native

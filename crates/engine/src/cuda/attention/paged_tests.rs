@@ -5,9 +5,9 @@ use super::*;
 use crate::{
     CudaCompute,
     cpu::{Cpu, CpuKernel},
+    kv::KvPrecision,
     ops::{DeltaNet, DeviceBackend},
     ops::{Heads, Ops},
-    runtime::kv::KvPrecision,
 };
 
 pub(super) fn det_vec(seed: u64, len: usize, scale: f32) -> Vec<f32> {

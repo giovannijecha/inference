@@ -4,14 +4,12 @@ use super::ple::PleTokenHistory;
 use super::{mtp::MtpWeights, ops::Qwen4Ops, weights::Network, workspace::Workspace};
 use crate::{
     Error, Result,
+    execution::sampling::Sampler,
+    execution::speculative::native::{Head, Prediction, StepStats},
     ops::Batch,
-    runtime::{
-        sampling::Sampler,
-        speculative::native::{Head, Prediction, StepStats},
-    },
 };
 pub(super) fn report(
-    progress: &crate::runtime::speculative::progress::Progress,
+    progress: &crate::execution::speculative::progress::Progress,
     embedding_ns: u64,
 ) {
     let timings = &progress.total;
@@ -56,7 +54,7 @@ where
             if ms.draft_logits.iter().any(|x| !x.is_finite()) {
                 return Err(Error::invalid("non-finite Qwen4 MTP draft logits"));
             }
-            Ok(Some(crate::runtime::sampling::argmax(&ms.draft_logits)))
+            Ok(Some(crate::ops::argmax(&ms.draft_logits)))
         } else {
             self.device
                 .read_logits(&work.logits, &mut ms.draft_logits)?;
@@ -182,7 +180,7 @@ where
     ) -> Result<u32> {
         if sampler.is_greedy() {
             let id = self.evaluate(tokens, position, work, Some(host), true)?;
-            Ok(id.unwrap_or_else(|| crate::runtime::sampling::argmax(host)))
+            Ok(id.unwrap_or_else(|| crate::ops::argmax(host)))
         } else {
             let draw = sampler.draw_unit();
             let id =

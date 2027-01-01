@@ -13,7 +13,7 @@ use crate::{Error, Result, cpu::Cpu, ops::Ops};
 impl Network<Cpu> {
     pub(crate) fn execute(
         &self,
-        request: crate::runtime::execution::Request<'_>,
+        request: crate::execution::Request<'_>,
         work: &mut CpuWorkspace,
     ) -> Result<Option<u32>> {
         self.forward(request.tokens, work, request.logits)?;
@@ -60,7 +60,7 @@ impl Network<Cpu> {
             let mut prev_pass: Option<Vec<Vec<f32>>> = None;
             let prelude_len = cfg.prelude_banks();
 
-            for (sched, layer) in crate::runtime::execution::layers(&cfg.loop_spec, &self.layers) {
+            for (sched, layer) in crate::execution::layers(&cfg.loop_spec, &self.layers) {
                 let logical = sched.logical_layer;
                 let phys = sched.physical_layer;
                 if sched.loop_pass.is_some_and(|p| p > 0) && phys == cfg.loop_spec.start() {

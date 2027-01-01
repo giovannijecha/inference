@@ -150,7 +150,7 @@ where
         }
         let has_mtp = self.mtp.is_some() && self.mtp_draft_depth > 0;
         let base_tile = self.device.tile_size(context).capacity;
-        let tile = crate::runtime::workspace::stable_tile_capacity(
+        let tile = crate::execution::workspace::stable_tile_capacity(
             context,
             base_tile,
             self.device.supports_cuda_graphs(),

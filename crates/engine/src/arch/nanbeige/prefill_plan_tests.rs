@@ -13,8 +13,9 @@ use super::{
 use crate::{
     CudaCompute, DecodeMode, Error, KvPrecision, LoadOptions,
     cuda::{Cuda, cohort::Packed},
+    execution::CudaOut,
+    kv::BLOCK_TOKENS,
     ops::{Ops, WeightType},
-    runtime::{execution::CudaOut, kv::BLOCK_TOKENS},
 };
 use std::sync::{Arc, Barrier};
 

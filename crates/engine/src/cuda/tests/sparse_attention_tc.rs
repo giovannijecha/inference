@@ -10,8 +10,8 @@ use crate::{
         paged::PagedKvArena,
         sparse_indexer::{CudaSparseIndexerCache, PagedSparseAttnArgs, SparseSelectScratch},
     },
+    kv::{BLOCK_TOKENS, KvPrecision},
     ops::{Heads, Ops},
-    runtime::kv::{BLOCK_TOKENS, KvPrecision},
 };
 
 #[test]

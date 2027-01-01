@@ -10,11 +10,9 @@ use super::{
 };
 use crate::{
     CudaCompute, Device, GenerationOptions, LoadOptions, Model, SamplingOptions, SpeculationMode,
-    runtime::{
-        kv::{KvPrecision, SparseKvTier},
-        placement::{planner::PlacementPlan, window::DRIVER_HEADROOM},
-        sampling::Sampler,
-    },
+    execution::sampling::Sampler,
+    kv::{KvPrecision, SparseKvTier},
+    placement::{planner::PlacementPlan, window::DRIVER_HEADROOM},
 };
 
 #[test]
@@ -189,10 +187,10 @@ fn cuda_qwen4_policy_end_to_end_routes_status_setter_and_ssd_cache() {
     // Direct Session::step matches generate_ids.
     let mut s_step = m_imp.session(64).expect("direct step session");
     assert_eq!(s_step.draft_counts(), None);
-    let mut next = crate::runtime::sampling::argmax(s_step.prefill(&prompt).expect("prefill"));
+    let mut next = crate::ops::argmax(s_step.prefill(&prompt).expect("prefill"));
     let mut step_toks = vec![next];
     for _ in 1..6 {
-        next = crate::runtime::sampling::argmax(s_step.step(next).expect("step"));
+        next = crate::ops::argmax(s_step.step(next).expect("step"));
         step_toks.push(next);
     }
     assert_eq!(step_toks, gen_imp.tokens);

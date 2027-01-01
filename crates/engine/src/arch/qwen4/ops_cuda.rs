@@ -18,8 +18,8 @@ use crate::{
         },
         device::buffer::Buffer,
     },
+    kv::{KvPrecision, SparseKvTier},
     ops::{Heads, Ops},
-    runtime::kv::{KvPrecision, SparseKvTier},
 };
 
 impl Qwen4Ops for Cuda {

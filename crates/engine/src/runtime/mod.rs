@@ -1,39 +1,35 @@
 //! Local model loading and checked, incremental execution sessions.
 
+mod adaptive_session;
 mod batch;
+mod cohort;
 mod conversation;
+pub(crate) mod hardware;
+mod speculation;
 pub use conversation::{Conversation, TurnPhase};
 mod disk_prefix;
-pub(crate) mod execution;
 pub mod file_hash;
 #[cfg(all(test, target_os = "linux"))]
 mod file_hash_linux_tests;
 #[cfg(test)]
 mod file_hash_tests;
 pub mod generation;
-pub mod kv;
 mod load;
 mod memory;
-pub(crate) mod page_cache;
-pub(crate) mod placement;
-pub(crate) mod prefill_batch;
-pub mod sampling;
+mod prefill_batch;
 mod session;
-pub(crate) mod speculative;
 pub(crate) mod stream;
 mod turn;
-pub(crate) mod workspace;
-pub use batch::{DecodeMode, DecodeStep};
-pub use kv::{DiskCacheStats, KvPrecision, PagedKvPool, PrefixCacheStats};
-pub use load::LoadOptions;
-pub use memory::WorkspaceMemory;
+pub use batch::DecodeStep;
 pub use session::Session;
-pub use speculative::SpeculationMode;
 pub use turn::{BatchLane, ConstrainedTurn};
 
 use crate::{
-    ComputeProfile, DeviceMemory, Error, Result, Tokenizer,
+    ComputeProfile, DecodeMode, DeviceMemory, DiskCacheStats, Error, LoadOptions, PrefixCacheStats,
+    Result, SpeculationMode, Tokenizer,
     arch::{Forward, Network},
+    execution::{self, Output, speculative},
+    kv, page_cache,
     prompt::template::ChatTemplate,
 };
 
@@ -153,7 +149,6 @@ impl Model {
     }
 }
 
-use execution::Output;
 impl Drop for Session<'_> {
     fn drop(&mut self) {
         if let Ok(mut pool) = self.model.logits_pool.lock()

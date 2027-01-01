@@ -4,7 +4,7 @@
 use std::fs::File;
 
 #[cfg(all(test, target_os = "linux"))]
-pub(super) use crate::runtime::page_cache::os_page_size;
+pub(super) use crate::page_cache::os_page_size;
 
 /// One validated, strictly page-aligned interior range to advise on a single shard.
 #[cfg(any(target_os = "linux", test))]
@@ -132,7 +132,7 @@ pub(super) fn advise_dontneed_ranges(
 ) -> AdviceStats {
     #[cfg(target_os = "linux")]
     {
-        use crate::runtime::page_cache;
+        use crate::page_cache;
 
         let Some(page_size) = page_cache::os_page_size() else {
             return AdviceStats::default();

@@ -4,7 +4,7 @@
 use super::{DiskPrefixState, RestoreOutcome, restore, save};
 use crate::{
     ComputeProfile, Error, Result,
-    runtime::kv::{
+    kv::{
         BLOCK_TOKENS,
         disk_cache::{DiskCacheConfig, DiskPrefixCache},
         disk_cache_format::{CheckpointRecord, DiskPrefixKey, KvSliceEntry, KvSliceSpec},

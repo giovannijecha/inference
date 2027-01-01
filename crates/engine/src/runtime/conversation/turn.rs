@@ -4,8 +4,8 @@ use super::Conversation;
 use crate::{
     DecodeStep, Error, Generation, GenerationEvent, Model, Result, StopReason, StreamEvent,
     Tokenizer,
+    execution::sampling::Sampler,
     runtime::generation::{TokenCursor, stream_event},
-    runtime::sampling::Sampler,
     runtime::stream::Utf8Stream,
 };
 

@@ -13,7 +13,7 @@ use crate::{
         device::buffer::Buffer,
     },
     ops::{Heads, Ops},
-    runtime::placement::window,
+    placement::window,
 };
 
 fn inkling_heads() -> Heads {

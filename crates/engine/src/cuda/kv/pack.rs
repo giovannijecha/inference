@@ -11,8 +11,8 @@ use crate::{
         attention::paged::{PagedKvArena, PagedKvStorage},
         device::{buffer::Buffer, dispatch::require},
     },
+    kv::{BLOCK_TOKENS, KvPrecision},
     ops::Heads,
-    runtime::kv::{BLOCK_TOKENS, KvPrecision},
 };
 
 /// Byte alignment for every plane view inside a grouped KV backing slab.

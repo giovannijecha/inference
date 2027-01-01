@@ -18,7 +18,7 @@ use crate::{
         attention::paged::PagedKvArena,
         kv_disk::{PageLayout, Paged},
     },
-    runtime::kv::{KvPrecision, disk_prefix::DiskPrefixState},
+    kv::{KvPrecision, disk_prefix::DiskPrefixState},
 };
 use std::sync::Mutex;
 impl Network<Cuda> {

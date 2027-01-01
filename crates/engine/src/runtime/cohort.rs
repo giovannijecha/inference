@@ -3,7 +3,7 @@ use super::{Forward, Network};
 use crate::{DecodeMode, DecodeStep, Error, Result};
 
 impl Network {
-    pub(crate) fn decode_cohort(
+    pub(super) fn decode_cohort(
         &self,
         steps: &mut [DecodeStep<'_, '_>],
     ) -> Result<Vec<Option<u32>>> {
@@ -101,9 +101,9 @@ impl Network {
 
 #[cfg(feature = "cuda")]
 impl Network {
-    pub(crate) fn prefill_cohort(
+    pub(super) fn prefill_cohort(
         &self,
-        lanes: Vec<crate::runtime::prefill_batch::PrefillLane<'_, '_>>,
+        lanes: Vec<super::prefill_batch::PrefillLane<'_, '_>>,
     ) -> Result<Vec<Option<u32>>> {
         let Self::NanbeigeCuda(net) = self else {
             return Err(Error::unsupported("placement has no packed prefill"));

@@ -7,14 +7,14 @@ use super::{
 };
 use crate::{
     Result,
-    arch::looped::LogicalStep,
     cuda::{
         Cuda,
         device::buffer::Buffer,
         moe::{cache::DisjointExpertCache, situ_moe::SituMoeArgs},
     },
+    execution::CudaOut,
+    execution::looped::LogicalStep,
     ops::{DeviceBackend, Ops},
-    runtime::execution::CudaOut,
 };
 
 pub(super) fn upload_u32s(buf: &Buffer, vals: &[u32]) -> Result<()> {
@@ -413,7 +413,7 @@ impl Network<Cuda> {
         let selected = dev.read_output(
             &s.logits,
             dst,
-            output == crate::runtime::execution::Output::Greedy,
+            output == crate::execution::Output::Greedy,
             output.sample(),
         )?;
         if selected.is_none() && dst.iter().any(|v| !v.is_finite()) {

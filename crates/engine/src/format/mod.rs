@@ -1,5 +1,6 @@
 //! Checkpoint container parsers, untrusted validation, memory mapping, and loaders.
 
+pub(crate) mod decode;
 pub(crate) mod gguf;
 pub(crate) mod iq_tables;
 pub(crate) mod limits;

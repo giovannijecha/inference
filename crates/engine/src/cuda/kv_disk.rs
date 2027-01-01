@@ -8,7 +8,7 @@ use crate::{
         attention::paged::{PagedKvArena, PagedKvStorage},
         device::buffer::Buffer,
     },
-    runtime::kv::{
+    kv::{
         BLOCK_TOKENS, KvPrecision,
         disk_cache_format::{DiskPrefixKey, KvSliceEntry, KvSliceSpec},
         disk_cache_io::{BulkExtentWriter, VerifiedExtentReader},

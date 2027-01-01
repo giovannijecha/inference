@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 #[cfg(test)]
-use crate::runtime::kv::BLOCK_TOKENS;
+use crate::kv::BLOCK_TOKENS;
 #[cfg(test)]
 #[path = "paged_prefill_tests.rs"]
 mod prefill_tests;
@@ -19,8 +19,8 @@ use crate::{
             dispatch::{dim, launch, require},
         },
     },
+    kv::KvPrecision,
     ops::Heads,
-    runtime::kv::KvPrecision,
 };
 
 /// Output gate mode for paged attention kernels.

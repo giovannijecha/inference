@@ -73,7 +73,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             let native = direct(&model, history, &prompt, options, args.context)?;
             (native, api)
         };
-        compare(args.mode, &native, &api)?;
+        compare(&native, &api.sample)?;
         if stage == "measure" {
             ttft_deltas.push((api.sample.ttft.as_secs_f64() - native.ttft.as_secs_f64()) * 1_000.0);
             elapsed_deltas

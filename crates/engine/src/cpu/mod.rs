@@ -18,7 +18,6 @@ pub(crate) use attention::KvCache;
 pub use device::CpuConfig;
 pub(crate) use device::{Cpu, Prepared, Projection};
 use math::half;
-pub(crate) use math::half as f16_to_f32;
 #[cfg(all(test, feature = "cuda"))]
 pub(crate) use math::portable;
 pub(crate) use math::{add_in_place, dot, f32_at, rms_norm, rms_norm_heads, rope, softmax, swiglu};
@@ -204,25 +203,7 @@ impl Matrix {
         };
         let start = row * self.row_bytes;
         let row = &bytes[start..start + self.row_bytes];
-        match self.kind {
-            WeightType::F32 => {
-                for (value, raw) in dst.iter_mut().zip(row.chunks_exact(4)) {
-                    *value = f32_at(raw);
-                }
-            }
-            WeightType::Q8_0 => {
-                for (values, raw) in dst
-                    .chunks_exact_mut(Q8_VALUES)
-                    .zip(row.chunks_exact(Q8_BYTES))
-                {
-                    let scale = half(u16::from_le_bytes([raw[0], raw[1]]));
-                    for (value, &weight) in values.iter_mut().zip(&raw[2..]) {
-                        *value = scale * weight as i8 as f32;
-                    }
-                }
-            }
-            kind => encoded::read(kind, row, dst),
-        }
+        crate::format::decode::read_row(self.kind, row, dst);
     }
 
     pub(crate) fn project(&self, x: &[f32], dst: &mut [f32]) {
@@ -377,10 +358,6 @@ impl Matrix {
             self.project_tile(input, output);
         }
     }
-}
-
-pub(crate) fn read_encoded_row(kind: WeightType, raw: &[u8], dst: &mut [f32]) {
-    encoded::read(kind, raw, dst);
 }
 
 #[cfg(test)]
